@@ -23,6 +23,12 @@ pub trait RideTamable: Mob {
     fn tame_with_name(&self, player: &Player);
     /// Vanilla `makeMad`.
     fn make_mad(&self);
+    /// Vanilla `isStanding`: rearing.
+    fn is_standing(&self) -> bool;
+    /// Vanilla `isEating`.
+    fn is_eating(&self) -> bool;
+    /// Vanilla `standIfPossible`, which is `setStanding(20)`: stop eating and rear up.
+    fn stand_if_possible(&self);
     /// Vanilla `modifyTemper`: clamped to `0..=max_temper`.
     fn modify_temper(&self, amount: i32) {
         let max = self.max_temper();

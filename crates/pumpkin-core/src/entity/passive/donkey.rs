@@ -1,3 +1,4 @@
+use crate::entity::ai::goal::random_stand::RandomStandGoal;
 use crate::entity::ai::goal::run_around_like_crazy::{RideTamable, RunAroundLikeCrazyGoal};
 use crate::entity::passive::animal::create_offspring;
 use crate::entity::passive::horse::HORSE_AMBIENT_SOUND_INTERVAL;
@@ -77,7 +78,10 @@ impl DonkeyEntity {
                 let ride_arc: Arc<dyn RideTamable> = mob_arc.clone();
                 Arc::downgrade(&ride_arc)
             };
-            goal_selector.add_goal(1, Box::new(RunAroundLikeCrazyGoal::new(ride_weak, 1.2)));
+            goal_selector.add_goal(
+                1,
+                Box::new(RunAroundLikeCrazyGoal::new(ride_weak.clone(), 1.2)),
+            );
             goal_selector.add_goal(2, BreedGoal::new(1.0));
             goal_selector.add_goal(
                 3,
@@ -98,6 +102,10 @@ impl DonkeyEntity {
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
             );
             goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
+            goal_selector.add_goal(
+                9,
+                RandomStandGoal::new(ride_weak, mob_arc.get_ambient_sound_interval()),
+            );
         };
 
         mob_arc
@@ -214,12 +222,27 @@ impl RideTamable for DonkeyEntity {
 
     /// Vanilla `makeMad`: rear up (`standIfPossible`) with the angry sound.
     fn make_mad(&self) {
-        if !self.has_flag(FLAG_STANDING) {
-            self.stand_counter.store(1, Ordering::Relaxed);
-            self.set_flag(FLAG_STANDING, true);
+        if !self.is_standing() {
+            self.stand_if_possible();
             self.get_entity()
                 .play_sound(pumpkin_data::sound::Sound::EntityDonkeyAngry);
         }
+    }
+
+    fn is_standing(&self) -> bool {
+        self.has_flag(FLAG_STANDING)
+    }
+
+    fn is_eating(&self) -> bool {
+        self.has_flag(FLAG_EATING)
+    }
+
+    fn stand_if_possible(&self) {
+        self.stand_counter.store(1, Ordering::Relaxed);
+        if self.is_eating() {
+            self.set_flag(FLAG_EATING, false);
+        }
+        self.set_flag(FLAG_STANDING, true);
     }
 }
 
@@ -245,12 +268,7 @@ impl Mob for DonkeyEntity {
 
     /// Vanilla `AbstractHorse.handleStartJump`: rear up and play the jump sound.
     fn handle_start_jump(&self, _power: i32) {
-        // Vanilla `standIfPossible`: rear up.
-        if !self.has_flag(FLAG_STANDING) {
-            self.stand_counter
-                .store(1, std::sync::atomic::Ordering::Relaxed);
-            self.set_flag(FLAG_STANDING, true);
-        }
+        self.stand_if_possible();
         self.get_entity().play_sound(Sound::EntityHorseJump);
     }
 

@@ -3017,12 +3017,21 @@ impl World {
                 if rng().random::<f32>() < 0.0675
                     && self.get_block(&random_pos.to_block_pos().down()) != &Block::LIGHTNING_ROD
                 {
-                    let entity = Entity::new(
-                        self.clone(),
-                        random_pos.to_f64(),
+                    // Vanilla `tickThunder`: a trap skeleton horse, `setTrap(true)` and `setAge(0)`.
+                    let horse = crate::entity::r#type::from_type(
                         &EntityType::SKELETON_HORSE,
+                        random_pos.to_f64(),
+                        self,
+                        uuid::Uuid::new_v4(),
                     );
-                    self.spawn_entity_non_save(Arc::new(entity));
+                    if let Some(skeleton_horse) = horse
+                        .cast_any()
+                        .downcast_ref::<crate::entity::passive::skeleton_horse::SkeletonHorseEntity>()
+                    {
+                        skeleton_horse.set_trap(true);
+                        crate::entity::ageable::AgeableMob::set_age(skeleton_horse, 0);
+                    }
+                    self.spawn_entity(horse);
                 }
                 let entity = Entity::new(
                     self.clone(),
