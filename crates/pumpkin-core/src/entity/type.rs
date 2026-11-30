@@ -751,6 +751,32 @@ mod tests {
     use super::from_type;
     use crate::entity::ai::test_support::world;
 
+    /// Every entity type with `"mob": true` in `entities.json` gets a `Mob` from `from_type`, so
+    /// none of them falls back to a plain `LivingEntity` with no AI.
+    #[tokio::test]
+    async fn every_mob_type_has_an_entity_implementation() {
+        let folder = tempfile::tempdir().unwrap();
+        let world = world(&folder);
+
+        let mut without_entity = Vec::new();
+        for entity_type in EntityType::ALL.iter().filter(|entity_type| entity_type.mob) {
+            let entity = from_type(
+                entity_type,
+                Vector3::new(0.0, 0.0, 0.0),
+                &world,
+                Uuid::new_v4(),
+            );
+            if entity.get_mob().is_none() {
+                without_entity.push(entity_type.resource_name);
+            }
+        }
+        assert!(
+            without_entity.is_empty(),
+            "mob types without a `Mob` from `from_type`: {without_entity:?}"
+        );
+        world.level.shutdown().await;
+    }
+
     /// A goal holding a strong `Arc` to its own mob is a cycle that keeps the mob alive forever.
     #[tokio::test]
     async fn mobs_are_freed_when_dropped() {
