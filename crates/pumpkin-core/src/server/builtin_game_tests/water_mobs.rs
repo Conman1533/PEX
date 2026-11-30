@@ -6,12 +6,21 @@ use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 /// A glass tank filling the 11x5x5 structure, with water three blocks deep inside.
 async fn build_water_tank(helper: &GameTestHelper) -> GameTestResult<()> {
-    for x in 0..11 {
-        for z in 0..5 {
+    build_water_tank_sized(helper, 11, 5).await
+}
+
+/// A glass tank `width` by `depth` blocks, glass walls and floor, with 3 blocks of water inside.
+async fn build_water_tank_sized(
+    helper: &GameTestHelper,
+    width: i32,
+    depth: i32,
+) -> GameTestResult<()> {
+    for x in 0..width {
+        for z in 0..depth {
             helper
                 .set_block_default(&BlockPos::new(x, 0, z), &Block::GLASS)
                 .await?;
-            let wall = x == 0 || x == 10 || z == 0 || z == 4;
+            let wall = x == 0 || x == width - 1 || z == 0 || z == depth - 1;
             for y in 1..4 {
                 let block = if wall { &Block::GLASS } else { &Block::WATER };
                 helper
@@ -95,23 +104,28 @@ pub(super) async fn test_zombie_nautilus_charges_survival_player(
 /// Vanilla `Guardian.registerGoals` and `GuardianAttackGoal`: a guardian targets a squid more
 /// than 3 blocks away (`GuardianAttackSelector`), locks its beam on for 80 ticks, then hits it
 /// with magic damage plus its 6 attack damage, until the squid dies.
+///
+/// The guardian drops its target after each shot and only takes it back while the squid is more
+/// than 3 blocks away, and two shots are needed. The tank's water is 15 by 7 blocks, so the squid
+/// has room to swim clear of the guardian between shots, and every spot in it is inside the
+/// guardian's 16-block follow range. The squid starts 9 blocks away.
 pub(super) async fn test_guardian_laser_kills_squid(helper: GameTestHelper) -> GameTestResult<()> {
-    build_water_tank(&helper).await?;
+    build_water_tank_sized(&helper, 17, 9).await?;
     helper
         .execute_command(
-            &BlockPos::new(2, 1, 2),
+            &BlockPos::new(2, 1, 4),
             "summon minecraft:guardian ~0.5 ~ ~0.5 {PersistenceRequired:1b}",
         )
         .await?;
     helper
         .execute_command(
-            &BlockPos::new(8, 1, 2),
+            &BlockPos::new(11, 1, 4),
             "summon minecraft:squid ~0.5 ~0.5 ~0.5 {PersistenceRequired:1b}",
         )
         .await?;
 
     let tank_min = BlockPos::new(0, 0, 0);
-    let tank_max = BlockPos::new(10, 4, 4);
+    let tank_max = BlockPos::new(16, 4, 8);
     helper.succeed_when(move |helper| async move {
         // The squid starts in the tank and can only leave it by dying.
         helper

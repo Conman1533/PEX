@@ -1178,7 +1178,7 @@ pub fn ensure_builtin_game_tests_registered() {
         );
         register_function_test(
             "pumpkin:guardian_laser_kills_squid",
-            "pumpkin:empty_11x5x5",
+            "pumpkin:empty_17x5x9",
             1200,
             0,
             water_mobs::test_guardian_laser_kills_squid,
