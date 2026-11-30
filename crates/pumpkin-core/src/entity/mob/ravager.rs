@@ -23,9 +23,7 @@ use crate::entity::{
     mob::{
         Mob, MobEntity,
         patrol::{PatrolData, PatrollingMonster},
-        raider::{
-            Raider, RaiderData, is_abstract_villager, raider_can_attack, register_raider_goals,
-        },
+        raider::{Raider, RaiderData, is_abstract_villager, register_raider_goals},
     },
 };
 
@@ -88,8 +86,10 @@ impl RavagerEntity {
             );
             target_selector.add_goal(
                 4,
+                // Vanilla `(target, level) -> !target.isBaby()`: a baby villager is left alone.
                 ActiveTargetGoal::predicated(&mob_arc.mob_entity, 10, true, |target, _| {
                     is_abstract_villager(target.entity.entity_type)
+                        && target.entity.age.load(Ordering::Relaxed) >= 0
                 }),
             );
             target_selector.add_goal(
@@ -171,10 +171,6 @@ impl Mob for RavagerEntity {
         if tick > 0 {
             self.attack_tick.store(tick - 1, Ordering::Relaxed);
         }
-    }
-
-    fn can_attack(&self, target: &dyn EntityBase) -> bool {
-        raider_can_attack(self, target)
     }
 
     fn before_melee_attack(&self, _target: &dyn EntityBase) {
