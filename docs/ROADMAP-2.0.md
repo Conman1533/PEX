@@ -8,14 +8,16 @@ Progress checked on 2026-11-19 against `alpha` at `466d2af9d` (2026-11-05, still
 
 ## Status on 2026-11-20
 
-Checked against `alpha` at `466d2af9d` on 2026-11-19 and updated for each landing since; now at `b2ea50869`. "Landed" means the piece's branch, or the batch branch that did its work, is on `alpha`. "Built, proof missing" means the code is on `alpha` with unit tests, but the bot, boot or vanilla test its Done when names is not. Most of those came from the 2026-11-04/05 feature batch (`feat/dragon-fight`, `feat/survival-basics`, `feat/water-mob-ai`, `feat/vanilla-saved-data`, `feat/long-tick-delays`), which was built outside this roadmap and merged on 2026-11-05.
+Checked against `alpha` at `466d2af9d` on 2026-11-19 and updated for each landing since; now at `6bc678a93`. "Landed" means the piece's branch, or the batch branch that did its work, is on `alpha`. "Built, proof missing" means the code is on `alpha` with unit tests, but the bot, boot or vanilla test its Done when names is not. Most of those came from the 2026-11-04/05 feature batch (`feat/dragon-fight`, `feat/survival-basics`, `feat/water-mob-ai`, `feat/vanilla-saved-data`, `feat/long-tick-delays`), which was built outside this roadmap and merged on 2026-11-05.
 
 Batches 19 to 24 also carried: `fix/block-entity-bookkeeping-v2` (`43ec6e08c`, the old block entity bookkeeping branch brought onto `alpha`), `fix/plugin-shutdown-host-task-test` (`7143d24aa`: Wasmtime counts only component model tasks, so the old shutdown test raced; it now checks that shutdown drops host tasks), `fix/scoreboard-objective-brackets` (objective names in brackets and display names as text components, like vanilla), tester mob cells for the larger mob test count, a typos rule for commit hashes, and untracked Python caches.
+
+Batch 25 also carried: `fix/cow-panic-test-retries` (`74faaccd2`: the cow panic test gets 3 attempts, since its random panic run can stay in the watched lane, about 2 misses in 80 runs) and `fix/ghast-test-fireball-box` (`ec3dd27d5`: the new tests moved the ghast fireball test to another mob cell, where its drifting ghast missed 2 of 6 runs; the ghast is now walled in with barriers so it stays level with its target).
 
 | Goal | Pieces | Landed | Built, proof missing | Left for 2.0 | Not in 2.0 |
 | :-- | --: | --: | --: | --: | :-- |
 | G0 Shared tooling | 5 | 3 | 0 | 2 | |
-| G1 Mob AI | 48 | 24 | 1 | 23 | |
+| G1 Mob AI | 49 | 25 | 1 | 23 | |
 | G2 Plugin API | 10 | 1 | 0 | 4 | G2-06 dropped; G2-07 to G2-10 wait on upstream |
 | G3 Config | 10 | 7 | 0 | 3 | |
 | G4 Offline UUIDs | 7 | 3 | 0 | 4 | |
@@ -25,7 +27,7 @@ Batches 19 to 24 also carried: `fix/block-entity-bookkeeping-v2` (`43ec6e08c`, t
 | G8 Bedrock | 22 | 5 | 0 | 9 | G8-13 to G8-19 and G8-22 after 2.0 |
 | G9 Performance | 14 | 6 | 0 | 7 | G9-06 dropped |
 | G10 Releases | 10 | 2 | 0 | 8 | |
-| Total | 219 | 112 | 6 | 85 | 16 |
+| Total | 220 | 113 | 6 | 85 | 16 |
 
 Landed on `alpha` on 2026-11-20 as landing batch 1 (branch `land/batch1`), by the 2.0 loop. Local full CI passed except `scaffolding_distance_and_collapse` (failing on `alpha` before). The merge also fixed the tester's player move broadcast test, whose mover could regenerate health while counting now that player health is synced like vanilla:
 
@@ -611,6 +613,7 @@ Rules for every mob piece (G1-04 to G1-44):
 - Branch: `fix/mobai-dolphin-turtle`
 - Needs decision: none.
 - Done when: `pumpkin:dolphin_swims_up_to_breathe` and `pumpkin:turtle_returns_to_home_beach_to_lay_egg` pass.
+- Status (2026-11-28): landed (branch `fix/mobai-dolphin-turtle`, `445385ece`, second lane). Dolphins run out of air and swim up to breathe, and get vanilla's jump, swim-with-player and guardian-avoiding goals; turtles get amphibious navigation, their move control and the go-home and egg goals; amphibious paths follow vanilla's waypoint checks. GameTests `pumpkin:dolphin_swims_up_to_breathe` and `pumpkin:turtle_returns_to_home_beach_to_lay_egg` pass. The world round trip caught a dolphin with `NoAI` saving one tick less air than vanilla, because PEX runs the mob tick before the base tick; `fix/dolphin-noai-air` (`cd4035acf`) refills it after the base tick. Landed through merge branch `land/g7-batch-25` (`6bc678a93`), which passed the world round trip, full CI and the whole tester on CT 117 and the Z420, each with two extra tester runs (the Windows box was offline).
 
 #### G1-18 Farm animals
 - Scope: chicken, cow, mooshroom, pig, sheep audit. Out: their loot.
@@ -843,6 +846,14 @@ Rules for every mob piece (G1-04 to G1-44):
 - Needs decision: none.
 - Done when: a GameTest with a ravager, a baby villager and an iron golem out of reach sees the ravager never target the baby villager.
 - Status (2026-11-26): filed by the 2.0 loop from the second lane's report.
+
+#### G1-49 Guardian laser test that can't run out of time
+- Scope: in: `pumpkin:guardian_laser_kills_squid` gives the squid room to stay more than 3 blocks from the guardian and in its sight between beam cycles, with a wider tank or a farther start. Out: guardian behaviour, which matches vanilla.
+- Depends on: G1-15.
+- Branch: `fix/guardian-laser-test-tank`
+- Needs decision: none.
+- Done when: the test passes 50 of 50 runs in the full tester.
+- Status (2026-11-28): filed by the 2.0 loop. The kill takes two beam cycles, and between them the guardian only takes the squid back as a target once it is more than 3 blocks away and in sight. In the 11x5 tank that sometimes never happens within 1200 ticks: 1 miss in 9 full tester runs on CT 117 and 1 in 26 on the Z420 for batch 25, 20 of 20 alone.
 
 ### Proof
 
