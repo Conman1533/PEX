@@ -17,8 +17,14 @@ use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
     ai::goal::{
-        follow_parent::FollowParentGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, swim::SwimGoal, tempt::TemptGoal,
+        breed::BreedGoal,
+        follow_parent::FollowParentGoal,
+        look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal,
+        random_stand::RandomStandGoal,
+        run_around_like_crazy::{RideTamable, RunAroundLikeCrazyGoal},
+        swim::SwimGoal,
+        tempt::TemptGoal,
         wander_around::WanderAroundGoal,
     },
     mob::{Mob, MobEntity},
@@ -38,6 +44,8 @@ pub struct ZombieHorseEntity {
     pub flags: AtomicU8,
     pub temper: AtomicI32,
     pub owner: AtomicCell<Option<Uuid>>,
+    /// Vanilla `standCounter`: ticks spent rearing.
+    pub stand_counter: AtomicI32,
 }
 
 impl ZombieHorseEntity {
@@ -49,6 +57,7 @@ impl ZombieHorseEntity {
             flags: AtomicU8::new(0),
             temper: AtomicI32::new(0),
             owner: AtomicCell::new(None),
+            stand_counter: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(horse);
         let mob_weak: Weak<dyn Mob> = {
@@ -60,6 +69,15 @@ impl ZombieHorseEntity {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
 
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            let ride_weak: Weak<dyn RideTamable> = {
+                let ride_arc: Arc<dyn RideTamable> = mob_arc.clone();
+                Arc::downgrade(&ride_arc)
+            };
+            goal_selector.add_goal(
+                1,
+                Box::new(RunAroundLikeCrazyGoal::new(ride_weak.clone(), 1.2)),
+            );
+            goal_selector.add_goal(2, BreedGoal::new(1.0));
             goal_selector.add_goal(
                 3,
                 Box::new(TemptGoal::new(
@@ -79,6 +97,10 @@ impl ZombieHorseEntity {
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
             );
             goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
+            goal_selector.add_goal(
+                9,
+                RandomStandGoal::new(ride_weak, mob_arc.get_ambient_sound_interval()),
+            );
         };
 
         mob_arc
@@ -144,6 +166,46 @@ impl Animal for ZombieHorseEntity {
     }
 }
 
+impl RideTamable for ZombieHorseEntity {
+    fn is_ride_tamed(&self) -> bool {
+        self.is_tame()
+    }
+
+    fn temper(&self) -> &AtomicI32 {
+        &self.temper
+    }
+
+    fn tame_with_name(&self, player: &Player) {
+        self.owner.store(Some(player.gameprofile.id));
+        self.set_tame(true);
+    }
+
+    /// Vanilla `makeMad`: rear up with the angry sound.
+    fn make_mad(&self) {
+        if !self.is_standing() {
+            self.stand_if_possible();
+            self.get_entity()
+                .play_sound(pumpkin_data::sound::Sound::EntityZombieHorseAngry);
+        }
+    }
+
+    fn is_standing(&self) -> bool {
+        self.has_flag(FLAG_STANDING)
+    }
+
+    fn is_eating(&self) -> bool {
+        self.has_flag(FLAG_EATING)
+    }
+
+    fn stand_if_possible(&self) {
+        self.stand_counter.store(1, Ordering::Relaxed);
+        if self.is_eating() {
+            self.set_flag(FLAG_EATING, false);
+        }
+        self.set_flag(FLAG_STANDING, true);
+    }
+}
+
 impl Mob for ZombieHorseEntity {
     fn mob_controlling_passenger(&self) -> Option<std::sync::Arc<dyn crate::entity::EntityBase>> {
         crate::entity::mob::saddled_player_controller(self.get_entity(), self.is_saddled()).or_else(
@@ -166,7 +228,21 @@ impl Mob for ZombieHorseEntity {
 
     /// Vanilla `AbstractHorse.handleStartJump`: rear up and play the jump sound.
     fn handle_start_jump(&self, _power: i32) {
+        self.stand_if_possible();
         self.get_entity().play_sound(Sound::EntityHorseJump);
+    }
+
+    /// Vanilla `AbstractHorse.aiStep`: rearing ends after 20 ticks.
+    fn mob_tick(&self, _caller: &dyn EntityBase) {
+        let stand = self.stand_counter.load(Ordering::Relaxed);
+        if stand > 0 {
+            if stand + 1 > 20 {
+                self.stand_counter.store(0, Ordering::Relaxed);
+                self.set_flag(FLAG_STANDING, false);
+            } else {
+                self.stand_counter.store(stand + 1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn get_sound_volume(&self) -> f32 {

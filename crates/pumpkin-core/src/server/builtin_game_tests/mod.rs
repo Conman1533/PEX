@@ -16,6 +16,7 @@ mod farm_animals;
 mod fluids_and_sponge;
 mod furnace_smelting;
 mod golems;
+mod horses;
 mod lamps_bulbs_and_noteblocks_extended;
 mod note_and_comparators;
 mod pistons;
@@ -295,6 +296,9 @@ const MOB_TEST_IDS: &[&str] = &[
     "pumpkin:vindicator_named_johnny_attacks_any_mob",
     "pumpkin:ravager_breaks_leaves_in_its_path",
     "pumpkin:ravager_ignores_baby_villager",
+    "pumpkin:horse_throws_untamed_rider",
+    "pumpkin:donkey_and_horse_breed_a_mule",
+    "pumpkin:mule_panics_when_hit",
     "pumpkin:witch_heals_hurt_raider",
     "pumpkin:zombie_pathfinds_to_villager",
     "pumpkin:zombie_tramples_turtle_egg",
@@ -334,6 +338,8 @@ const MOCK_PLAYER_TEST_IDS: &[&str] = &[
     "pumpkin:chicken_follows_seeds",
     "pumpkin:pig_follows_carrot_on_a_stick",
     "pumpkin:mooshrooms_breed_when_fed_wheat",
+    "pumpkin:skeleton_trap_horse_spawns_riders",
+    "pumpkin:zombie_horse_is_tempted_by_its_food",
     "pumpkin:quoted_non_ascii_player_name_in_commands",
     "pumpkin:zombie_targets_survival_mock_player",
     "pumpkin:nautilus_follows_tempting_player",
@@ -893,6 +899,41 @@ pub fn ensure_builtin_game_tests_registered() {
             3,
             1,
             farm_animals::test_cow_follows_wheat_and_panics_when_hit,
+        );
+        register_function_test(
+            "pumpkin:horse_throws_untamed_rider",
+            "pumpkin:empty_9x4x9",
+            400,
+            0,
+            horses::test_horse_throws_untamed_rider,
+        );
+        register_function_test(
+            "pumpkin:donkey_and_horse_breed_a_mule",
+            "pumpkin:empty_9x4x5",
+            600,
+            0,
+            horses::test_donkey_and_horse_breed_a_mule,
+        );
+        register_function_test(
+            "pumpkin:mule_panics_when_hit",
+            "pumpkin:empty_13x4x13",
+            200,
+            0,
+            horses::test_mule_panics_when_hit,
+        );
+        register_function_test(
+            "pumpkin:skeleton_trap_horse_spawns_riders",
+            "pumpkin:empty_11x5x11",
+            200,
+            0,
+            horses::test_skeleton_trap_horse_spawns_riders,
+        );
+        register_function_test(
+            "pumpkin:zombie_horse_is_tempted_by_its_food",
+            "pumpkin:empty_11x4x5",
+            200,
+            0,
+            horses::test_zombie_horse_is_tempted_by_its_food,
         );
         register_function_test(
             "pumpkin:chicken_follows_seeds",

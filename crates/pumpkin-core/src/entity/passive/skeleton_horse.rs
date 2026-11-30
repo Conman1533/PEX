@@ -1,7 +1,7 @@
 use crate::entity::passive::horse::HORSE_AMBIENT_SOUND_INTERVAL;
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicI32, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
 };
 
 use crossbeam::atomic::AtomicCell;
@@ -16,8 +16,14 @@ use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
     ai::goal::{
-        follow_parent::FollowParentGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, wander_around::WanderAroundGoal,
+        breed::BreedGoal,
+        follow_parent::FollowParentGoal,
+        look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal,
+        random_stand::RandomStandGoal,
+        run_around_like_crazy::{RideTamable, RunAroundLikeCrazyGoal},
+        skeleton_trap::SkeletonTrapGoal,
+        wander_around::WanderAroundGoal,
     },
     mob::{Mob, MobEntity},
     passive::animal::Animal,
@@ -36,6 +42,12 @@ pub struct SkeletonHorseEntity {
     pub flags: AtomicU8,
     pub temper: AtomicI32,
     pub owner: AtomicCell<Option<Uuid>>,
+    /// Vanilla `standCounter`: ticks spent rearing.
+    pub stand_counter: AtomicI32,
+    /// Vanilla `isTrap`: a lightning trap waiting for a player.
+    pub trap: AtomicBool,
+    /// Vanilla `trapTime`: ticks this trap has waited.
+    pub trap_time: AtomicI32,
 }
 
 impl SkeletonHorseEntity {
@@ -47,6 +59,9 @@ impl SkeletonHorseEntity {
             flags: AtomicU8::new(0),
             temper: AtomicI32::new(0),
             owner: AtomicCell::new(None),
+            stand_counter: AtomicI32::new(0),
+            trap: AtomicBool::new(false),
+            trap_time: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(horse);
         let mob_weak: Weak<dyn Mob> = {
@@ -57,6 +72,15 @@ impl SkeletonHorseEntity {
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
 
+            let ride_weak: Weak<dyn RideTamable> = {
+                let ride_arc: Arc<dyn RideTamable> = mob_arc.clone();
+                Arc::downgrade(&ride_arc)
+            };
+            goal_selector.add_goal(
+                1,
+                Box::new(RunAroundLikeCrazyGoal::new(ride_weak.clone(), 1.2)),
+            );
+            goal_selector.add_goal(2, BreedGoal::new(1.0));
             // Vanilla `SkeletonHorse.addBehaviourGoals` is empty: no float, panic or tempt.
             goal_selector.add_goal(4, Box::new(FollowParentGoal::new(1.0)));
             goal_selector.add_goal(6, Box::new(WanderAroundGoal::water_avoiding(0.7)));
@@ -65,6 +89,12 @@ impl SkeletonHorseEntity {
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
             );
             goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
+            goal_selector.add_goal(
+                9,
+                RandomStandGoal::new(ride_weak, mob_arc.get_ambient_sound_interval()),
+            );
+            // Vanilla `setTrap` adds this goal; it only starts while the horse is a trap.
+            goal_selector.add_goal(1, SkeletonTrapGoal::new(Arc::downgrade(&mob_arc)));
         };
 
         mob_arc
@@ -103,6 +133,17 @@ impl SkeletonHorseEntity {
     pub fn set_saddled(&self, val: bool) {
         self.set_flag(FLAG_SADDLE, val);
     }
+
+    /// Vanilla `isTrap`.
+    #[must_use]
+    pub fn is_trap(&self) -> bool {
+        self.trap.load(Ordering::Relaxed)
+    }
+
+    /// Vanilla `setTrap`: [`SkeletonTrapGoal`] only starts while this is set.
+    pub fn set_trap(&self, trap: bool) {
+        self.trap.store(trap, Ordering::Relaxed);
+    }
 }
 
 impl AgeableMob for SkeletonHorseEntity {
@@ -130,6 +171,44 @@ impl Animal for SkeletonHorseEntity {
     }
 }
 
+impl RideTamable for SkeletonHorseEntity {
+    fn is_ride_tamed(&self) -> bool {
+        self.is_tame()
+    }
+
+    fn temper(&self) -> &AtomicI32 {
+        &self.temper
+    }
+
+    fn tame_with_name(&self, player: &Player) {
+        self.owner.store(Some(player.gameprofile.id));
+        self.set_tame(true);
+    }
+
+    /// Vanilla `makeMad`: rear up. The skeleton horse has no angry sound.
+    fn make_mad(&self) {
+        if !self.is_standing() {
+            self.stand_if_possible();
+        }
+    }
+
+    fn is_standing(&self) -> bool {
+        self.has_flag(FLAG_STANDING)
+    }
+
+    fn is_eating(&self) -> bool {
+        self.has_flag(FLAG_EATING)
+    }
+
+    fn stand_if_possible(&self) {
+        self.stand_counter.store(1, Ordering::Relaxed);
+        if self.is_eating() {
+            self.set_flag(FLAG_EATING, false);
+        }
+        self.set_flag(FLAG_STANDING, true);
+    }
+}
+
 impl Mob for SkeletonHorseEntity {
     fn mob_controlling_passenger(&self) -> Option<std::sync::Arc<dyn crate::entity::EntityBase>> {
         crate::entity::mob::saddled_player_controller(self.get_entity(), self.is_saddled()).or_else(
@@ -152,7 +231,28 @@ impl Mob for SkeletonHorseEntity {
 
     /// Vanilla `AbstractHorse.handleStartJump`: rear up and play the jump sound.
     fn handle_start_jump(&self, _power: i32) {
+        self.stand_if_possible();
         self.get_entity().play_sound(Sound::EntityHorseJump);
+    }
+
+    /// Vanilla `AbstractHorse.aiStep` ends rearing after 20 ticks, and `SkeletonHorse.aiStep`
+    /// removes a trap after 18000 ticks unless something requires it to persist.
+    fn mob_tick(&self, _caller: &dyn EntityBase) {
+        let stand = self.stand_counter.load(Ordering::Relaxed);
+        if stand > 0 {
+            if stand + 1 > 20 {
+                self.stand_counter.store(0, Ordering::Relaxed);
+                self.set_flag(FLAG_STANDING, false);
+            } else {
+                self.stand_counter.store(stand + 1, Ordering::Relaxed);
+            }
+        }
+        if !self.mob_entity.persistence_required.load(Ordering::Relaxed)
+            && self.is_trap()
+            && self.trap_time.fetch_add(1, Ordering::Relaxed) >= 18_000
+        {
+            self.get_entity().remove();
+        }
     }
 
     fn get_sound_volume(&self) -> f32 {
@@ -212,6 +312,8 @@ impl Mob for SkeletonHorseEntity {
         if let Some(owner) = self.owner.load() {
             nbt.put_uuid("Owner", owner);
         }
+        nbt.put_bool("SkeletonTrap", self.is_trap());
+        nbt.put_int("SkeletonTrapTime", self.trap_time.load(Ordering::Relaxed));
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
@@ -225,6 +327,11 @@ impl Mob for SkeletonHorseEntity {
         if let Some(owner) = nbt.get_uuid("Owner") {
             self.owner.store(Some(owner));
         }
+        self.set_trap(nbt.get_bool("SkeletonTrap").unwrap_or(false));
+        self.trap_time.store(
+            nbt.get_int("SkeletonTrapTime").unwrap_or(0),
+            Ordering::Relaxed,
+        );
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
