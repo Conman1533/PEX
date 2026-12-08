@@ -42,11 +42,9 @@ const MAX_HEIGHT_ABOVE_WORLD: i32 = 30;
 
 pub static WIND_CHARGE_EXPLOSION_DAMAGE_CALCULATOR: LazyLock<Arc<SimpleExplosionDamageCalculator>> =
     LazyLock::new(|| {
-        // Vanilla passes `(explodesBlocks: true, damagesEntities: false)`; PEX's argument
-        // order is `(damages_entities, damages_blocks)`. Wind charges only push and trigger.
         Arc::new(SimpleExplosionDamageCalculator::new(
-            false,
             true,
+            false,
             Some(1.22),
             Some(&tag::Block::MINECRAFT_BLOCKS_WIND_CHARGE_EXPLOSIONS),
         ))
@@ -56,8 +54,8 @@ pub static BREEZE_WIND_CHARGE_EXPLOSION_DAMAGE_CALCULATOR: LazyLock<
     Arc<SimpleExplosionDamageCalculator>,
 > = LazyLock::new(|| {
     Arc::new(SimpleExplosionDamageCalculator::new(
-        false,
         true,
+        false,
         None,
         Some(&tag::Block::MINECRAFT_BLOCKS_WIND_CHARGE_EXPLOSIONS),
     ))
@@ -175,13 +173,6 @@ impl EntityBase for WindChargeEntity {
 
     fn get_living_entity(&self) -> Option<&LivingEntity> {
         None
-    }
-
-    /// Vanilla `Projectile.isPickable`.
-    fn can_hit(&self) -> bool {
-        self.get_entity()
-            .entity_type
-            .has_tag(&tag::EntityType::MINECRAFT_REDIRECTABLE_PROJECTILE)
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {

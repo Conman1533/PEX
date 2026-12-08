@@ -631,20 +631,6 @@ impl NbtTag {
             (value & 0xFFFF_FFFF) as i32,
         ])
     }
-
-    /// Returns the UUID in a 4-element int array, the layout [`Self::from_uuid`] writes.
-    #[must_use]
-    pub fn extract_uuid(&self) -> Option<Uuid> {
-        let &[a, b, c, d] = self.extract_int_array()? else {
-            return None;
-        };
-        Some(Uuid::from_u128(
-            ((a as u32 as u128) << 96)
-                | ((b as u32 as u128) << 64)
-                | ((c as u32 as u128) << 32)
-                | (d as u32 as u128),
-        ))
-    }
 }
 
 impl From<&str> for NbtTag {

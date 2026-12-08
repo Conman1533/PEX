@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 
 use pumpkin_data::dye_color::DyeColor;
 use pumpkin_data::item::Item;
@@ -23,8 +22,15 @@ pub const DEFAULT_AMBIENT_SOUND_INTERVAL: i32 = 120;
 pub trait Animal: Mob {
     fn is_food(&self, item_stack: &ItemStack) -> bool;
 
-    /// Vanilla `Animal.playEatingSound`, silent unless the animal overrides it.
-    fn play_eating_sound(&self) {}
+    fn get_breed_offspring(&self, _partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
+        let entity = self.get_entity();
+        from_type(
+            entity.entity_type,
+            entity.pos.load(),
+            &entity.world.load(),
+            uuid::Uuid::new_v4(),
+        )
+    }
 
     /// `false` for animals whose breeding spawns no baby right away, like frogs laying spawn.
     fn spawns_offspring(&self) -> bool {
@@ -92,7 +98,10 @@ pub trait Animal: Mob {
 
     fn write_animal_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
         let mob_entity = self.get_mob_entity();
-        nbt.put_int("InLove", mob_entity.love_ticks.load(Relaxed));
+        let in_love = mob_entity
+            .love_ticks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        nbt.put_int("InLove", in_love);
         if let Some(uuid) = mob_entity.breeder.load() {
             nbt.put_uuid("LoveCause", uuid);
         }
@@ -100,10 +109,9 @@ pub trait Animal: Mob {
 
     fn read_animal_nbt(&self, nbt: &pumpkin_nbt::compound::NbtCompound) {
         let mob_entity = self.get_mob_entity();
-        mob_entity
-            .love_ticks
-            .store(nbt.get_int("InLove").unwrap_or(0), Relaxed);
-        mob_entity.breeder.store(nbt.get_uuid("LoveCause"));
+        let in_love = nbt.get_int("InLove").unwrap_or(0);
+        let love_cause = nbt.get_uuid("LoveCause");
+        mob_entity.set_love_ticks(in_love, love_cause);
     }
 
     fn animal_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
@@ -147,77 +155,6 @@ pub trait Animal: Mob {
 
         false
     }
-}
-
-/// An animal's eating sound at full volume, skipped while it is silent.
-pub fn play_eating_sound(mob: &dyn Mob, sound: pumpkin_data::sound::Sound, pitch: f32) {
-    let living = &mob.get_mob_entity().living_entity;
-    if living.entity.is_silent() {
-        return;
-    }
-    living.entity.world.load().play_sound_fine(
-        sound,
-        living.sound_category(false),
-        &living.entity.pos.load(),
-        1.0,
-        pitch,
-    );
-}
-
-/// The base vanilla `Animal.canMate`: another mob of the same type, both in love.
-#[must_use]
-pub fn animal_can_mate(animal: &MobEntity, partner: &dyn Mob) -> bool {
-    let entity = &animal.living_entity.entity;
-    let partner_entity = partner.get_entity();
-    partner_entity.entity_id != entity.entity_id
-        && partner_entity.entity_type == entity.entity_type
-        && animal.is_in_love()
-        && partner.get_mob_entity().is_in_love()
-}
-
-/// Vanilla `EntityType.create(level, EntitySpawnReason.BREEDING)` at the parent's position.
-#[must_use]
-pub fn create_offspring(
-    parent: &MobEntity,
-    entity_type: &'static EntityType,
-    world: &Arc<World>,
-) -> Arc<dyn EntityBase> {
-    from_type(
-        entity_type,
-        parent.living_entity.entity.pos.load(),
-        world,
-        Uuid::new_v4(),
-    )
-}
-
-/// Vanilla `DyeColor.getMixedColor`: the dye the two dyes craft into, else either of them.
-#[must_use]
-pub fn get_mixed_color(color1: u8, color2: u8) -> u8 {
-    find_color_mix_in_recipes(color1, color2).unwrap_or_else(|| {
-        if rand::random::<bool>() {
-            color1
-        } else {
-            color2
-        }
-    })
-}
-
-fn find_color_mix_in_recipes(color1: u8, color2: u8) -> Option<u8> {
-    let dye_item = |color: u8| {
-        let name = DyeColor::by_id(color)?.name();
-        Item::from_registry_key(&format!("{name}_dye"))
-    };
-    let input = CraftingInventory::new(2, 1);
-    input.set_stack(0, ItemStack::new(1, dye_item(color1)?));
-    input.set_stack(1, ItemStack::new(1, dye_item(color2)?));
-    let result = match_crafting_recipe(&input, None)?;
-    let item = Item::from_registry_key(
-        result
-            .item_id
-            .strip_prefix("minecraft:")
-            .unwrap_or(&result.item_id),
-    )?;
-    get_dye_color_from_item(item)
 }
 
 #[must_use]
@@ -279,21 +216,4 @@ pub fn get_mixed_color(world: &World, color1: DyeColor, color2: DyeColor) -> Dye
 /// Base experience of animals and water creatures, rolled on every death.
 pub fn experience_reward<M: Mob + ?Sized>(mob: &M) -> u32 {
     1 + mob.get_random().random_range(0..3)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::get_mixed_color;
-    use pumpkin_data::dye_color::DyeColor;
-
-    #[test]
-    fn mixed_color_uses_the_two_dye_recipes() {
-        let mix = |a: DyeColor, b: DyeColor| get_mixed_color(a.id(), b.id());
-        assert_eq!(mix(DyeColor::Red, DyeColor::Yellow), DyeColor::Orange.id());
-        assert_eq!(mix(DyeColor::Yellow, DyeColor::Red), DyeColor::Orange.id());
-        assert_eq!(mix(DyeColor::White, DyeColor::Black), DyeColor::Gray.id());
-        assert_eq!(mix(DyeColor::Blue, DyeColor::Red), DyeColor::Purple.id());
-        assert_eq!(mix(DyeColor::Green, DyeColor::Blue), DyeColor::Cyan.id());
-        assert_eq!(mix(DyeColor::Red, DyeColor::White), DyeColor::Pink.id());
-    }
 }

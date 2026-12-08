@@ -1,13 +1,4 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
-
-use pumpkin_data::Enchantment;
-use pumpkin_data::data_component::DataComponent;
-use pumpkin_data::data_component_impl::{
-    DataComponentImpl, PotionContentsImpl, StoredEnchantmentsImpl,
-};
-use pumpkin_data::potion::Potion;
-use pumpkin_data::tag::{RegistryKey, get_tag_values};
 
 use super::{
     DynamicLootCondition, DynamicLootEntry, DynamicLootEntryKind, DynamicLootFunction,

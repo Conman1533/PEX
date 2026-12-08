@@ -167,62 +167,7 @@ pub struct JavaClient {
 }
 
 impl JavaClient {
-    /// The queue of packets this client would write, for unit tests.
-    #[cfg(test)]
-    pub(crate) const fn take_outgoing_queue(
-        &mut self,
-    ) -> Option<UnboundedReceiver<OutgoingPacket>> {
-        self.outgoing_packet_queue_recv.take()
-    }
-
-    /// The ids of the packets queued so far, in order.
-    #[cfg(test)]
-    pub(crate) fn queued_packet_ids(queue: &mut UnboundedReceiver<OutgoingPacket>) -> Vec<i32> {
-        let mut ids = Vec::new();
-        while let Ok(packet) = queue.try_recv() {
-            if let OutgoingPacket::Data { data, .. } = packet
-                && let Ok(id) = (&data[..]).get_var_int()
-            {
-                ids.push(id.0);
-            }
-        }
-        ids
-    }
-
-    /// A client with no connection behind it, for unit tests and `GameTest` mock players.
     #[must_use]
-    pub fn new_for_test(gameprofile: GameProfile) -> Self {
-        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
-        Self {
-            id: 1,
-            gameprofile,
-            config: ArcSwap::from_pointee(PlayerConfig::default()),
-            server_address: String::new(),
-            address: SocketAddr::from(([127, 0, 0, 1], 25565)),
-            connection_state: AtomicCell::new(ConnectionState::Play),
-            close_token: CancellationToken::new(),
-            tasks: TaskTracker::new(),
-            rt_handle: tokio::runtime::Handle::current(),
-            outgoing_packet_queue_send: send,
-            outgoing_packet_queue_recv: Some(recv),
-            pending_bytes: Arc::new(AtomicUsize::new(0)),
-            version: AtomicCell::new(JavaMinecraftVersion::V_1_21_4),
-            network_writer: std::sync::Mutex::new(None),
-            network_reader: std::sync::Mutex::new(None),
-            brand: ArcSwap::from_pointee(None),
-            player: ArcSwap::from_pointee(None),
-            wait_for_keep_alive: AtomicBool::new(false),
-            received_movement_this_tick: AtomicBool::new(false),
-            keep_alive_id: AtomicCell::new(0),
-            last_keep_alive_time: AtomicCell::new(Instant::now()),
-            last_packet_time: AtomicCell::new(Instant::now()),
-            pending_keep_alives: std::sync::Mutex::new(Vec::new()),
-            packet_sequence: AtomicI32::new(-1),
-            packet_limiter: PacketRateLimiter::new(false, 0.0, 0.0),
-            suspend_flushing: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
     pub fn from_pending(
         pending: PendingConnection,
         gameprofile: GameProfile,

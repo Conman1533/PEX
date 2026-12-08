@@ -12,7 +12,6 @@ use crate::entity::{
     Entity, EntityBase,
     mob::{Mob, MobEntity, MobMetadata},
 };
-use crate::world::World;
 
 const VEHICLE_SEAT_HEIGHT: f64 = 0.218_75;
 

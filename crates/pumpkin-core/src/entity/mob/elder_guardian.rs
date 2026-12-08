@@ -3,11 +3,9 @@ use std::sync::{Arc, Weak};
 
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::potion::Effect;
-use pumpkin_data::sound::Sound;
 use pumpkin_protocol::java::client::play::{CGameEvent, GameEvent};
-use pumpkin_util::GameMode;
-use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::ai::behavior::hunting;
 use crate::entity::effect::add_effect_to_players_around;
@@ -22,25 +20,18 @@ use crate::entity::{
     mob::{Mob, MobEntity},
 };
 
-/// Vanilla `ElderGuardian.EFFECT_INTERVAL`.
 const EFFECT_INTERVAL: i32 = 1200;
 const EFFECT_RADIUS: f64 = 50.0;
 
 pub struct ElderGuardianEntity {
     pub mob_entity: MobEntity,
-    pub state: Arc<GuardianState>,
 }
 
 impl ElderGuardianEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let mut mob_entity = MobEntity::new(entity);
-        let state = Arc::new(GuardianState::default());
-        state.init_controls(&mut mob_entity);
-        // Vanilla `ElderGuardian`: `setPersistenceRequired()`.
-        mob_entity
-            .persistence_required
-            .store(true, Ordering::Relaxed);
-        let mob_arc = Arc::new(Self { mob_entity, state });
+        let mob_entity = MobEntity::new(entity);
+        let guardian = Self { mob_entity };
+        let mob_arc = Arc::new(guardian);
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
             Arc::downgrade(&mob_arc)
@@ -63,6 +54,7 @@ impl ElderGuardianEntity {
 
         mob_arc
     }
+}
 
 impl Mob for ElderGuardianEntity {
     fn get_walk_target_value_in(
@@ -114,82 +106,12 @@ impl Mob for ElderGuardianEntity {
             }
         }
     }
-}
 
-impl Mob for ElderGuardianEntity {
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(if self.get_entity().is_in_water() {
-            Sound::EntityElderGuardianAmbient
-        } else {
-            Sound::EntityElderGuardianAmbientLand
-        })
-    }
-
-    /// Vanilla `Guardian.getAmbientSoundInterval`.
-    fn get_ambient_sound_interval(&self) -> i32 {
-        160
-    }
-
-    /// Vanilla `Guardian.getMaxHeadXRot`.
-    fn get_max_look_pitch_change(&self) -> f32 {
-        180.0
-    }
-
-    fn movement_emission(&self) -> crate::entity::MovementEmission {
-        crate::entity::MovementEmission::Events
-    }
-
-    fn get_mob_entity(&self) -> &MobEntity {
-        &self.mob_entity
-    }
-
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
-    fn before_mob_ai_step(&self) {
-        self.state.ai_step(self);
-    }
-
-    fn travel_in_water(&self, caller: &dyn EntityBase, _gravity: f64, _falling: bool) {
-        self.state.travel_in_water(self, caller);
-    }
-
-    fn get_walk_target_value(&self, pos: &BlockPos) -> f32 {
-        GuardianState::walk_target_value(self, pos)
-    }
-
-    /// Vanilla `ElderGuardian.customServerAiStep`.
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        let mob_entity = &self.mob_entity;
-        let entity = &mob_entity.living_entity.entity;
-        if !entity.is_alive() {
-            return;
-        }
-        if entity
-            .tick_count
-            .load(Ordering::Relaxed)
-            .wrapping_add(entity.entity_id)
-            % EFFECT_INTERVAL
-            == 0
+    fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {
+        if let Some(src) = source
+            && let Some(living) = src.get_living_entity()
         {
-            self.curse_players_around();
+            let _ = living.damage(src, 2.0, DamageType::THORNS);
         }
-        if !mob_entity.has_position_target() {
-            mob_entity.position_target.store(entity.block_pos.load());
-            mob_entity
-                .position_target_range
-                .store(HOME_RADIUS, Ordering::Relaxed);
-        }
-    }
-
-    fn pre_damage_with_context(
-        &self,
-        damage_type: DamageType,
-        source: Option<&dyn EntityBase>,
-        _cause: Option<&dyn EntityBase>,
-    ) -> bool {
-        self.state.on_hurt(self, damage_type, source);
-        true
     }
 }

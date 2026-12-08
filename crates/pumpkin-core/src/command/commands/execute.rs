@@ -50,11 +50,9 @@ use crate::command::node::{
 };
 use crate::entity::EntityBase;
 use crate::entity::r#type::from_type;
-use crate::world::World;
 use crate::world::scoreboard::Scoreboard;
 use crate::world::stopwatches::Stopwatches;
 use pumpkin_data::translation;
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::identifier::Identifier;
@@ -508,109 +506,13 @@ impl CommandExecutor for NumericConditionalExecutor {
 fn add_conditional(
     builder: RequiredArgumentBuilder,
     modifier: fn(&CommandContext) -> RedirectModifierResult,
-) -> B {
+) -> RequiredArgumentBuilder {
     builder
         .fork(
             Redirection::Root,
             RedirectModifier::Custom(Arc::new(modifier)),
         )
         .executes(ConditionalExecutor(modifier))
-}
-
-/// What a counted condition found: `None` when the condition is false, else how many entities,
-/// blocks or tags matched.
-type ConditionCount = fn(&CommandContext) -> Result<Option<usize>, CommandSyntaxError>;
-
-/// Vanilla `createNumericConditionalHandler` and `checkIfRegions`/`checkUnlessRegions`: a
-/// passing `if` reports the count and returns it, a failing `unless` reports it in the error.
-struct CountedConditionalExecutor {
-    expected: bool,
-    count: ConditionCount,
-}
-
-impl CommandExecutor for CountedConditionalExecutor {
-    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let count = (self.count)(context)?;
-        let (key, result) = match (self.expected, count) {
-            (true, Some(count)) => (
-                translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS_COUNT,
-                i32::try_from(count).unwrap_or(i32::MAX),
-            ),
-            (false, None) => (translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS, 1),
-            (true, None) => return Err(ERROR_CONDITIONAL_FAILED.create_without_context()),
-            (false, Some(count)) => {
-                return Err(ERROR_CONDITIONAL_FAILED_COUNT
-                    .create_without_context(TextComponent::text(count.to_string())));
-            }
-        };
-        let args: Vec<TextComponent> = if self.expected {
-            vec![TextComponent::text(result.to_string())]
-        } else {
-            Vec::new()
-        };
-        context
-            .source
-            .send_feedback(TextComponent::translate_cross(key, key, args), false);
-        Ok(result)
-    }
-}
-
-fn add_counted_conditional<B: ArgumentBuilder>(
-    builder: B,
-    expected: bool,
-    modifier: fn(&CommandContext) -> RedirectModifierResult,
-    count: ConditionCount,
-) -> B {
-    builder
-        .fork(
-            Redirection::Root,
-            RedirectModifier::Custom(Arc::new(modifier)),
-        )
-        .executes(CountedConditionalExecutor { expected, count })
-}
-
-/// The `if` and `unless` conditions as builder methods: each forks on to the rest of `execute`
-/// and, as the last node, reports whether the test passed.
-trait ConditionalBuilder: ArgumentBuilder {
-    fn conditional(self, modifier: fn(&CommandContext) -> RedirectModifierResult) -> Self {
-        add_conditional(self, modifier)
-    }
-
-    fn counted_conditional(
-        self,
-        expected: bool,
-        modifier: fn(&CommandContext) -> RedirectModifierResult,
-        count: ConditionCount,
-    ) -> Self {
-        add_counted_conditional(self, expected, modifier, count)
-    }
-}
-
-impl<B: ArgumentBuilder> ConditionalBuilder for B {}
-
-fn entity_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    let count = EntityArgumentType::get_optional_entities(context, "targets")?.len();
-    Ok((count > 0).then_some(count))
-}
-
-fn blocks_all_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    count_matching_blocks(context, false)
-}
-
-fn blocks_masked_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    count_matching_blocks(context, true)
-}
-
-fn data_block_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    count_matching_data(context, true, false).map(|count| (count > 0).then_some(count))
-}
-
-fn data_entity_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    count_matching_data(context, false, true).map(|count| (count > 0).then_some(count))
-}
-
-fn data_storage_count(context: &CommandContext) -> Result<Option<usize>, CommandSyntaxError> {
-    count_matching_data(context, false, false).map(|count| (count > 0).then_some(count))
 }
 
 fn execute_if_score_matches_modifier(
@@ -842,16 +744,6 @@ fn count_blocks_match(
         let min_z = start.0.z.min(end.0.z);
         let max_z = start.0.z.max(end.0.z);
 
-        let volume = (i64::from(max_x) - i64::from(min_x) + 1)
-            * (i64::from(max_y) - i64::from(min_y) + 1)
-            * (i64::from(max_z) - i64::from(min_z) + 1);
-        if volume > MAX_TEST_AREA {
-            return Err(ERROR_BLOCKS_TOO_BIG.create_without_context_args_slice(&[
-                TextComponent::text(MAX_TEST_AREA.to_string()),
-                TextComponent::text(volume.to_string()),
-            ]));
-        }
-
         let dx = destination.0.x - min_x;
         let dy = destination.0.y - min_y;
         let dz = destination.0.z - min_z;
@@ -862,14 +754,10 @@ fn count_blocks_match(
                 for x in min_x..=max_x {
                     let src_pos = BlockPos::new(x, y, z);
                     let dst_pos = BlockPos::new(x + dx, y + dy, z + dz);
-                    let (Some(src_state), Some(dst_state)) = (
-                        world.get_block_state_id_if_loaded(&src_pos),
-                        world.get_block_state_id_if_loaded(&dst_pos),
-                    ) else {
-                        return Err(ERROR_AREA_NOT_LOADED.create_without_context());
-                    };
+                    let src_block = world.get_block(&src_pos);
+                    let dst_block = world.get_block(&dst_pos);
 
-                    if masked && src_state == Block::AIR.default_state.id {
+                    if masked && src_block.is_air() {
                         continue;
                     }
                     if src_block != dst_block {
@@ -929,15 +817,6 @@ fn check_data_matches(
     is_block: bool,
     is_entity: bool,
 ) -> Result<bool, CommandSyntaxError> {
-    Ok(count_matching_data(context, is_block, is_entity)? > 0)
-}
-
-/// Vanilla `checkMatchingData`: how many tags the path finds.
-fn count_matching_data(
-    context: &CommandContext,
-    is_block: bool,
-    is_entity: bool,
-) -> Result<usize, CommandSyntaxError> {
     let path = context.get_argument::<NbtPath>("path")?;
     let tags = if is_block {
         let pos = BlockPosArgumentType::get_block_pos(context, "pos")?;
@@ -957,7 +836,7 @@ fn count_matching_data(
         let data = accessor.get_data()?;
         path.get(&NbtTag::Compound(data))?
     };
-    Ok(tags.len())
+    Ok(!tags.is_empty())
 }
 
 fn execute_if_data_block_modifier(
@@ -1862,37 +1741,6 @@ mod tests {
                     get_score_value(&scoreboard, "#target", criterion).unwrap(),
                     Some(value)
                 );
-            }
-        }
-    }
-
-    /// G6-30: every condition can end the command, so `execute if ...` without `run` reports
-    /// whether the test passed instead of failing as incomplete.
-    #[test]
-    fn every_condition_can_end_the_command() {
-        let mut dispatcher = CommandDispatcher::new();
-        register(&mut dispatcher, &PermissionRegistry::default());
-        let source = Arc::new(CommandSource::dummy());
-        for condition in ["if", "unless"] {
-            for test in [
-                "entity @e",
-                "block ~ ~ ~ minecraft:stone",
-                "loaded ~ ~ ~",
-                "dimension minecraft:overworld",
-                "biome ~ ~ ~ minecraft:plains",
-                "blocks ~ ~ ~ ~1 ~1 ~1 ~5 ~ ~ all",
-                "blocks ~ ~ ~ ~1 ~1 ~1 ~5 ~ ~ masked",
-                "data block ~ ~ ~ Items",
-                "data entity @s Pos",
-                "data storage minecraft:test value",
-                "stopwatch minecraft:test 1..",
-                "score Fake test matches 1..",
-            ] {
-                let input = format!("execute {condition} {test}");
-                let result = dispatcher.parse_input(&input, &source);
-                assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
-                assert_eq!(result.reader.remaining_length(), 0, "{input}");
-                assert!(result.context.build(&input).command.is_some(), "{input}");
             }
         }
     }

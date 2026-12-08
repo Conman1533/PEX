@@ -19,7 +19,7 @@ use webrtc::{
 
 use super::{
     ice_router::{proxy_answer, proxy_offer},
-    identity::{add_server_identity, authenticate_client_offer, offer_identity_kid},
+    identity::{add_server_identity, authenticate_client_offer},
     session::NetherNetSession,
     state::NetherNetState,
 };
@@ -59,14 +59,22 @@ async fn negotiate_inner(
     let (offer, client_public_key) = {
         let offer = offer.to_string();
         let require_identity = direct_ip && state.require_client_identity;
-        let oidc_verifier = match (&state.oidc_verifier, offer_identity_kid(&offer)) {
-            (Some(keys), Some(kid)) => keys.for_kid(&kid).await,
-            (Some(keys), None) => keys.current(),
-            (None, _) => None,
+        let oidc_verifier = if require_identity {
+            Some(
+                state
+                    .oidc_verifier
+                    .as_ref()
+                    .and_then(|cell| cell.get())
+                    .cloned()
+                    .ok_or_else(|| "Bedrock authentication keys are not ready".to_owned())?,
+            )
+        } else {
+            state
+                .oidc_verifier
+                .as_ref()
+                .and_then(|cell| cell.get())
+                .cloned()
         };
-        if require_identity && oidc_verifier.is_none() {
-            return Err("Bedrock authentication keys are not ready".to_owned());
-        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let compute_pool = state.server.upgrade().map(|s| s.compute_pool.clone());
         let compute_task = move || {
@@ -218,31 +226,6 @@ async fn build_peer(
         )
         .await
         .map_err(|error| error.to_string())?,
-    ))
-}
-
-/// A session whose peer never connects, for unit tests.
-#[cfg(test)]
-pub async fn test_session() -> Arc<NetherNetSession> {
-    struct NoEvents;
-    #[async_trait]
-    impl PeerConnectionEventHandler for NoEvents {}
-
-    let peer = Box::pin(
-        PeerConnectionBuilder::new()
-            .with_configuration(rtc_configuration(&[]))
-            .with_handler(Arc::new(NoEvents))
-            .with_udp_addrs(vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))])
-            .build(),
-    )
-    .await
-    .expect("peer connection");
-    let (incoming, _) = mpsc::channel(1);
-    Arc::new(NetherNetSession::new(
-        Arc::new(peer),
-        None,
-        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 19132)),
-        incoming,
     ))
 }
 

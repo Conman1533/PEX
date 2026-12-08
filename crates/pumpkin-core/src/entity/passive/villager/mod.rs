@@ -853,7 +853,7 @@ impl VillagerEntity {
         }
     }
 
-    fn send_updated_trade_offers(&self, player: &Arc<Player>) {
+    fn resend_offers_to_player(&self, player: &Arc<Player>) {
         let trading_player = *self
             .trading_player
             .lock()
@@ -2010,90 +2010,6 @@ mod tests {
     use pumpkin_util::version::JavaMinecraftVersion;
 
     use super::*;
-    use pumpkin_data::entity::EntityType;
-
-    fn spawn_villager(world: &Arc<World>) -> Arc<dyn EntityBase> {
-        crate::entity::r#type::from_type(
-            &EntityType::VILLAGER,
-            Vector3::new(0.5, 64.0, 0.5),
-            world,
-            Uuid::new_v4(),
-        )
-    }
-
-    fn as_villager(entity: &Arc<dyn EntityBase>) -> &VillagerEntity {
-        entity
-            .cast_any()
-            .downcast_ref::<VillagerEntity>()
-            .expect("a villager")
-    }
-
-    #[tokio::test]
-    async fn job_site_and_home_save_as_brain_memories() {
-        let world = crate::world::test_world();
-        let entity = spawn_villager(&world);
-        let villager = as_villager(&entity);
-        let job_site = GlobalPos::in_world(&world, BlockPos::new(3, 64, 4)).unwrap();
-        let home = GlobalPos::in_world(&world, BlockPos::new(-2, 65, 7)).unwrap();
-        villager.mob_entity.with_brain(villager, |brain| {
-            brain.set(types::JOB_SITE, job_site);
-            brain.set(types::HOME, home);
-        });
-
-        let mut nbt = NbtCompound::new();
-        entity.write_nbt(&mut nbt);
-        let memories = nbt
-            .get_compound("Brain")
-            .and_then(|brain| brain.get_compound("memories"))
-            .expect("Brain.memories");
-        assert!(memories.get_compound("minecraft:job_site").is_some());
-        assert!(memories.get_compound("minecraft:home").is_some());
-        for legacy in ["JobSiteX", "JobSitePending", "HomeX", "LastWorkedAtPoi"] {
-            assert!(nbt.get(legacy).is_none(), "{legacy} is written");
-        }
-
-        let loaded = spawn_villager(&world);
-        loaded.read_nbt_non_mut(&nbt);
-        let loaded = as_villager(&loaded);
-        assert_eq!(loaded.get_job_site(), Some(job_site.pos));
-        assert_eq!(loaded.get_home(), Some(home.pos));
-    }
-
-    #[tokio::test]
-    async fn pre_2_0_job_site_and_home_keys_become_memories() {
-        let world = crate::world::test_world();
-        let mut nbt = NbtCompound::new();
-        spawn_villager(&world).write_nbt(&mut nbt);
-        for (key, value) in [
-            ("JobSiteX", 3),
-            ("JobSiteY", 64),
-            ("JobSiteZ", 4),
-            ("BedX", -2),
-            ("BedY", 65),
-            ("BedZ", 7),
-        ] {
-            nbt.put_int(key, value);
-        }
-        nbt.put_bool("JobSitePending", true);
-        nbt.put_long("LastWorkedAtPoi", 1234);
-
-        let entity = spawn_villager(&world);
-        entity.read_nbt_non_mut(&nbt);
-        let villager = as_villager(&entity);
-        let (potential, job_site, home, worked) =
-            villager.mob_entity.with_brain(villager, |brain| {
-                (
-                    brain.get(types::POTENTIAL_JOB_SITE).map(|pos| pos.pos),
-                    brain.get(types::JOB_SITE).map(|pos| pos.pos),
-                    brain.get(types::HOME).map(|pos| pos.pos),
-                    brain.get(types::LAST_WORKED_AT_POI).copied(),
-                )
-            });
-        assert_eq!(potential, Some(BlockPos::new(3, 64, 4)));
-        assert_eq!(job_site, None);
-        assert_eq!(home, Some(BlockPos::new(-2, 65, 7)));
-        assert_eq!(worked, Some(1234));
-    }
 
     #[test]
     fn villager_data_metadata_uses_the_villager_tracker_slot() {

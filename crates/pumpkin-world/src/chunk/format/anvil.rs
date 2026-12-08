@@ -15,9 +15,7 @@ use tracing::warn;
 use crate::chunk::{
     ChunkParsingError, ChunkReadingError, ChunkSerializingError, ChunkWritingError,
     CompressionError,
-    io::{
-        Dirtiable, RegionFile, chunk_in_region, read_exact_at, write_all_at, write_file_atomically,
-    },
+    io::{Dirtiable, RegionFile, read_exact_at, write_all_at, write_file_atomically},
 };
 
 /// The side size of a region in chunks (one region is 32x32 chunks)
@@ -548,9 +546,9 @@ impl AnvilRegion {
     }
 
     fn external_path(&self, index: usize) -> PathBuf {
-        let chunk = chunk_in_region(self.region, index);
-        self.path
-            .with_file_name(format!("c.{}.{}.mcc", chunk.x, chunk.y))
+        let x = self.region.x * REGION_SIZE as i32 + (index % REGION_SIZE) as i32;
+        let z = self.region.y * REGION_SIZE as i32 + (index / REGION_SIZE) as i32;
+        self.path.with_file_name(format!("c.{x}.{z}.mcc"))
     }
 
     /// Whether the record at `location` points to a `.mcc` file. Stubs take one sector, so
@@ -817,15 +815,6 @@ impl RegionFile for AnvilRegion {
 pub trait SingleChunkDataSerializer: Send + Sync + Sized + Dirtiable + 'static {
     fn to_bytes(&self) -> Result<Bytes, ChunkSerializingError>;
     fn from_bytes(bytes: &Bytes, pos: Vector2<i32>) -> Result<Self, ChunkReadingError>;
-    /// [`Self::from_bytes`] for data read from `dimension`'s folder, which older vanilla data
-    /// needs to be upgraded right (roadmap D7-2).
-    fn from_bytes_in(
-        bytes: &Bytes,
-        pos: Vector2<i32>,
-        _dimension: &str,
-    ) -> Result<Self, ChunkReadingError> {
-        Self::from_bytes(bytes, pos)
-    }
     fn to_pump_bytes(&self) -> Result<Bytes, ChunkSerializingError> {
         self.to_bytes()
     }

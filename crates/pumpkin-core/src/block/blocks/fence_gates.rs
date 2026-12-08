@@ -79,7 +79,7 @@ pub fn toggle_fence_gate(
         fence_gate_props.to_state_id(block),
         BlockFlags::NOTIFY_LISTENERS,
     );
-    new_state
+    fence_gate_props.to_state_id(block)
 }
 
 #[pumpkin_block_from_tag("minecraft:fence_gates")]

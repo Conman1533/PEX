@@ -44,23 +44,6 @@ impl Default for TamableData {
 pub trait TamableAnimal: Animal {
     fn get_tamable_data(&self) -> &TamableData;
 
-    /// Vanilla `TamableAnimal.feed`: heals by the food's nutrition, or by `default_heal` for
-    /// items without one.
-    fn feed(
-        &self,
-        player: &Player,
-        item_stack: &mut ItemStack,
-        healing_factor: f32,
-        default_heal: f32,
-    ) {
-        let heal = item_stack
-            .get_data_component::<FoodImpl>()
-            .map_or(default_heal, |food| healing_factor * food.nutrition as f32);
-        item_stack.decrement_unless_creative(player.gamemode.load(), 1);
-        self.get_mob_entity().living_entity.heal(heal);
-        self.play_eating_sound();
-    }
-
     fn is_tame(&self) -> bool {
         self.get_tamable_data().is_tame.load(Relaxed)
     }
@@ -170,7 +153,6 @@ pub trait TamableAnimal: Animal {
 
     fn tame(&self, player_id: Uuid) {
         self.set_tame(true);
-        self.apply_taming_side_effects();
         self.set_owner(Some(player_id));
         let mob_entity = self.get_mob_entity();
         let entity = &mob_entity.living_entity.entity;
@@ -198,9 +180,6 @@ pub trait TamableAnimal: Animal {
         self.get_mob_entity().living_entity.heal(heal);
         self.play_eating_sound();
     }
-
-    /// Vanilla `applyTamingSideEffects`: runs when the animal is tamed or bred tame, not on load.
-    fn apply_taming_side_effects(&self) {}
 
     fn spawn_taming_particles(&self, success: bool) {
         use pumpkin_data::particle::Particle;

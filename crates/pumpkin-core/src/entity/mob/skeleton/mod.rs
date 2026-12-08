@@ -6,7 +6,6 @@ use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::Difficulty;
 
 use crate::entity::{
@@ -56,20 +55,9 @@ const INCREASED_NORMAL_ATTACK_INTERVAL: i32 = 70;
 
 pub struct SkeletonEntityBase {
     pub mob_entity: MobEntity,
-    hard_attack_interval: i32,
-    attack_interval: i32,
-    /// Vanilla runs `onEquipItem` on the server thread, but `/item replace` and `/loot replace`
-    /// reach it while the AI tick holds the goal selectors, so the reassessment waits for the next
-    /// tick.
-    reassess_weapon_goal_queued: AtomicBool,
 }
 
 impl SkeletonEntityBase {
-    pub const HARD_ATTACK_INTERVAL: i32 = 20;
-    pub const NORMAL_ATTACK_INTERVAL: i32 = 40;
-    pub const INCREASED_HARD_ATTACK_INTERVAL: i32 = 50;
-    pub const INCREASED_NORMAL_ATTACK_INTERVAL: i32 = 70;
-
     pub fn new(entity: Entity) -> Arc<Self> {
         Self::build(entity, &[], HARD_ATTACK_INTERVAL, NORMAL_ATTACK_INTERVAL)
     }
@@ -96,12 +84,7 @@ impl SkeletonEntityBase {
         attack_interval: i32,
     ) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
-        let mob = Self {
-            mob_entity,
-            hard_attack_interval,
-            attack_interval,
-            reassess_weapon_goal_queued: AtomicBool::new(false),
-        };
+        let mob = Self { mob_entity };
         let mob_arc = Arc::new(mob);
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
@@ -138,60 +121,12 @@ impl SkeletonEntityBase {
             );
             goal_selector.add_goal(6, Box::new(RandomLookAroundGoal::default()));
 
-            for target_type in extra_targets {
-                target_selector.add_goal(
-                    3,
-                    ActiveTargetGoal::with_default(&mob_arc.mob_entity, target_type, true),
-                );
-            }
             target_selector.add_goal(1, Box::new(RevengeGoal::new(true)));
             hunting::apply(target_selector, &mob_arc.mob_entity, extra);
             hunting::apply(target_selector, &mob_arc.mob_entity, SKELETON_HUNTS);
         };
 
-        mob_arc.reassess_weapon_goal();
         mob_arc
-    }
-
-    /// Vanilla `AbstractSkeleton.reassessWeaponGoal`: a bow in either hand gets the bow goal,
-    /// anything else the melee goal, both at priority 4.
-    pub fn reassess_weapon_goal(&self) {
-        let holding_bow = {
-            let equipment = self
-                .mob_entity
-                .living_entity
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // `ProjectileUtil.getWeaponHoldingHand` falls back to the off hand.
-            equipment.get(&EquipmentSlot::MAIN_HAND).item.id == Item::BOW.id
-                || equipment.get(&EquipmentSlot::OFF_HAND).item.id == Item::BOW.id
-        };
-        let goal_selector = &self.mob_entity.goals_selector;
-        goal_selector.remove_goal::<MeleeAttackGoal>(self);
-        goal_selector.remove_goal::<BowAttackGoal>(self);
-        if holding_bow {
-            let difficulty = self
-                .mob_entity
-                .living_entity
-                .entity
-                .world
-                .load()
-                .level_info
-                .load()
-                .difficulty;
-            let min_attack_interval = if difficulty == Difficulty::Hard {
-                self.hard_attack_interval
-            } else {
-                self.attack_interval
-            };
-            goal_selector.add_goal(
-                4,
-                Box::new(BowAttackGoal::new(1.0, min_attack_interval, 15.0)),
-            );
-        } else {
-            goal_selector.add_goal(4, Box::new(MeleeAttackGoal::new(1.2, false)));
-        }
     }
 }
 
@@ -238,24 +173,6 @@ pub fn wants_to_pick_up<M: Mob + ?Sized>(mob: &M, stack: &ItemStack) -> bool {
 impl Mob for SkeletonEntityBase {
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
-    }
-
-    fn mob_read_nbt(&self, _nbt: &NbtCompound) {
-        self.reassess_weapon_goal();
-    }
-
-    fn mob_tick(&self, _caller: &dyn EntityBase) {
-        if self
-            .reassess_weapon_goal_queued
-            .swap(false, Ordering::Relaxed)
-        {
-            self.reassess_weapon_goal();
-        }
-    }
-
-    fn on_equip_item(&self, _slot: &EquipmentSlot) {
-        self.reassess_weapon_goal_queued
-            .store(true, Ordering::Relaxed);
     }
 
     fn populate_default_equipment_slots(

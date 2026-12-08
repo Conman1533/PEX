@@ -19,7 +19,6 @@ pub struct EvokerFangsEntity {
 }
 
 impl EvokerFangsEntity {
-    /// `yaw` is in radians, like the vanilla `EvokerFangs` constructor.
     #[must_use]
     pub fn new(entity: Entity, warmup_ticks: u32, yaw: f32, owner: Option<&Entity>) -> Self {
         entity.set_rotation(yaw, 0.0);

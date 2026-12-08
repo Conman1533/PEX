@@ -67,13 +67,12 @@ impl BlockStateSampler {
         density: f32,
         veins: Option<&VeinSample>,
         height_estimator: &mut SurfaceHeightEstimateSampler,
-    ) -> (Option<&'static BlockState>, bool) {
+    ) -> Option<&'static BlockState> {
         match self {
-            Self::Aquifer(aquifer) => aquifer.apply(router, pos, density, height_estimator),
-            Self::Ore(ore) => (
-                veins.and_then(|veins| ore.sample(router, ore_random_deriver, pos, veins)),
-                false,
-            ),
+            Self::Aquifer(aquifer) => aquifer.apply(router, pos, density, height_estimator).0,
+            Self::Ore(ore) => {
+                veins.and_then(|veins| ore.sample(router, ore_random_deriver, pos, veins))
+            }
         }
     }
 }
@@ -96,21 +95,20 @@ impl ChainedBlockStateSampler {
         density: f32,
         veins: Option<&VeinSample>,
         height_estimator: &mut SurfaceHeightEstimateSampler,
-    ) -> (Option<&'static BlockState>, bool) {
+    ) -> Option<&'static BlockState> {
         for sampler in &mut self.samplers {
-            let (state, schedule_fluid_update) = sampler.sample(
+            if let Some(state) = sampler.sample(
                 router,
                 ore_random_deriver,
                 pos,
                 density,
                 veins,
                 height_estimator,
-            );
-            if state.is_some() {
-                return (state, schedule_fluid_update);
+            ) {
+                return Some(state);
             }
         }
-        (None, false)
+        None
     }
 }
 
@@ -205,8 +203,6 @@ impl<'a> ChunkNoiseGenerator<'a> {
         ChunkDensities { density, veins }
     }
 
-    /// The block at `pos`, and whether the aquifer asks for a fluid update there
-    /// (vanilla `Aquifer.shouldScheduleFluidUpdate`).
     pub fn sample_block_state(
         &mut self,
         ore_random_deriver: &XoroshiroSplitter,
@@ -214,7 +210,7 @@ impl<'a> ChunkNoiseGenerator<'a> {
         density: f32,
         veins: Option<&VeinSample>,
         height_estimator: &mut SurfaceHeightEstimateSampler,
-    ) -> (Option<&'static BlockState>, bool) {
+    ) -> Option<&'static BlockState> {
         self.state_sampler.sample(
             &mut self.router,
             ore_random_deriver,

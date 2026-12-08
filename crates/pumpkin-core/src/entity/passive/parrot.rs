@@ -22,12 +22,7 @@ use crate::entity::{
         look_at_entity::LookAtEntityGoal, sit_when_ordered_to::SitWhenOrderedToGoal,
         swim::SwimGoal, water_avoiding_random_flying::WaterAvoidingRandomFlyingGoal,
     },
-    ai::{control::flying_move_control::FlyingMoveControl, pathfinder::Navigator},
     mob::{Mob, MobEntity},
-    passive::{
-        animal::Animal,
-        tamable::{TamableAnimal, TamableData},
-    },
     player::Player,
 };
 
@@ -386,8 +381,6 @@ impl Mob for ParrotEntity {
         &self.mob_entity
     }
 
-    /// Vanilla `Parrot.mobInteract`: seeds tame a wild parrot, the owner toggles sitting on a
-    /// perched (not flying) parrot, cookies kill it.
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         use super::tamable::TamableAnimal;
         if !self.is_tame() && item_stack.item.has_tag(&tag::Item::MINECRAFT_PARROT_FOOD) {

@@ -31,6 +31,7 @@ impl Default for PVPConfig {
             hurt_animation: true,
             protect_creative: true,
             knockback: true,
+            swing: true,
         }
     }
 }

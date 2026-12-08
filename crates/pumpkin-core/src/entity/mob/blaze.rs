@@ -19,8 +19,7 @@ use crate::entity::{
         pathfinder::node::PathType,
         util::RandomExt,
     },
-    mob::{Mob, MobEntity, is_in_water_or_rain},
-    util::RandomExt,
+    mob::{Mob, MobEntity},
 };
 
 /// Vanilla `allowedHeightOffset` start value and the center of its re-roll.
@@ -107,10 +106,6 @@ impl BlazeEntity {
 }
 
 impl Mob for BlazeEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityBlazeAmbient)
-    }
-
     fn get_mob_entity(&self) -> &MobEntity {
         &self.entity
     }
@@ -177,39 +172,6 @@ impl Mob for BlazeEntity {
             base_entity
                 .velocity
                 .store(Vector3::new(vel.x, vel.y * 0.6, vel.z));
-        }
-    }
-
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        if self
-            .next_height_offset_change_tick
-            .fetch_sub(1, Ordering::Relaxed)
-            <= 1
-        {
-            self.next_height_offset_change_tick
-                .store(HEIGHT_OFFSET_CHANGE_INTERVAL, Ordering::Relaxed);
-            let mut rng = self.get_random();
-            self.allowed_height_offset.store(rng.triangle(
-                f64::from(INITIAL_ALLOWED_HEIGHT_OFFSET),
-                HEIGHT_OFFSET_SPREAD,
-            ) as f32);
-        }
-
-        let Some(target) = self.entity.get_target() else {
-            return;
-        };
-        let entity = &self.entity.living_entity.entity;
-        if target.get_entity().get_eye_y()
-            > entity.get_eye_y() + f64::from(self.allowed_height_offset.load())
-            && self.can_attack(target.as_ref())
-        {
-            let velocity = entity.velocity.load();
-            entity.velocity.store(Vector3::new(
-                velocity.x,
-                velocity.y + (ASCENT_ACCELERATION - velocity.y) * ASCENT_ACCELERATION,
-                velocity.z,
-            ));
-            entity.velocity_dirty.store(true, Ordering::SeqCst);
         }
     }
 }

@@ -3,26 +3,12 @@ use crate::entity::ai::util::{default_random_pos, land_random_pos};
 use crate::entity::{ai::pathfinder::NavigatorGoal, mob::Mob};
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 type PositionProvider = fn(&dyn Mob) -> Option<Vector3<f64>>;
 
 pub const DEFAULT_INTERVAL: i32 = 120;
-/// Vanilla `WaterAvoidingRandomStrollGoal.PROBABILITY`.
 pub const PROBABILITY: f32 = 0.001;
 const NO_ACTION_TIME_LIMIT: i32 = 100;
-
-/// Which vanilla `getPosition` override picks the next spot.
-#[derive(Clone, Copy)]
-enum Position {
-    /// `RandomStrollGoal`.
-    Default,
-    /// `RandomSwimmingGoal`.
-    Swimming,
-    /// `WaterAvoidingRandomStrollGoal`.
-    WaterAvoiding { probability: f32 },
-}
 
 pub struct WanderAroundGoal {
     goal_control: Controls,
@@ -45,10 +31,6 @@ impl WanderAroundGoal {
 
     #[must_use]
     pub const fn with_interval(speed: f64, interval: i32) -> Self {
-        Self::with_position(speed, interval, Position::Default)
-    }
-
-    const fn with_position(speed: f64, interval: i32, position: Position) -> Self {
         Self {
             goal_control: Controls::MOVE,
             speed,
@@ -63,14 +45,6 @@ impl WanderAroundGoal {
         }
     }
 
-    /// Vanilla's `RandomSwimmingGoal`: the same stroll, to random spots in water.
-    #[must_use]
-    pub const fn swimming(speed: f64, interval: i32) -> Self {
-        Self::with_position(speed, interval, Position::Swimming)
-    }
-
-    /// Vanilla's `WaterAvoidingRandomStrollGoal`: land spots only, except for a rare default stroll
-    /// with [`PROBABILITY`].
     #[must_use]
     pub const fn water_avoiding(speed: f64) -> Self {
         Self::water_avoiding_with_probability(speed, PROBABILITY)
@@ -107,33 +81,9 @@ impl WanderAroundGoal {
         self.force_trigger = true;
     }
 
-    /// Vanilla `Goal.setFlags`, for mobs whose stroll also takes the look control.
-    #[must_use]
-    pub const fn with_controls(mut self, controls: Controls) -> Self {
-        self.goal_control = controls;
-        self
-    }
-
-    /// Storing `true` in `trigger` acts like [`Self::trigger`], for a mob that keeps no handle
-    /// on its goals (vanilla `Guardian.hurtServer` calls `randomStrollGoal.trigger()`).
-    #[must_use]
-    pub fn with_shared_trigger(mut self, trigger: Arc<AtomicBool>) -> Self {
-        self.shared_trigger = Some(trigger);
-        self
-    }
-
-    fn forced(&self) -> bool {
-        self.force_trigger
-            || self
-                .shared_trigger
-                .as_ref()
-                .is_some_and(|trigger| trigger.load(Ordering::Relaxed))
-    }
-
     pub const fn set_interval(&mut self, interval: i32) {
         self.interval = interval;
     }
-}
 
     fn get_position(&self, mob: &dyn Mob) -> Option<Vector3<f64>> {
         if let Some(position) = self.position {
@@ -194,14 +144,11 @@ impl Goal for WanderAroundGoal {
             }
         }
 
-        self.target = self.position.get(mob);
+        self.target = self.get_position(mob);
         if self.target.is_none() {
             return false;
         }
         self.force_trigger = false;
-        if let Some(trigger) = &self.shared_trigger {
-            trigger.store(false, Ordering::Relaxed);
-        }
         true
     }
 

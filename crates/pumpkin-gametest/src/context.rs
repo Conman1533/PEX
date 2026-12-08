@@ -5,8 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use async_trait::async_trait;
 use pumpkin_data::{Block, BlockStateId};
-use pumpkin_nbt::{NbtCompound, tag::NbtTag};
-use pumpkin_util::GameMode;
+use pumpkin_nbt::NbtCompound;
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use pumpkin_world::world::BlockFlags;
 
@@ -15,9 +14,6 @@ use crate::error::{GameTestError, GameTestResult};
 use crate::structure::{TestStructureInstance, expand_structure};
 use crate::world::{GameTestWorld, SimulatedPlayer};
 use pumpkin_util::GameMode;
-
-/// Vanilla `GameTestHelper.makeMockServerPlayerInLevel`'s profile name.
-const MOCK_PLAYER_NAME: &str = "test-mock-player";
 
 pub type BoxedGameTestFuture = Pin<Box<dyn Future<Output = GameTestResult<()>> + Send>>;
 pub type GameTestCallback = Box<dyn FnMut(GameTestContext) -> BoxedGameTestFuture + Send + Sync>;
@@ -501,12 +497,6 @@ impl GameTestContext {
         self.world.use_block(&position).await
     }
 
-    /// Block light and sky light at a position relative to the test.
-    pub async fn light_levels(&self, relative: &BlockPos) -> GameTestResult<(u8, u8)> {
-        let position = self.absolute_pos(relative);
-        self.world.light_levels(&position).await
-    }
-
     pub async fn random_tick(&self, relative: &BlockPos) -> GameTestResult<()> {
         let position = self.absolute_pos(relative);
         self.world.random_tick(&position).await
@@ -580,57 +570,6 @@ impl GameTestContext {
     ) -> GameTestResult<()> {
         let position = self.absolute_vec(relative);
         self.world.spawn_item(item_name, count, position).await
-    }
-
-    /// Adds a creative mode player holding `held_item` at `relative` for the rest of the
-    /// attempt (vanilla `makeMockServerPlayerInLevel`). Mobs see it like any other player.
-    pub async fn spawn_mock_player_at(
-        &self,
-        held_item: &str,
-        relative: Vector3<f64>,
-    ) -> GameTestResult<()> {
-        self.spawn_named_mock_player_at(MOCK_PLAYER_NAME, GameMode::Creative, held_item, relative)
-            .await
-    }
-
-    /// Like [`Self::spawn_mock_player_at`], in survival mode (vanilla
-    /// `makeMockServerPlayer(GameType.SURVIVAL)`), so hostile mobs can target it.
-    pub async fn spawn_survival_mock_player_at(
-        &self,
-        held_item: &str,
-        relative: Vector3<f64>,
-    ) -> GameTestResult<()> {
-        self.spawn_named_mock_player_at(MOCK_PLAYER_NAME, GameMode::Survival, held_item, relative)
-            .await
-    }
-
-    /// Like [`Self::spawn_mock_player_at`], for a player called `name` in `game_mode`.
-    pub async fn spawn_named_mock_player_at(
-        &self,
-        name: &str,
-        game_mode: GameMode,
-        held_item: &str,
-        relative: Vector3<f64>,
-    ) -> GameTestResult<()> {
-        let position = self.absolute_vec(relative);
-        self.world
-            .spawn_mock_player(name, game_mode, held_item, position)
-            .await
-    }
-
-    /// The player from [`Self::spawn_mock_player_at`] right-clicks every living `entity_name`
-    /// touching the relative box with the item it holds, such as wheat to feed animals. Returns
-    /// how many of them took the interaction.
-    pub async fn mock_player_interact_with_entities(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-    ) -> GameTestResult<usize> {
-        let (_, min, max) = self.absolute_box(&relative_min, &relative_max);
-        self.world
-            .mock_player_interact_with_entities(MOCK_PLAYER_NAME, entity_name, min, max)
-            .await
     }
 
     pub async fn set_container_item(
@@ -844,14 +783,14 @@ impl GameTestContext {
         })
     }
 
-    /// The world-space box between two relative corners, whichever way the test is rotated.
-    fn absolute_box(
+    pub async fn assert_entity_present_in_box(
         &self,
-        relative_min: &BlockPos,
-        relative_max: &BlockPos,
-    ) -> (BlockPos, Vector3<f64>, Vector3<f64>) {
-        let abs_a = self.absolute_pos(relative_min);
-        let abs_b = self.absolute_pos(relative_max);
+        entity_name: &str,
+        relative_min: BlockPos,
+        relative_max: BlockPos,
+    ) -> GameTestResult<()> {
+        let abs_a = self.absolute_pos(&relative_min);
+        let abs_b = self.absolute_pos(&relative_max);
         let min = Vector3::new(
             f64::from(abs_a.0.x.min(abs_b.0.x)),
             f64::from(abs_a.0.y.min(abs_b.0.y)),
@@ -862,16 +801,6 @@ impl GameTestContext {
             f64::from(abs_a.0.y.max(abs_b.0.y)),
             f64::from(abs_a.0.z.max(abs_b.0.z)),
         );
-        (abs_a, min, max)
-    }
-
-    pub async fn assert_entity_present_in_box(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-    ) -> GameTestResult<()> {
-        let (abs_a, min, max) = self.absolute_box(&relative_min, &relative_max);
         let count = self
             .world
             .entity_count_in_box(entity_name, min, max)
@@ -886,139 +815,6 @@ impl GameTestContext {
                 "expected entity '{entity_name}' in box {relative_min}..{relative_max}"
             ),
         })
-    }
-
-    /// Vanilla `assertEntityNotPresent(EntityType, AABB)`: no entity of the type touches the box.
-    pub async fn assert_entity_not_present_in_box(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-    ) -> GameTestResult<()> {
-        let (abs_a, min, max) = self.absolute_box(&relative_min, &relative_max);
-        let count = self
-            .world
-            .entity_count_in_box(entity_name, min, max)
-            .await?;
-        if count == 0 {
-            return Ok(());
-        }
-        Err(GameTestError::Assertion {
-            tick: self.tick,
-            position: Some(abs_a),
-            message: format!(
-                "unexpected entity '{entity_name}' in box {relative_min}..{relative_max} (found {count})"
-            ),
-        })
-    }
-
-    /// Vanilla `assertEntityData` with `Mob::getTarget`: every living `entity_name` touching the
-    /// box targets an entity of type `expected`, or nothing when `expected` is `None`.
-    pub async fn assert_entity_target(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-        expected: Option<&str>,
-    ) -> GameTestResult<()> {
-        let (abs_a, min, max) = self.absolute_box(&relative_min, &relative_max);
-        let targets = self.world.mob_targets_in_box(entity_name, min, max).await?;
-        let expected = expected.map(|id| normalize_resource_id(id.to_owned()));
-        let wrong = targets.iter().find(|target| **target != expected);
-        let message = match (targets.is_empty(), wrong) {
-            (true, _) => {
-                format!("expected entity '{entity_name}' in box {relative_min}..{relative_max}")
-            }
-            (false, Some(actual)) => format!(
-                "expected '{entity_name}' to target {}, found {}",
-                expected.as_deref().unwrap_or("nothing"),
-                actual.as_deref().unwrap_or("nothing")
-            ),
-            (false, None) => return Ok(()),
-        };
-        Err(GameTestError::Assertion {
-            tick: self.tick,
-            position: Some(abs_a),
-            message,
-        })
-    }
-
-    /// Vanilla `assertEntityIsHolding`: some living `entity_name` touching the box holds
-    /// `item_name` in either hand.
-    pub async fn assert_entity_is_holding(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-        item_name: &str,
-    ) -> GameTestResult<()> {
-        let (abs_a, min, max) = self.absolute_box(&relative_min, &relative_max);
-        let hands = self.world.held_items_in_box(entity_name, min, max).await?;
-        let item = normalize_resource_id(item_name.to_owned());
-        if hands.iter().flatten().any(|held| *held == item) {
-            return Ok(());
-        }
-        let message = if hands.is_empty() {
-            format!("expected entity '{entity_name}' in box {relative_min}..{relative_max}")
-        } else {
-            format!("expected '{entity_name}' holding '{item}', found {hands:?}")
-        };
-        Err(GameTestError::Assertion {
-            tick: self.tick,
-            position: Some(abs_a),
-            message,
-        })
-    }
-
-    /// Every living `entity_name` touching the box has `expected` at the NBT path `path`
-    /// (`/data get entity` syntax), like `execute if data entity <path>` checked against a value.
-    pub async fn assert_entity_nbt(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-        path: &str,
-        expected: &NbtTag,
-    ) -> GameTestResult<()> {
-        let (abs_a, min, max) = self.absolute_box(&relative_min, &relative_max);
-        let found = self
-            .world
-            .entity_nbt_at_path(entity_name, min, max, path)
-            .await?;
-        let wrong = found.iter().find(|tags| !tags.contains(expected));
-        let message = match (found.is_empty(), wrong) {
-            (true, _) => {
-                format!("expected entity '{entity_name}' in box {relative_min}..{relative_max}")
-            }
-            (false, Some(tags)) => {
-                let tags: Vec<String> = tags.iter().map(ToString::to_string).collect();
-                format!(
-                    "expected '{entity_name}' to have {expected} at {path}, found [{}]",
-                    tags.join(", ")
-                )
-            }
-            (false, None) => return Ok(()),
-        };
-        Err(GameTestError::Assertion {
-            tick: self.tick,
-            position: Some(abs_a),
-            message,
-        })
-    }
-
-    /// The tags at the NBT path `path` (`/data get entity` syntax) of each living `entity_name`
-    /// touching the box, for checks [`Self::assert_entity_nbt`] can't express.
-    pub async fn entity_nbt_values(
-        &self,
-        entity_name: &str,
-        relative_min: BlockPos,
-        relative_max: BlockPos,
-        path: &str,
-    ) -> GameTestResult<Vec<Vec<NbtTag>>> {
-        let (_, min, max) = self.absolute_box(&relative_min, &relative_max);
-        self.world
-            .entity_nbt_at_path(entity_name, min, max, path)
-            .await
     }
 
     pub async fn assert_item_entity_present(

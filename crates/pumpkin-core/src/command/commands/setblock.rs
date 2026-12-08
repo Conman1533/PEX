@@ -1,7 +1,5 @@
 use pumpkin_data::translation;
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::PermissionLvl;
-use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
 use pumpkin_world::world::BlockFlags;
@@ -13,7 +11,6 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
-use crate::world::World;
 
 const DESCRIPTION: &str = "Place a block.";
 const PERMISSION: &str = "minecraft:command.setblock";

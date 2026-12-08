@@ -81,7 +81,7 @@ impl RangedCrossbowAttackGoal {
         })
     }
 
-    pub(crate) fn shoot(mob: &dyn Mob, target: &Arc<dyn EntityBase>) {
+    fn shoot(mob: &dyn Mob, target: &Arc<dyn EntityBase>) {
         let entity = mob.get_entity();
         let world = entity.world.load();
         let world_full = entity.world.load_full();
@@ -230,7 +230,6 @@ impl Goal for RangedCrossbowAttackGoal {
                         current_progress: mob_pos,
                         destination: target_pos,
                         speed: move_speed,
-                        reach_range: 1,
                     });
                 }
                 self.update_path_delay = mob.get_random().random_range(20..=40);

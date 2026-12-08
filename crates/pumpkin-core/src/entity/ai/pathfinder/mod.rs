@@ -253,8 +253,6 @@ pub struct NavigatorGoal {
     pub current_progress: Vector3<f64>,
     pub destination: Vector3<f64>,
     pub speed: f64,
-    /// Vanilla `reachRange`: how many blocks (Manhattan) short of the destination a path may end.
-    pub reach_range: i32,
 }
 
 impl NavigatorGoal {
@@ -268,7 +266,6 @@ impl NavigatorGoal {
             current_progress,
             destination,
             speed,
-            reach_range: 1,
         }
     }
 }
@@ -868,7 +865,7 @@ impl PathNavigation {
             self.has_pending_path = false;
             if let Some(goal) = self.current_goal {
                 // Vanilla moveTo(Path): an equivalent route keeps the installed path and its progress.
-                match self.create_path(entity, goal.destination, goal.reach_range) {
+                match self.create_path(entity, goal.destination, 1) {
                     Some(path) if path.same_as(self.path.as_ref()) => {}
                     path => self.path = path,
                 }
@@ -1185,8 +1182,6 @@ impl PathNavigation {
 
 pub struct GroundPathNavigation {
     pub inner: PathNavigation,
-    /// Vanilla `StriderPathNavigation`: a lava block is a stable destination too.
-    pub lava_is_stable: bool,
 }
 
 impl Default for GroundPathNavigation {
@@ -1200,7 +1195,6 @@ impl GroundPathNavigation {
     pub fn new() -> Self {
         Self {
             inner: PathNavigation::new(EvaluatorKind::Walk(WalkNodeEvaluator::default())),
-            lava_is_stable: false,
         }
     }
 }
@@ -1208,11 +1202,6 @@ impl GroundPathNavigation {
 impl PathNavigationTrait for GroundPathNavigation {
     fn set_progress(&mut self, goal: NavigatorGoal) {
         self.inner.set_progress(goal);
-    }
-
-    fn is_stable_destination(&self, world: &World, pos: &BlockPos) -> bool {
-        (self.lava_is_stable && world.get_block(pos).id == pumpkin_data::Block::LAVA.id)
-            || world.get_block_state(&pos.down()).is_solid_render()
     }
 
     fn set_speed(&mut self, speed: f64) {
@@ -2333,13 +2322,8 @@ impl PathNavigationTrait for WallClimberNavigation {
     }
 }
 
-/// A mob's own `PathNavigation.isStableDestination`, such as vanilla `TurtlePathNavigation`'s.
-pub type StableDestination = std::sync::Arc<dyn Fn(&World, &BlockPos) -> bool + Send + Sync>;
-
 pub struct AmphibiousPathNavigation {
     pub inner: PathNavigation,
-    /// Replaces vanilla `AmphibiousPathNavigation.isStableDestination` when set.
-    pub stable_destination: Option<StableDestination>,
 }
 
 impl Default for AmphibiousPathNavigation {
@@ -2355,7 +2339,6 @@ impl AmphibiousPathNavigation {
             inner: PathNavigation::new(EvaluatorKind::Amphibious(AmphibiousNodeEvaluator::new(
                 prefers_shallow_swimming,
             ))),
-            stable_destination: None,
         }
     }
 
@@ -2370,14 +2353,6 @@ impl AmphibiousPathNavigation {
 }
 
 impl PathNavigationTrait for AmphibiousPathNavigation {
-    /// Vanilla `AmphibiousPathNavigation.isStableDestination`: anything but air below.
-    fn is_stable_destination(&self, world: &World, pos: &BlockPos) -> bool {
-        self.stable_destination.as_ref().map_or_else(
-            || !world.get_block_state(&pos.down()).is_air(),
-            |stable| stable(world, pos),
-        )
-    }
-
     fn set_progress(&mut self, goal: NavigatorGoal) {
         self.inner.set_progress(goal);
     }
@@ -2681,14 +2656,6 @@ impl Navigator {
     #[must_use]
     pub fn ground() -> Self {
         Self::new(GroundPathNavigation::new())
-    }
-
-    /// Vanilla `StriderPathNavigation`: ground navigation that also settles on lava.
-    #[must_use]
-    pub fn strider() -> Self {
-        let mut navigation = GroundPathNavigation::new();
-        navigation.lava_is_stable = true;
-        Self::new(navigation)
     }
 
     #[must_use]

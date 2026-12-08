@@ -3,12 +3,6 @@ use crate::entity::living::LivingEntity;
 
 pub struct HungerMobEffect;
 
-/// Vanilla `HungerMobEffect.applyEffectTick`: a little exhaustion every tick, not a burst every
-/// second (a burst leaves exhaustion behind that keeps draining food after the effect ends).
-fn exhaustion_per_tick(amplifier: u8) -> f32 {
-    0.005 * (f32::from(amplifier) + 1.0)
-}
-
 impl MobEffect for HungerMobEffect {
     fn should_apply_effect_tick(&self, _duration: i32, _amplifier: u8) -> bool {
         true
@@ -23,22 +17,5 @@ impl MobEffect for HungerMobEffect {
             player.add_exhaustion(exhaustion);
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hunger_applies_every_tick_like_vanilla() {
-        assert!((1..=40).all(|duration| HungerMobEffect.should_apply_effect_tick(duration, 0)));
-        assert!(!HungerMobEffect.should_apply_effect_tick(0, 0));
-    }
-
-    #[test]
-    fn hunger_exhaustion_matches_vanilla() {
-        assert!((exhaustion_per_tick(0) - 0.005).abs() < f32::EPSILON);
-        assert!((exhaustion_per_tick(100) - 0.505).abs() < 1e-6);
     }
 }

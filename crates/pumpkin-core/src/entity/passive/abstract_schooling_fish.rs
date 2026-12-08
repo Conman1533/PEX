@@ -29,14 +29,6 @@ impl SchoolingFishData {
     }
 }
 
-/// Vanilla `AbstractSchoolingFish.registerGoals`: the fish goals, then following a
-/// school leader at 5.
-pub fn register_schooling_fish_goals(mob: &MobEntity) {
-    register_fish_goals(mob);
-    mob.goals_selector
-        .add_goal(5, Box::new(FollowFlockLeaderGoal::default()));
-}
-
 pub trait AbstractSchoolingFish: AbstractFish {
     fn schooling_data(&self) -> &SchoolingFishData;
 

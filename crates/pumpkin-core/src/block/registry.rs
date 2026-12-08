@@ -203,7 +203,6 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use super::BlockIsReplacing;
-use super::BlockPlaceContext;
 use super::blocks::plant::crop::gourds::attached_stem::AttachedStemBlock;
 use super::blocks::plant::crop::gourds::stem::StemBlock;
 use super::fluid::FluidBehaviour;
@@ -762,31 +761,6 @@ impl BlockRegistry {
             return Ok(None);
         };
 
-        let context = BlockPlaceContext {
-            position: final_block_pos,
-            clicked_face: final_face.opposite(),
-            inside: use_item_on.inside_block,
-            replacing,
-        };
-        let Some(context) = server.item_registry.update_placement_context(
-            placed_block.item_id,
-            &world,
-            player,
-            context,
-        ) else {
-            return Ok(None);
-        };
-        let final_block_pos = context.position;
-        let final_face = context.clicked_face.opposite();
-        let replacing = context.replacing;
-
-        if !world.is_in_height_limit(final_block_pos.0.y) {
-            if final_block_pos.0.y > world.get_top_y() {
-                player.send_build_too_high_message(world.get_top_y());
-            }
-            return Err(BlockPlacingError::BlockOutOfWorld);
-        }
-
         if world.is_in_spawn_protection(player, &final_block_pos) {
             player.send_system_message(&pumpkin_util::text::TextComponent::translate_cross(
                 pumpkin_data::translation::java::BUILD_SPAWN_PROTECTION,
@@ -798,19 +772,17 @@ impl BlockRegistry {
             return Ok(None);
         }
 
-        if server.item_registry.must_survive(placed_block.item_id)
-            && !self.can_place_at(
-                Some(server),
-                Some(&*world),
-                &*world,
-                Some(player),
-                placed_block,
-                placed_block.default_state,
-                &final_block_pos,
-                Some(final_face),
-                Some(use_item_on),
-            )
-        {
+        if !self.can_place_at(
+            Some(server),
+            Some(&*world),
+            &*world,
+            Some(player),
+            placed_block,
+            placed_block.default_state,
+            &final_block_pos,
+            Some(final_face),
+            Some(use_item_on),
+        ) {
             return Ok(None);
         }
 
@@ -860,9 +832,7 @@ impl BlockRegistry {
         for shape in state.get_block_collision_shapes_at(&final_block_pos) {
             let placed_box = shape.at_pos(final_block_pos);
 
-            if self.has_placement_collision(placed_block)
-                && Self::has_blocking_entity_in_box(world.as_ref(), &placed_box)
-            {
+            if Self::has_blocking_entity_in_box(world.as_ref(), &placed_box) {
                 buildable = false;
                 break;
             }
@@ -1204,12 +1174,6 @@ impl BlockRegistry {
         true
     }
 
-    #[must_use]
-    pub fn has_placement_collision(&self, block: &Block) -> bool {
-        self.get_pumpkin_block(block.id)
-            .is_none_or(|pumpkin_block| pumpkin_block.has_placement_collision())
-    }
-
     #[expect(clippy::too_many_arguments)]
     pub fn can_update_at(
         &self,
@@ -1307,28 +1271,6 @@ impl BlockRegistry {
         let pumpkin_block = self.get_pumpkin_block(block.id);
         if let Some(pumpkin_block) = pumpkin_block {
             pumpkin_block.placed(PlacedArgs {
-                world,
-                block,
-                state_id,
-                old_state_id,
-                position,
-                notify,
-            });
-        }
-    }
-
-    /// See [`BlockBehaviour::state_changed`].
-    pub fn on_state_changed(
-        &self,
-        world: &Arc<World>,
-        block: &Block,
-        state_id: BlockStateId,
-        position: &BlockPos,
-        old_state_id: BlockStateId,
-        notify: bool,
-    ) {
-        if let Some(pumpkin_block) = self.get_pumpkin_block(block.id) {
-            pumpkin_block.state_changed(PlacedArgs {
                 world,
                 block,
                 state_id,

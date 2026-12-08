@@ -127,9 +127,6 @@ impl Goal for TeleportTowardsPlayerGoal {
     }
 
     fn start(&mut self, _mob: &dyn Mob) {
-        let Some(enderman) = self.enderman.upgrade() else {
-            return;
-        };
         self.warmup = to_goal_ticks(5);
         self.unseen_ticks = 0;
         if let Some(enderman) = self.enderman.upgrade() {
@@ -185,9 +182,6 @@ impl Goal for TeleportTowardsPlayerGoal {
     }
 
     fn stop(&mut self, _mob: &dyn Mob) {
-        let Some(enderman) = self.enderman.upgrade() else {
-            return;
-        };
         self.target_player = None;
         self.committed_target = None;
         if let Some(enderman) = self.enderman.upgrade() {

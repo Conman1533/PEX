@@ -140,46 +140,6 @@ impl ZombieEntityBase {
         mob_arc
     }
 
-    /// Vanilla `Zombie.addBehaviourGoals`.
-    fn add_behaviour_goals(&self) {
-        let goal_selector = &self.mob_entity.goals_selector;
-        let target_selector = &self.mob_entity.target_selector;
-
-        goal_selector.add_goal(2, SpearUseGoal::new(1.0, 1.0, 10.0, 2.0));
-        goal_selector.add_goal(3, ZombieAttackGoal::new(1.0, false));
-        goal_selector.add_goal(6, MoveThroughVillageGoal::new(1.0, true, 4));
-        goal_selector.add_goal(7, Box::new(WanderAroundGoal::water_avoiding(1.0)));
-
-        target_selector.add_goal(
-            1,
-            Box::new(
-                RevengeGoal::new(true).alerting_others_except(|entity_type| {
-                    entity_type == &EntityType::ZOMBIFIED_PIGLIN
-                }),
-            ),
-        );
-        target_selector.add_goal(
-            2,
-            ActiveTargetGoal::with_default(&self.mob_entity, &EntityType::PLAYER, true),
-        );
-        target_selector.add_goal(3, Box::new(abstract_villager_target(&self.mob_entity)));
-        target_selector.add_goal(
-            3,
-            ActiveTargetGoal::with_default(&self.mob_entity, &EntityType::IRON_GOLEM, true),
-        );
-        target_selector.add_goal(
-            5,
-            Box::new(ActiveTargetGoal::new(
-                &self.mob_entity,
-                &EntityType::TURTLE,
-                10,
-                true,
-                false,
-                Some(crate::entity::passive::turtle::baby_on_land_selector),
-            )),
-        );
-    }
-
     #[must_use]
     pub fn can_break_doors(&self) -> bool {
         self.can_break_doors.load(Ordering::Relaxed)

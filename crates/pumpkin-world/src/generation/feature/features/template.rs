@@ -121,6 +121,10 @@ impl<T: GenerationCache> BlockPlacer for GenerationCachePlacer<'_, T> {
         self.chunk.set_block_state(pos, state);
     }
 
+    fn get_height(&self, _heightmap: pumpkin_util::HeightMap, _x: i32, _z: i32) -> Option<i32> {
+        None
+    }
+
     fn add_block_entity(&mut self, nbt: NbtCompound) {
         // place_template always writes the block entity position.
         let pos = Vector3::new(

@@ -124,46 +124,9 @@ impl IllusionerEntity {
     }
 }
 
-impl IllusionerEntity {
-    fn is_casting_spell(&self) -> bool {
-        self.spell_casting_tick_count.load(Ordering::Relaxed) > 0
-    }
-
-    /// Vanilla `SpellcasterIllager.setIsCastingSpell`.
-    fn set_is_casting_spell(&self, spell: IllagerSpell) {
-        self.current_spell.store(spell as u8, Ordering::Relaxed);
-        self.mob_entity
-            .living_entity
-            .entity
-            .set_synced_data(DATA_SPELL_CASTING_ID, spell as u8 as i8);
-    }
-}
-
 impl Mob for IllusionerEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityIllusionerAmbient)
-    }
-
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
-    }
-
-    /// Vanilla `AbstractIllager.canAttack`: no baby villagers.
-    fn can_attack(&self, target: &dyn EntityBase) -> bool {
-        raider_can_attack(self, target)
-    }
-
-    /// Vanilla `SpellcasterIllager.customServerAiStep`.
-    fn mob_tick(&self, _caller: &dyn EntityBase) {
-        let ticks = self.spell_casting_tick_count.load(Ordering::Relaxed);
-        if ticks > 0 {
-            self.spell_casting_tick_count
-                .store(ticks - 1, Ordering::Relaxed);
-        }
-    }
-
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
     }
 
     fn as_patrolling_monster(&self) -> Option<&dyn PatrollingMonster> {
@@ -279,7 +242,6 @@ impl Raider for IllusionerEntity {
         &self.raider_data
     }
 
-    /// Vanilla `Illusioner.getCelebrateSound`.
     fn get_celebrate_sound(&self) -> Sound {
         Sound::EntityIllusionerAmbient
     }

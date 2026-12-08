@@ -109,26 +109,6 @@ impl Mob for SkeletonEntity {
         &self.entity.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
-    fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        self.entity.mob_read_nbt(nbt);
-    }
-
-    fn mob_tick(&self, caller: &dyn EntityBase) {
-        self.entity.mob_tick(caller);
-    }
-
-    fn on_equip_item(&self, slot: &EquipmentSlot) {
-        self.entity.on_equip_item(slot);
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntitySkeletonAmbient)
-    }
-
     fn populate_default_equipment_slots(
         &self,
         world: &Arc<World>,

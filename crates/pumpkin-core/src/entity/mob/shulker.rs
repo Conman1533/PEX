@@ -3,17 +3,12 @@ use std::sync::{Arc, Weak};
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::BlockDirection;
-use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::entity::{EntityType, MobCategory};
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::world::WorldEvent;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CEntityPositionSync;
-use pumpkin_util::Difficulty;
-use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -28,7 +23,6 @@ use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::mob::{Mob, MobEntity};
 use crate::entity::projectile::shulker_bullet::ShulkerBulletEntity;
 use crate::entity::{Entity, EntityBase};
-use crate::world::game_event::GameEventContext;
 
 const DEFAULT_ATTACH_FACE: BlockDirection = BlockDirection::Down;
 const NO_COLOR: u8 = 16;
@@ -90,13 +84,7 @@ impl ShulkerEntity {
 
             goal_selector.add_goal(
                 1,
-                Box::new(LookAtEntityGoal::new(
-                    mob_weak,
-                    &EntityType::PLAYER,
-                    8.0,
-                    0.02,
-                    true,
-                )),
+                LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
             );
             goal_selector.add_goal(
                 4,
@@ -178,30 +166,6 @@ impl ShulkerEntity {
         entity.set_synced_data(pumpkin_data::tracked_data::shulker::PEEK_ID, amount);
     }
 
-    /// Vanilla sets `DATA_PEEK_ID` straight after a teleport, without the close sound.
-    fn set_raw_peek_silently(&self, amount: u8) {
-        self.peek_amount.store(amount, Ordering::Relaxed);
-        self.mob_entity
-            .living_entity
-            .entity
-            .set_synced_data(pumpkin_data::tracked_data::shulker::PEEK_ID, amount);
-    }
-
-    /// Vanilla `getTargetSearchArea`: four blocks out from the attach face, follow range across.
-    fn is_in_defense_area(&self, target: &LivingEntity) -> bool {
-        let range = self
-            .mob_entity
-            .living_entity
-            .get_attribute_value(&Attributes::FOLLOW_RANGE);
-        let bb = self.mob_entity.living_entity.entity.bounding_box.load();
-        let area = match self.get_attach_face().axis_of() {
-            Axis::X => bb.expand(4.0, range, range),
-            Axis::Z => bb.expand(range, range, 4.0),
-            Axis::Y => bb.expand(range, 4.0, range),
-        };
-        target.entity.bounding_box.load().intersects(&area)
-    }
-
     pub fn is_closed(&self) -> bool {
         self.peek_amount.load(Ordering::Relaxed) == 0
     }
@@ -261,125 +225,83 @@ impl ShulkerEntity {
         }
     }
 
-    /// Vanilla `Shulker.teleportSomewhere`.
     pub fn teleport_somewhere(&self) -> bool {
         let entity = &self.mob_entity.living_entity.entity;
-        if self.mob_entity.is_no_ai() || !entity.is_alive() {
-            return false;
-        }
-        let old_pos = entity.block_pos.load();
+        let base_pos = entity.block_pos.load();
         let world = entity.world.load();
 
-        for _ in 0..5 {
-            let target = {
-                let mut rng = self.get_random();
-                BlockPos::new(
-                    old_pos.0.x + rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
-                    old_pos.0.y + rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
-                    old_pos.0.z + rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
-                )
-            };
-            if target.0.y <= world.dimension.min_y
-                || !world.get_block_state(&target).is_air()
-                || !world
-                    .worldborder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_within_bounds(&target)
-                || !world.is_space_empty(BoundingBox::from_block(&target).contract_all(1.0e-6))
-            {
-                continue;
-            }
-            let Some(dir) = self.find_attachable_face(&target) else {
-                continue;
-            };
-            if world
-                .get_block(&target.offset_direction(dir))
-                .has_tag(&tag::Block::MINECRAFT_SHULKER_DOES_NOT_TELEPORT_TO)
-            {
+        let candidates: Vec<(i32, i32, i32)> = {
+            let mut rng = rand::rng();
+            (0..20)
+                .map(|_| {
+                    (
+                        rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
+                        rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
+                        rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
+                    )
+                })
+                .collect()
+        };
+
+        for (dx, dy, dz) in candidates {
+            let candidate = BlockPos::new(base_pos.0.x + dx, base_pos.0.y + dy, base_pos.0.z + dz);
+
+            let candidate_state = world.get_block_state(&candidate);
+            if !candidate_state.is_air() {
                 continue;
             }
 
-            self.set_attach_face(dir);
-            world.play_sound_fine(
-                Sound::EntityShulkerTeleport,
-                SoundCategory::Hostile,
-                &entity.pos.load(),
-                1.0,
-                1.0,
-            );
+            if let Some(dir) = self.find_attachable_face(&candidate) {
+                let new_pos = Vector3::new(
+                    f64::from(candidate.0.x) + 0.5,
+                    f64::from(candidate.0.y),
+                    f64::from(candidate.0.z) + 0.5,
+                );
 
-            let new_pos = Vector3::new(
-                f64::from(target.0.x) + 0.5,
-                f64::from(target.0.y),
-                f64::from(target.0.z) + 0.5,
-            );
-            entity.set_pos(new_pos);
-            world.broadcast_to_chunk(
-                entity.chunk_pos.load(),
-                &CEntityPositionSync::new(
-                    entity.entity_id.into(),
-                    new_pos,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    entity.yaw.load(),
-                    entity.pitch.load(),
-                    entity.on_ground.load(Ordering::Relaxed),
-                ),
-            );
-            entity.last_sent_pos.store(new_pos);
+                self.set_attach_face(dir);
+                entity.set_pos(new_pos);
 
-            world.emit_game_event_with_context(
-                "teleport",
-                old_pos.to_centered_f64(),
-                &GameEventContext {
-                    source_entity: Some(self),
-                },
-            );
-            let packed = old_pos.pack_difference_in_position(
-                &target,
-                MAX_TELEPORT_DISTANCE,
-                MAX_TELEPORT_DISTANCE,
-                MAX_TELEPORT_DISTANCE,
-            );
-            world.sync_world_event(WorldEvent::ParticlesShulkerTeleport, old_pos, packed);
+                let chunk_pos = entity.chunk_pos.load();
+                world.broadcast_to_chunk(
+                    chunk_pos,
+                    &CEntityPositionSync::new(
+                        entity.entity_id.into(),
+                        new_pos,
+                        Vector3::new(0.0, 0.0, 0.0),
+                        entity.yaw.load(),
+                        entity.pitch.load(),
+                        entity.on_ground.load(Ordering::Relaxed),
+                    ),
+                );
 
-            self.set_raw_peek_silently(0);
-            self.mob_entity.set_target(None);
-            return true;
+                entity.last_sent_pos.store(new_pos);
+
+                world.play_sound_fine(
+                    Sound::EntityShulkerTeleport,
+                    SoundCategory::Hostile,
+                    &new_pos,
+                    1.0,
+                    1.0,
+                );
+
+                self.set_raw_peek(0);
+                self.mob_entity.set_target(None);
+
+                return true;
+            }
         }
         false
     }
 
-    /// Vanilla `Shulker.hitByShulkerBullet`: an open shulker hit by a bullet teleports away and
-    /// may leave a new shulker behind, less likely the more shulkers are already around.
-    fn hit_by_shulker_bullet(&self) {
-        let entity = &self.mob_entity.living_entity.entity;
-        let old_pos = entity.pos.load();
-        let old_bb = entity.bounding_box.load();
-        if self.is_closed() || !self.teleport_somewhere() {
-            return;
-        }
-        let world = entity.world.load();
-        let shulkers = world
-            .get_entities_at_box(&old_bb.expand(8.0, 8.0, 8.0))
-            .iter()
-            .filter(|other| {
-                let other = other.get_entity();
-                other.entity_type == &EntityType::SHULKER && other.is_alive()
-            })
-            .count();
-        let failure_chance = (shulkers as f32 - 1.0) / 5.0;
-        if rand::rng().random::<f32>() < failure_chance {
-            return;
-        }
-        let baby = Self::new(Entity::new(world.clone(), old_pos, &EntityType::SHULKER));
-        baby.set_color(self.get_color());
-        world.spawn_entity(baby);
-    }
-}
+    pub fn on_shulker_damage(&self) {
+        let living = &self.mob_entity.living_entity;
+        let health = living.health.load();
+        let max = living.get_max_health();
 
-fn is_not_peaceful(mob: &dyn Mob) -> bool {
-    mob.get_entity().world.load().level_info.load().difficulty != Difficulty::Peaceful
+        if health < max * 0.5 && rand::rng().random_range(0..4) == 0 {
+            self.teleport_somewhere();
+        }
+    }
 }
 
 impl Mob for ShulkerEntity {
@@ -393,7 +315,7 @@ impl Mob for ShulkerEntity {
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
         nbt.put_byte("AttachFace", self.attach_face.load(Ordering::Relaxed) as i8);
-        nbt.put_byte("Peek", self.peek_amount.load(Ordering::Relaxed) as i8);
+        nbt.put_byte("PeekAmount", self.peek_amount.load(Ordering::Relaxed) as i8);
         nbt.put_byte("Color", self.color.load(Ordering::Relaxed) as i8);
     }
 
@@ -401,7 +323,7 @@ impl Mob for ShulkerEntity {
         if let Some(face) = nbt.get_byte("AttachFace") {
             self.attach_face.store(face as u8, Ordering::Relaxed);
         }
-        if let Some(peek) = nbt.get_byte("Peek").or_else(|| nbt.get_byte("PeekAmount")) {
+        if let Some(peek) = nbt.get_byte("PeekAmount") {
             self.peek_amount.store(peek as u8, Ordering::Relaxed);
         }
         if let Some(color) = nbt.get_byte("Color") {
@@ -435,25 +357,10 @@ impl Mob for ShulkerEntity {
         }
     }
 
-    /// Vanilla `Shulker.hurtServer`, after the damage landed.
-    fn on_damage(&self, damage_type: DamageType, source: Option<&dyn EntityBase>) {
-        let living = &self.mob_entity.living_entity;
-        if living.health.load() < living.get_max_health() * 0.5
-            && self.get_random().random_range(0..4) == 0
-        {
-            self.teleport_somewhere();
-        } else if damage_type == DamageType::MOB_PROJECTILE
-            && source.is_some_and(|source| {
-                let source_type = source.get_entity().entity_type;
-                source_type == &EntityType::SHULKER || source_type == &EntityType::SHULKER_BULLET
-            })
-        {
-            // Shulkers fire nothing but bullets, and the bullet credits its shooter.
-            self.hit_by_shulker_bullet();
-        }
+    fn on_damage(&self, _damage_type: DamageType, _source: Option<&dyn EntityBase>) {
+        self.on_shulker_damage();
     }
 
-    /// A closed shell turns away any arrow, spectral arrow or trident.
     fn pre_damage(&self, damage_type: DamageType, _source: Option<&dyn EntityBase>) -> bool {
         !(self.is_closed() && damage_type == DamageType::ARROW)
     }
@@ -477,7 +384,7 @@ struct ShulkerAttackGoal {
 impl ShulkerAttackGoal {
     const fn new(shulker: Weak<ShulkerEntity>) -> Self {
         Self {
-            shulker: Arc::downgrade(shulker),
+            shulker,
             attack_cooldown: AtomicI32::new(20),
         }
     }
@@ -490,17 +397,19 @@ impl Goal for ShulkerAttackGoal {
 
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         let target = mob.get_mob_entity().get_target();
-        target.as_ref().is_some_and(|t| t.is_alive()) && is_not_peaceful(mob)
+        target
+            .as_ref()
+            .is_some_and(|t| t.get_living_entity().is_some_and(|l| l.entity.is_alive()))
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        self.can_start(mob)
+        let target = mob.get_mob_entity().get_target();
+        target
+            .as_ref()
+            .is_some_and(|t| t.get_living_entity().is_some_and(|l| l.entity.is_alive()))
     }
 
     fn start(&mut self, _mob: &dyn Mob) {
-        let Some(shulker) = self.shulker.upgrade() else {
-            return;
-        };
         self.attack_cooldown.store(20, Ordering::Relaxed);
         if let Some(shulker) = self.shulker.upgrade() {
             shulker.set_raw_peek(100);
@@ -522,27 +431,22 @@ impl Goal for ShulkerAttackGoal {
             return;
         };
         let mob_entity = mob.get_mob_entity();
-        let Some(target) = mob_entity.get_target() else {
+        let target_arc = mob_entity.get_target();
+
+        let Some(target) = target_arc else {
             return;
         };
 
-        let entity = &mob_entity.living_entity.entity;
-        let target_entity = target.get_entity();
-        let target_pos = target_entity.pos.load();
-        mob_entity
-            .look_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .look_at_with_range(
-                target_pos.x,
-                target_entity.get_eye_y(),
-                target_pos.z,
-                180.0,
-                180.0,
-            );
+        if !target.get_entity().is_alive() {
+            return;
+        }
 
+        let entity = &mob_entity.living_entity.entity;
         let shulker_pos = entity.pos.load();
-        if shulker_pos.squared_distance_to_vec(&target_pos) >= 400.0 {
+        let target_pos = target.get_entity().pos.load();
+        let dist_sq = shulker_pos.squared_distance_to_vec(&target_pos);
+
+        if dist_sq > 400.0 {
             mob_entity.set_target(None);
             return;
         }
@@ -572,28 +476,6 @@ impl Goal for ShulkerAttackGoal {
                 pitch,
             );
         }
-        // Vanilla `20 + random.nextInt(10) * 20 / 2`.
-        let new_cooldown = 20 + mob.get_random().random_range(0..10) * 10;
-        self.attack_cooldown.store(new_cooldown, Ordering::Relaxed);
-
-        let world = entity.world.load();
-        let bullet = ShulkerBulletEntity::new(
-            entity,
-            target_entity.entity_id,
-            target_pos,
-            shulker.get_attach_face().axis_of(),
-        );
-        world.spawn_entity_non_save(Arc::new(bullet));
-
-        let pitch =
-            1.0 + (mob.get_random().random::<f32>() - mob.get_random().random::<f32>()) * 0.2;
-        world.play_sound_fine(
-            Sound::EntityShulkerShoot,
-            SoundCategory::Hostile,
-            &shulker_pos,
-            2.0,
-            pitch,
-        );
     }
 }
 
@@ -605,7 +487,7 @@ struct ShulkerPeekGoal {
 impl ShulkerPeekGoal {
     const fn new(shulker: Weak<ShulkerEntity>) -> Self {
         Self {
-            shulker: Arc::downgrade(shulker),
+            shulker,
             peek_time: AtomicI32::new(0),
         }
     }
@@ -620,7 +502,7 @@ impl Goal for ShulkerPeekGoal {
         if has_target {
             return false;
         }
-        if mob.get_random().random_range(0..to_goal_ticks(40)) != 0 {
+        if mob.get_random().random_range(0..40) != 0 {
             return false;
         }
         let pos = mob.get_mob_entity().living_entity.entity.block_pos.load();
@@ -634,10 +516,7 @@ impl Goal for ShulkerPeekGoal {
     }
 
     fn start(&mut self, mob: &dyn Mob) {
-        let Some(shulker) = self.shulker.upgrade() else {
-            return;
-        };
-        let duration = to_goal_ticks(20 * (1 + mob.get_random().random_range(0..3)));
+        let duration = 20 * (1 + mob.get_random().random_range(0..3));
         self.peek_time.store(duration, Ordering::Relaxed);
         if let Some(shulker) = self.shulker.upgrade() {
             shulker.set_raw_peek(30);

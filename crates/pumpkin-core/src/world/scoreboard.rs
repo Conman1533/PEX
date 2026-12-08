@@ -1,11 +1,7 @@
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Weak};
-
 use rustc_hash::FxHashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
-use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::{
     BClientPacket, ClientPacket, NumberFormat,
     bedrock::client::{
@@ -20,11 +16,6 @@ use pumpkin_protocol::{
     },
 };
 use pumpkin_util::text::{TextComponent, color::NamedColor};
-use pumpkin_util::version::JavaMinecraftVersion;
-use pumpkin_world::world_info::{
-    WorldInfoError,
-    data_files::{read_data_file, write_data_file},
-};
 use tracing::warn;
 
 use super::World;
@@ -717,18 +708,6 @@ pub struct ScoreboardObjective {
 }
 
 impl ScoreboardObjective {
-    /// Vanilla `Objective.getFormattedDisplayName`: the display name in square brackets, with
-    /// the objective name as hover text.
-    #[must_use]
-    pub fn formatted_display_name(&self) -> TextComponent {
-        self.display_name
-            .clone()
-            .hover_event(pumpkin_util::text::hover::HoverEvent::show_text(
-                TextComponent::text(self.name.clone()),
-            ))
-            .wrap_in_square_brackets()
-    }
-
     #[must_use]
     pub fn new(
         name: impl Into<String>,

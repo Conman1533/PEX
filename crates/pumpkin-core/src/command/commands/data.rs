@@ -238,7 +238,6 @@ impl DataAccessor for EntityDataAccessor {
             return Err(ERROR_ENTITY_INVALID.create_without_context());
         }
         self.entity.read_nbt_non_mut(tag);
-        crate::entity::Entity::keep_unmodelled_nbt(self.entity.as_ref(), tag);
         Ok(())
     }
 
@@ -306,8 +305,6 @@ impl BlockDataAccessor {
 }
 
 impl DataAccessor for BlockDataAccessor {
-    /// Vanilla `BlockDataAccessor.setData` loads the new data into the block entity there, keeping
-    /// its id and position. The data is the whole compound, so keys left out are cleared.
     fn set_data(&self, tag: &NbtCompound) -> Result<(), CommandSyntaxError> {
         if self.world.load_block_entity_nbt(self.pos, tag).is_some() {
             self.world.flush_block_updates();
@@ -321,8 +318,6 @@ impl DataAccessor for BlockDataAccessor {
         if let Some(block_entity) = self.world.get_block_entity(&self.pos) {
             let mut nbt = NbtCompound::new();
             block_entity.write_internal(&mut nbt);
-            self.world
-                .write_kept_block_entity_nbt(block_entity.as_ref(), &mut nbt);
             Ok(nbt)
         } else {
             Err(ERROR_BLOCK_INVALID.create_without_context())
@@ -389,12 +384,7 @@ impl DataAccessor for StorageDataAccessor {
             .command_storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Vanilla's `CommandStorage.Container.put` forgets a storage set to an empty compound.
-        if tag.is_empty() {
-            storage.remove(&self.id);
-        } else {
-            storage.insert(self.id.clone(), tag.clone());
-        }
+        storage.insert(self.id.clone(), tag.clone());
         Ok(())
     }
 

@@ -1,21 +1,16 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
-use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::food::ConsumableImpl;
-use pumpkin_data::data_component_impl::{EquipmentSlot, PotionDurationScaleImpl};
+use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::effect::StatusEffect;
-use pumpkin_data::entity::{EntityStatus, EntityType};
-use pumpkin_data::game_event::GameEvent;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
-use pumpkin_protocol::bedrock::server::ActorEventID;
-use rand::RngExt;
 
 use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
@@ -26,9 +21,6 @@ use crate::entity::{
         ranged_attack::RangedAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
         wander_around::WanderAroundGoal,
     },
-    attributes::{Modifier, ModifierOperation},
-    custom_sound::CustomSound,
-    living::LivingEntity,
     mob::{
         Mob, MobEntity, RangedAttackMob,
         patrol::{PatrolData, PatrollingMonster},
@@ -39,13 +31,6 @@ use crate::entity::{
     },
     projectile::splash_potion::SplashPotionEntity,
 };
-use crate::world::World;
-use crate::world::game_event::GameEventContext;
-
-const SPEED_MODIFIER_DRINKING_ID: &str = "minecraft:drinking";
-const SPEED_MODIFIER_DRINKING_AMOUNT: f64 = -0.25;
-/// `NearestHealableRaiderTargetGoal.DEFAULT_COOLDOWN`.
-const HEAL_RAIDERS_COOLDOWN: i32 = 200;
 
 fn create_potion_stack(item: &'static Item, potion: &'static Potion) -> ItemStack {
     use pumpkin_data::data_component::DataComponent;
@@ -76,9 +61,6 @@ pub struct WitchEntity {
     pub raider_data: RaiderData,
     drinking_potion: AtomicBool,
     using_time: AtomicI32,
-    /// The cooldown of the heal raiders target goal; while it runs the witch does not target
-    /// players (vanilla `NearestAttackableWitchTargetGoal.canAttack`).
-    heal_cooldown: AtomicI32,
 }
 
 impl WitchEntity {
@@ -90,7 +72,6 @@ impl WitchEntity {
             raider_data: RaiderData::default(),
             drinking_potion: AtomicBool::new(false),
             using_time: AtomicI32::new(0),
-            heal_cooldown: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(witch);
         let mob_weak: Weak<dyn Mob> = {
@@ -106,20 +87,20 @@ impl WitchEntity {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
             let target_selector = &mob_arc.mob_entity.target_selector;
 
-            // Vanilla registers PatrollingMonster's and Raider's goals first; the insertion
-            // order breaks priority ties.
-            register_raider_goals(goal_selector);
             goal_selector.add_goal(1, Box::new(SwimGoal::default()));
             goal_selector.add_goal(
                 2,
                 Box::new(RangedAttackGoal::new(ranged_weak, 1.0, 60, 10.0)),
             );
-            goal_selector.add_goal(2, Box::new(WanderAroundGoal::water_avoiding(1.0)));
+            goal_selector.add_goal(3, Box::new(RaiderMoveThroughVillageGoal::new(1.05)));
+            goal_selector.add_goal(3, Box::new(PathfindToRaidGoal::default()));
+            goal_selector.add_goal(4, Box::new(RaiderCelebrationGoal));
+            goal_selector.add_goal(4, Box::new(WanderAroundGoal::new(1.0)));
             goal_selector.add_goal(
-                3,
+                5,
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
             );
-            goal_selector.add_goal(3, Box::new(RandomLookAroundGoal::default()));
+            goal_selector.add_goal(6, Box::new(RandomLookAroundGoal::default()));
 
             target_selector.add_goal(1, Box::new(RevengeGoal::new(true).ignoring(is_raider)));
             // TODO: NearestHealableRaiderTargetGoal at 2, attack goal off while healing in a raid.
@@ -142,32 +123,6 @@ impl WitchEntity {
         self.drinking_potion.load(Ordering::Relaxed)
     }
 
-    fn set_main_hand(&self, stack: ItemStack) {
-        let living = &self.mob_entity.living_entity;
-        living
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(&EquipmentSlot::MAIN_HAND, stack.clone());
-        living.send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
-    }
-
-    fn play_sound_with_random_pitch(&self, sound: Sound) {
-        let entity = &self.mob_entity.living_entity.entity;
-        if entity.silent.load(Ordering::Relaxed) {
-            return;
-        }
-        let pitch = 0.8 + rand::random::<f32>() * 0.4;
-        entity.world.load().play_sound_raw(
-            sound as u16,
-            SoundCategory::Hostile,
-            &entity.pos.load(),
-            1.0,
-            pitch,
-        );
-    }
-
-    /// Vanilla `Witch.performRangedAttack`.
     pub fn throw_potion(&self, target: &Arc<dyn EntityBase>) {
         if self.is_drinking_potion() {
             return;
@@ -189,25 +144,14 @@ impl WitchEntity {
         let mut potion = &Potion::HARMING;
 
         if let Some(target_living) = target.get_living_entity() {
-            let is_raider = target
-                .get_mob()
-                .is_some_and(|mob| mob.as_raider().is_some());
-            if is_raider {
-                potion = if target_living.health.load() <= 4.0 {
-                    &Potion::HEALING
-                } else {
-                    &Potion::REGENERATION
-                };
-                self.set_mob_target(None);
-            } else if dist >= 8.0 && !target_living.has_effect(&StatusEffect::SLOWNESS) {
+            let r: f32 = rand::random();
+            if dist >= 8.0 && !target_living.has_effect(&StatusEffect::SLOWNESS) {
                 potion = &Potion::SLOWNESS;
             } else if target_living.health.load() >= 8.0
                 && !target_living.has_effect(&StatusEffect::POISON)
             {
                 potion = &Potion::POISON;
-            } else if dist <= 3.0
-                && !target_living.has_effect(&StatusEffect::WEAKNESS)
-                && rand::random::<f32>() < 0.25
+            } else if dist <= 3.0 && !target_living.has_effect(&StatusEffect::WEAKNESS) && r < 0.25
             {
                 potion = &Potion::WEAKNESS;
             }
@@ -224,176 +168,12 @@ impl WitchEntity {
 
         splash.thrown.set_velocity(xd, yd + yo, zd, speed, 8.0);
 
+        if !entity.silent.load(Ordering::Relaxed) {
+            world.play_sound(Sound::EntityWitchThrow, SoundCategory::Hostile, &witch_pos);
+        }
+
         let splash_arc: Arc<dyn EntityBase> = Arc::new(splash);
         world.spawn_entity(splash_arc);
-
-        self.play_sound_with_random_pitch(Sound::EntityWitchThrow);
-    }
-
-    /// The drink branch of vanilla `Witch.aiStep`: finish the potion in hand, or pick one.
-    fn tick_drinking(&self) {
-        if self.is_drinking_potion() {
-            if self.using_time.fetch_sub(1, Ordering::Relaxed) <= 0 {
-                self.finish_drinking();
-            }
-        } else if let Some(potion) = self.choose_potion_to_drink() {
-            self.start_drinking(potion);
-        }
-    }
-
-    /// Each condition rolls its own chance, like vanilla.
-    fn choose_potion_to_drink(&self) -> Option<&'static Potion> {
-        let living = &self.mob_entity.living_entity;
-        let entity = &living.entity;
-        let on_fire = entity.fire_ticks.load(Ordering::Relaxed) > 0
-            || living.get_last_damage_type().is_some_and(|damage_type| {
-                damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_FIRE)
-            });
-
-        if rand::random::<f32>() < 0.15
-            && entity.is_submerged_in_water()
-            && !living.has_effect(&StatusEffect::WATER_BREATHING)
-        {
-            Some(&Potion::WATER_BREATHING)
-        } else if rand::random::<f32>() < 0.15
-            && on_fire
-            && !living.has_effect(&StatusEffect::FIRE_RESISTANCE)
-        {
-            Some(&Potion::FIRE_RESISTANCE)
-        } else if rand::random::<f32>() < 0.05 && living.health.load() < living.get_max_health() {
-            Some(&Potion::HEALING)
-        } else if rand::random::<f32>() < 0.5
-            && let Some(target) = self.mob_entity.get_target()
-            && !living.has_effect(&StatusEffect::SPEED)
-            && target
-                .get_entity()
-                .pos
-                .load()
-                .squared_distance_to_vec(&entity.pos.load())
-                > 121.0
-        {
-            Some(&Potion::SWIFTNESS)
-        } else {
-            None
-        }
-    }
-
-    fn start_drinking(&self, potion: &'static Potion) {
-        let stack = create_potion_stack(&Item::POTION, potion);
-        let use_duration = stack
-            .get_data_component::<ConsumableImpl>()
-            .map_or(0, ConsumableImpl::consume_ticks);
-        self.set_main_hand(stack);
-        self.using_time.store(use_duration, Ordering::Relaxed);
-        self.set_drinking_potion(true);
-        self.play_sound_with_random_pitch(Sound::EntityWitchDrink);
-
-        self.mob_entity
-            .living_entity
-            .update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
-                speed.remove_modifier(SPEED_MODIFIER_DRINKING_ID);
-                speed.add_or_replace_modifier(Modifier {
-                    id: SPEED_MODIFIER_DRINKING_ID.to_string(),
-                    amount: SPEED_MODIFIER_DRINKING_AMOUNT,
-                    operation: ModifierOperation::Add,
-                });
-            });
-    }
-
-    fn finish_drinking(&self) {
-        let living = &self.mob_entity.living_entity;
-        self.set_drinking_potion(false);
-        let stack = living
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&EquipmentSlot::MAIN_HAND);
-        self.set_main_hand(ItemStack::EMPTY.clone());
-
-        // Only a drinkable potion takes effect, scaled like vanilla's `forEachEffect`.
-        if stack.item == &Item::POTION {
-            let scale = stack
-                .get_data_component::<PotionDurationScaleImpl>()
-                .map_or(1.0, |scale| scale.scale);
-            let effects = crate::item::potion::PotionContents::read_potion_effects(&stack);
-            crate::item::potion::PotionContents::apply_effects_to(
-                living,
-                effects,
-                scale,
-                crate::item::potion::PotionApplicationSource::Normal,
-            );
-        }
-
-        let entity = &living.entity;
-        entity.world.load().emit_game_event_with_context(
-            GameEvent::Drink.name(),
-            entity.pos.load(),
-            &GameEventContext {
-                source_entity: Some(self),
-            },
-        );
-        living.update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
-            speed.remove_modifier(SPEED_MODIFIER_DRINKING_ID);
-        });
-    }
-}
-
-/// The gate of vanilla `NearestAttackableWitchTargetGoal`: no players while healing raiders.
-fn can_attack_players(mob: &dyn Mob) -> bool {
-    mob.cast_any()
-        .downcast_ref::<WitchEntity>()
-        .is_none_or(|witch| witch.heal_cooldown.load(Ordering::Relaxed) <= 0)
-}
-
-/// Vanilla `NearestHealableRaiderTargetGoal`: a raider of the witch's active raid (not another
-/// witch) on half of the attempts, then not again for the cooldown.
-struct NearestHealableRaiderTargetGoal {
-    target_goal: Box<ActiveTargetGoal>,
-}
-
-impl NearestHealableRaiderTargetGoal {
-    fn new(mob: &MobEntity) -> Self {
-        Self {
-            // `canUse` skips the random interval and searches right away.
-            target_goal: ActiveTargetGoal::predicated(mob, 0, true, |target, _| {
-                let entity_type = target.entity.entity_type;
-                entity_type.has_tag(&tag::EntityType::MINECRAFT_RAIDERS)
-                    && entity_type != &EntityType::WITCH
-            }),
-        }
-    }
-}
-
-impl Goal for NearestHealableRaiderTargetGoal {
-    fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        let Some(witch) = mob.cast_any().downcast_ref::<WitchEntity>() else {
-            return false;
-        };
-        if witch.heal_cooldown.load(Ordering::Relaxed) > 0 || !mob.get_random().random::<bool>() {
-            return false;
-        }
-        witch.has_active_raid() && self.target_goal.can_start(mob)
-    }
-
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        self.target_goal.should_continue(mob)
-    }
-
-    fn start(&mut self, mob: &dyn Mob) {
-        if let Some(witch) = mob.cast_any().downcast_ref::<WitchEntity>() {
-            witch
-                .heal_cooldown
-                .store(to_goal_ticks(HEAL_RAIDERS_COOLDOWN), Ordering::Relaxed);
-        }
-        self.target_goal.start(mob);
-    }
-
-    fn stop(&mut self, mob: &dyn Mob) {
-        self.target_goal.stop(mob);
-    }
-
-    fn controls(&self) -> Controls {
-        self.target_goal.controls()
     }
 }
 
@@ -402,24 +182,12 @@ impl Mob for WitchEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
     fn as_patrolling_monster(&self) -> Option<&dyn PatrollingMonster> {
         Some(self)
     }
 
     fn as_raider(&self) -> Option<&dyn Raider> {
         Some(self)
-    }
-
-    fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
-        Some(self)
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityWitchAmbient)
     }
 
     fn mob_write_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
@@ -447,8 +215,8 @@ impl Mob for WitchEntity {
         amount
     }
 
-    /// Vanilla `Witch.aiStep`.
-    fn mob_tick(&self, _caller: &dyn EntityBase) {
+    fn mob_tick(&self, caller: &dyn EntityBase) {
+        let entity = &self.mob_entity.living_entity.entity;
         let living = &self.mob_entity.living_entity;
         let world = entity.world.load();
 
@@ -530,30 +298,6 @@ impl Mob for WitchEntity {
                 }
             }
         }
-        self.heal_cooldown.fetch_sub(1, Ordering::Relaxed);
-        self.tick_drinking();
-
-        if rand::random::<f32>() < 7.5E-4 {
-            living.entity.world.load().send_entity_status(
-                &living.entity,
-                EntityStatus::WitchHatMagic,
-                ActorEventID::WitchHatMagic,
-            );
-        }
-    }
-}
-
-impl CustomSound for WitchEntity {
-    fn hurt_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityWitchHurt)
-    }
-
-    fn death_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityWitchDeath)
-    }
-
-    fn sound_category(&self) -> SoundCategory {
-        SoundCategory::Hostile
     }
 }
 

@@ -60,7 +60,10 @@ use pumpkin_world::world::BlockFlags;
 
 use crate::{
     block::{BlockHitResult, registry::BlockActionResult},
-    entity::{EntityBase, player::Player},
+    entity::{
+        EntityBase,
+        player::{MINE_BLOCK_EXHAUSTION, Player},
+    },
     net::{DisconnectReason, bedrock::BedrockClient},
     plugin::player::{
         item_held::PlayerItemHeldEvent,
@@ -74,6 +77,8 @@ use crate::{
 };
 use pumpkin_data::BlockDirection;
 use tracing::{debug, info};
+
+const MIN_PREDICTED_BREAK_PROGRESS: f32 = 0.65;
 
 fn descriptor_to_stack(desc: &NetworkItemDescriptor) -> ItemStack {
     if desc.id.0 == 0 || desc.stack_size == 0 {
@@ -219,7 +224,6 @@ pub(crate) fn send_bedrock_inventory_slot(
 
 pub mod actor_event;
 pub mod animate;
-mod attack_cooldown;
 pub mod block_actor_data;
 pub mod block_pick_request;
 pub mod chat_command;

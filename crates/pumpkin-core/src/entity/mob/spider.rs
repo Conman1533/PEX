@@ -1,5 +1,5 @@
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
@@ -27,11 +27,9 @@ use crate::entity::{
         },
         pathfinder::Navigator,
     },
-    ai::pathfinder::Navigator,
     mob::{
         Mob, MobEntity, MobMetadata,
         equipment::RegionalDifficulty,
-        metadata::JavaMetadataEntry,
         spawn::{SpawnGroupData, finalize_spawn},
     },
     passive::armadillo::ArmadilloEntity,
@@ -63,13 +61,16 @@ pub const SPIDER_HUNTS: &[Hunt] = &[
 
 pub struct SpiderEntity {
     pub mob_entity: MobEntity,
+    pub is_climbing: AtomicBool,
 }
 
 impl SpiderEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let mut mob_entity = MobEntity::new(entity);
-        initialize_spider_navigation(&mut mob_entity);
-        let spider = Self { mob_entity };
+        let mob_entity = MobEntity::new(entity);
+        let spider = Self {
+            mob_entity,
+            is_climbing: AtomicBool::new(false),
+        };
         let mob_arc = Arc::new(spider);
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
@@ -79,13 +80,10 @@ impl SpiderEntity {
 
         mob_arc
     }
-}
 
-pub fn initialize_spider_navigation(mob: &mut MobEntity) {
-    *mob.navigator
-        .get_mut()
-        .unwrap_or_else(PoisonError::into_inner) = Navigator::wall_climber();
-}
+    pub fn is_climbing(&self) -> bool {
+        self.is_climbing.load(Ordering::Relaxed)
+    }
 
     pub fn set_climbing(&self, climbing: bool) {
         set_wall_climbing(
@@ -142,12 +140,6 @@ pub fn set_wall_climbing(
         if let Some(meta) = mob.mob_metadata() {
             entity.send_bedrock_actor_data(&meta.to_bedrock_actor_data());
         }
-        let mut meta = SyncedActorDataList::new();
-        meta.set(
-            entity_data_key::FLAGS,
-            MetadataValue::Int64(entity.bedrock_flags.load(Ordering::Relaxed)),
-        );
-        entity.send_bedrock_actor_data(&meta);
     }
 }
 

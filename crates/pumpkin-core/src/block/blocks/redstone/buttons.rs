@@ -44,47 +44,12 @@ fn get_sound(block: &Block, on: bool) -> Sound {
     }
 }
 
-/// Presses the button, unless it is already pressed. Returns whether it was
-/// pressed, so callers can tell the two cases apart the way vanilla's
-/// `ButtonBlock::useWithoutItem` does.
-fn click_button(player: &Player, world: &Arc<World>, block_pos: &BlockPos) -> bool {
-    let (block, state) = world.get_block_and_state_id(block_pos);
-
-    let mut button_props = ButtonLikeProperties::from_state_id(state);
-    if button_props.powered {
-        return false;
-    }
-
-    button_props.powered = true;
-    world.set_block_state(
-        block_pos,
-        button_props.to_state_id(block),
-        BlockFlags::NOTIFY_ALL,
-    );
-    let delay = if block == &Block::STONE_BUTTON {
-        20
-    } else {
-        30
-    };
-    world.schedule_block_tick(block, *block_pos, delay, TickPriority::Normal);
-    ButtonBlock::update_neighbors(world, block_pos, block, button_props);
-    // The client predicts the press sound, so exclude the pressing player.
-    world.play_block_sound_expect(
-        player,
-        get_sound(block, true),
-        SoundCategory::Blocks,
-        *block_pos,
-    );
-
-    true
-}
-
 #[pumpkin_block_from_tag("minecraft:buttons")]
 pub struct ButtonBlock;
 
 impl BlockBehaviour for ButtonBlock {
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
-        if click_button(args.player, args.world, args.position) {
+        if Self::press(args.world, args.position) {
             BlockActionResult::Success
         } else {
             BlockActionResult::Consume
@@ -164,7 +129,7 @@ impl BlockBehaviour for ButtonBlock {
         if !args.moved {
             let button_props = ButtonLikeProperties::from_state_id(args.old_state_id);
             if button_props.powered {
-                Self::update_neighbors(args.world, args.position, args.block, button_props);
+                Self::update_neighbors(args.world, args.position, button_props);
             }
         }
     }
@@ -219,23 +184,17 @@ impl ButtonBlock {
         );
         let delay = if is_stone_button(block) { 20 } else { 30 };
         world.schedule_block_tick(block, *block_pos, delay, TickPriority::Normal);
-        Self::update_neighbors(world, block_pos, block, button_props);
+        Self::update_neighbors(world, block_pos, button_props);
         world.play_block_sound(get_sound(block, true), SoundCategory::Blocks, *block_pos);
         world.emit_game_event(GameEvent::BlockActivate.name(), block_pos.to_centered_f64());
 
         true
     }
 
-    /// Vanilla `ButtonBlock.updateNeighbours`: the button is the source of both.
-    fn update_neighbors(
-        world: &Arc<World>,
-        block_pos: &BlockPos,
-        button: &Block,
-        props: ButtonLikeProperties,
-    ) {
+    fn update_neighbors(world: &Arc<World>, block_pos: &BlockPos, props: ButtonLikeProperties) {
         let direction = props.get_direction().opposite();
-        world.update_neighbors_at(block_pos, button, None);
-        world.update_neighbors_at(&block_pos.offset(direction.to_offset()), button, None);
+        world.update_neighbors(block_pos, None);
+        world.update_neighbors(&block_pos.offset(direction.to_offset()), None);
     }
 }
 

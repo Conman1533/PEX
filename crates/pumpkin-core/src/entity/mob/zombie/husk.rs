@@ -6,7 +6,6 @@ use pumpkin_data::sound::Sound;
 use pumpkin_data::world::WorldEvent;
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::entity::mob::equipment::RegionalDifficulty;
 use crate::entity::mob::zombie::ZombieEntityBase;
@@ -154,92 +153,5 @@ impl Mob for HuskEntity {
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
         self.entity.read_nbt(self, nbt);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::Ordering;
-
-    use pumpkin_data::data_component_impl::EquipmentSlot;
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_data::item::Item;
-    use pumpkin_util::math::vector3::Vector3;
-
-    use crate::entity::mob::spawn::{SpawnGroupData, finalize_spawn};
-    use crate::entity::r#type::from_type;
-    use crate::world::test_world;
-
-    #[tokio::test]
-    async fn a_natural_husk_group_sometimes_rides_a_camel_husk() {
-        let world = test_world();
-        let mut jockeys = 0;
-        for _ in 0..400 {
-            let husk = from_type(
-                &EntityType::HUSK,
-                Vector3::new(0.5, 64.0, 0.5),
-                &world,
-                uuid::Uuid::new_v4(),
-            );
-            let mob = husk.get_mob().expect("a mob");
-            mob.get_mob_entity()
-                .natural_spawn
-                .store(true, Ordering::Relaxed);
-            let group = finalize_spawn(&husk, &world, None);
-            assert!(matches!(
-                group,
-                Some(SpawnGroupData::Husk {
-                    tried_camel_husk: true
-                })
-            ));
-            if let Some(pending) = mob.get_mob_entity().take_pending_vehicle() {
-                jockeys += 1;
-                assert_eq!(
-                    pending.vehicle.get_entity().entity_type,
-                    &EntityType::CAMEL_HUSK
-                );
-                assert_eq!(pending.other_riders.len(), 1);
-                assert_eq!(
-                    pending.other_riders[0].get_entity().entity_type,
-                    &EntityType::PARCHED
-                );
-                let equipment = mob
-                    .get_mob_entity()
-                    .living_entity
-                    .entity_equipment
-                    .lock()
-                    .unwrap();
-                assert_eq!(
-                    equipment.get(&EquipmentSlot::MAIN_HAND).item,
-                    &Item::IRON_SPEAR
-                );
-            }
-
-            // The rest of the group never tries.
-            let next = from_type(
-                &EntityType::HUSK,
-                Vector3::new(0.5, 64.0, 0.5),
-                &world,
-                uuid::Uuid::new_v4(),
-            );
-            let next_mob = next.get_mob().expect("a mob");
-            next_mob
-                .get_mob_entity()
-                .natural_spawn
-                .store(true, Ordering::Relaxed);
-            finalize_spawn(&next, &world, group);
-            assert!(next_mob.get_mob_entity().take_pending_vehicle().is_none());
-        }
-        // 10%: about 40 of 400.
-        assert!((10..100).contains(&jockeys), "{jockeys} jockeys");
-
-        // A spawn egg husk never rides.
-        let egg = from_type(
-            &EntityType::HUSK,
-            Vector3::new(0.5, 64.0, 0.5),
-            &world,
-            uuid::Uuid::new_v4(),
-        );
-        assert!(finalize_spawn(&egg, &world, None).is_none());
     }
 }

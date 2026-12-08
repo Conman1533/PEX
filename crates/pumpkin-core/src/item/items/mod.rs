@@ -163,7 +163,6 @@ pub fn default_registry() -> Arc<ItemRegistry> {
     manager.register(LeadItem);
     manager.register(HangingEntityItem);
     manager.register(PlaceOnWaterBlockItem);
-    manager.register(ScaffoldingBlockItem);
     manager.register(KnowledgeBookItem);
     manager.register(DiscFragmentItem);
     manager.register(ShieldItem);

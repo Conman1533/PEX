@@ -70,29 +70,4 @@ impl Mob for StraySkeletonEntity {
     fn get_mob_entity(&self) -> &MobEntity {
         &self.entity.mob_entity
     }
-
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
-    fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        self.entity.mob_read_nbt(nbt);
-    }
-
-    fn mob_tick(&self, caller: &dyn EntityBase) {
-        self.entity.mob_tick(caller);
-    }
-
-    fn on_equip_item(&self, slot: &EquipmentSlot) {
-        self.entity.on_equip_item(slot);
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityStrayAmbient)
-    }
-
-    /// Vanilla `Stray.getArrow`: every arrow carries 30 seconds of slowness.
-    fn arrow_effect(&self) -> Option<StatusEffectInstance> {
-        Some(super::arrow_effect_instance("minecraft:slowness", 600))
-    }
 }

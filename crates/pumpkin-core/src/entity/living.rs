@@ -1,5 +1,3 @@
-use crate::entity::velocity;
-use pumpkin_data::item::Item;
 use pumpkin_data::particle::Particle;
 use pumpkin_data::potion::Effect;
 use pumpkin_data::tag::{self, Taggable};
@@ -108,9 +106,6 @@ pub struct LivingEntity {
     /// Effects queued behind the active one of the same type, nearest first. Lock after `active_effects`.
     pub hidden_effects: std::sync::Mutex<FxHashMap<&'static StatusEffect, Vec<Effect>>>,
     pub entity_equipment: Arc<std::sync::Mutex<EntityEquipment>>,
-    /// What each equipment slot held when it was last applied and broadcast (vanilla
-    /// `lastHandItemStacks`/`lastArmorItemStacks`). Always the innermost lock.
-    pub last_equipment: std::sync::Mutex<FxHashMap<EquipmentSlot, ItemStack>>,
     pub equipment_drop_chances: Arc<std::sync::Mutex<FxHashMap<EquipmentSlot, f32>>>,
     pub movement_input: AtomicCell<Vector3<f64>>,
     speed: AtomicCell<f32>,
@@ -476,7 +471,7 @@ impl LivingEntity {
             0.8
         };
         let mut max_health: f32 = 20.0; // Overridden by attribute base below
-        let living = Self {
+        Self {
             // Populate local attribute instances from the default registry and get initial vars
             attributes: {
                 let mut m = FxHashMap::default();
@@ -500,7 +495,6 @@ impl LivingEntity {
             absorption: AtomicCell::new(0.0),
             death_time: AtomicU8::new(0),
             dead: AtomicBool::new(false),
-            collides: AtomicBool::new(true),
             item_use_time: AtomicI32::new(0),
             item_in_use: std::sync::Mutex::new(None),
             active_hand: std::sync::Mutex::new(None),
@@ -509,7 +503,6 @@ impl LivingEntity {
             active_effects: std::sync::Mutex::new(FxHashMap::default()),
             hidden_effects: std::sync::Mutex::new(FxHashMap::default()),
             entity_equipment: Arc::new(std::sync::Mutex::new(EntityEquipment::new())),
-            last_equipment: std::sync::Mutex::new(FxHashMap::default()),
             equipment_drop_chances: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             equipment_slots: Arc::new(build_equipment_slots()),
             jumping: AtomicBool::new(false),
@@ -538,18 +531,7 @@ impl LivingEntity {
             auto_spin_attack_dmg: AtomicCell::new(0.0),
             auto_spin_attack_item_stack: std::sync::Mutex::new(None),
             equipment_attribute_modifier_ids: std::sync::Mutex::new(FxHashMap::default()),
-        };
-        // Vanilla `LivingEntity`: `DATA_HEALTH_ID` defaults to 1, then the constructor sets
-        // the max health, so the spawn metadata carries it.
-        living
-            .entity
-            .synched_data
-            .define(tracked_data::living_entity::DATA_HEALTH_ID, 1.0f32);
-        living.entity.set_synced_data(
-            tracked_data::living_entity::DATA_HEALTH_ID,
-            living.health.load(),
-        );
-        living
+        }
     }
 
     pub fn get_last_hurt_by_mob(&self) -> Option<Arc<dyn EntityBase>> {
@@ -685,15 +667,6 @@ impl LivingEntity {
             return;
         }
         self.apply_and_send_equipment_attribute_modifiers(equipment);
-        {
-            let mut last = self
-                .last_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (slot, stack) in equipment {
-                last.insert(slot.clone(), stack.clone());
-            }
-        }
 
         if equipment
             .iter()
@@ -863,17 +836,6 @@ impl LivingEntity {
         if !touched.is_empty() {
             crate::entity::attributes::send_attribute_updates_for_living(self, touched);
         }
-    }
-
-    /// Whether `stack` differs from what `slot` held when it was last sent (vanilla
-    /// `equipmentHasChanged`, which compares item, count and components).
-    pub fn equipment_changed(&self, slot: &EquipmentSlot, stack: &ItemStack) -> bool {
-        let last = self
-            .last_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.get(slot)
-            .map_or(!stack.is_empty(), |previous| !previous.are_equal(stack))
     }
 
     /// Re-applies modifiers from every currently equipped stack without notifying clients.
@@ -1104,10 +1066,6 @@ impl LivingEntity {
             pumpkin_data::game_event::GameEvent::ItemInteractStart,
         );
         self.item_use_time.store(duration, Ordering::Relaxed);
-        let cause_use_vibration = stack.item.id != Item::GOAT_HORN.id
-            && stack
-                .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
-                .is_none();
         *self
             .item_in_use
             .lock()
@@ -1579,7 +1537,7 @@ impl LivingEntity {
     }
 
     // canBeAffected, with the mob overrides folded in
-    pub(crate) fn can_be_affected(&self, effect: &Effect) -> bool {
+    fn can_be_affected(&self, effect: &Effect) -> bool {
         let entity_type = self.entity.entity_type;
         if (entity_type == &EntityType::WITHER_SKELETON || entity_type == &EntityType::WITHER)
             && effect.effect_type == &StatusEffect::WITHER
@@ -2143,17 +2101,9 @@ impl LivingEntity {
             let on_ground = self.entity.on_ground.load(SeqCst);
 
             if (in_water || in_lava) && (!on_ground || fluid_height > swim_height) {
-                // Swim upward. Vanilla checks water first, so only lava alone reaches the mob's
-                // `jumpInLiquid(LAVA)`.
-                if !(in_lava
-                    && !in_water
-                    && caller
-                        .get_mob()
-                        .is_some_and(crate::entity::mob::Mob::mob_jump_in_lava))
-                {
-                    let mut velo = self.entity.velocity.load();
+                // Swim upward
 
-                    velo.y += 0.04;
+                let mut velo = self.entity.velocity.load();
 
                 velo.y += caller
                     .get_mob()
@@ -2982,7 +2932,7 @@ impl LivingEntity {
         cause: Option<&dyn EntityBase>,
     ) {
         let world = self.entity.world.load();
-        let Some(dyn_self) = crate::world::vibration::entity_handle(&world, &self.entity) else {
+        let Some(dyn_self) = world.get_entity_by_id(self.entity.entity_id) else {
             return;
         };
         if self
@@ -2995,22 +2945,6 @@ impl LivingEntity {
             }
             self.movement_input.store(Vector3::default());
             self.jumping.store(false, Relaxed);
-            if let Some(player) = dyn_self.get_player() {
-                // Vanilla `ServerPlayer.die`.
-                player.set_last_death_location(Some(
-                    crate::entity::player::saved_keys::DeathLocation {
-                        dimension: world.dimension.minecraft_name.to_string(),
-                        pos: pumpkin_util::math::position::BlockPos::floored_v(
-                            self.entity.pos.load(),
-                        ),
-                    },
-                ));
-            }
-            world.game_event(
-                pumpkin_data::game_event::GameEvent::EntityDie,
-                self.entity.pos.load(),
-                crate::world::vibration::GameEventContext::of(Some(dyn_self.clone()), None),
-            );
 
             // Like vanilla, stats go to the kill credit, loot and XP to the killing blow.
             let kill_credit = self.get_kill_credit();
@@ -3814,19 +3748,10 @@ impl LivingEntity {
             .map(|(damage_type, _)| damage_type)
     }
 
-    /// Vanilla `getLastHurtByMob`: the entity id behind the last hit, kept for 100 ticks.
-    #[must_use]
-    pub fn get_last_hurt_by_id(&self) -> Option<i32> {
-        let stamp = self.last_damage_stamp.load(Relaxed);
-        let attacker = self.last_damage_attacker.load(Relaxed);
-        (attacker != 0 && self.entity.world.load().get_world_age() - stamp <= 100)
-            .then_some(attacker)
-    }
-
     /// Vanilla `getLastDamageSource`: the last damage type and the entity id of its causing
     /// entity (0 when none), forgotten after 40 ticks.
     pub fn get_last_damage_source(&self) -> Option<(DamageType, i32)> {
-        let stamp = self.last_damage_stamp.load(Relaxed);
+        let stamp = self.last_damage_stamp.load(Ordering::Relaxed);
         let mut last = self
             .last_damage_type
             .lock()
@@ -3965,35 +3890,6 @@ impl LivingEntity {
         Self::death_sound_for_entity(self.entity.entity_type)
     }
 
-    /// Vanilla `LivingEntity.makeSound` for hurt and death sounds: the mob's volume and voice
-    /// pitch, nothing while silent. A player's own client plays theirs, so `Player.playSound`
-    /// sends it to everyone else.
-    fn play_voice_sound(&self, entity: &dyn EntityBase, sound: Sound) {
-        let world = self.entity.world.load();
-        let pos = self.entity.pos.load();
-        if let Some(player) = entity.get_player() {
-            world.play_sound_raw_expect(
-                player,
-                sound as u16,
-                SoundCategory::Players,
-                &pos,
-                1.0,
-                self.get_pitch(),
-            );
-            return;
-        }
-        if self.entity.is_silent() {
-            return;
-        }
-        let mob = entity.get_mob();
-        let category = mob.and_then(|mob| mob.as_custom_sound()).map_or_else(
-            || self.sound_category(false),
-            super::custom_sound::CustomSound::sound_category,
-        );
-        let volume = mob.map_or(1.0, super::mob::Mob::get_sound_volume);
-        world.play_sound_fine(sound, category, &pos, volume, self.get_pitch());
-    }
-
     fn hurt_sound(&self, entity: &dyn EntityBase) -> Sound {
         if let Some(sound_source) = entity.get_mob().and_then(|x| x.as_custom_sound())
             && let Some(audio) = sound_source.hurt_sound()
@@ -4002,18 +3898,6 @@ impl LivingEntity {
         }
 
         Self::hurt_sound_for_entity(self.entity.entity_type)
-    }
-}
-
-/// Vanilla `Player.getHurtSound`: the sound of the damage type's effects (`DamageEffects`).
-const fn player_hurt_sound(damage_type: &DamageType) -> Sound {
-    use pumpkin_data::damage::DamageEffects;
-    match damage_type.effects {
-        None | Some(DamageEffects::Hurt | DamageEffects::Thorns) => Sound::EntityPlayerHurt,
-        Some(DamageEffects::Drowning) => Sound::EntityPlayerHurtDrown,
-        Some(DamageEffects::Burning) => Sound::EntityPlayerHurtOnFire,
-        Some(DamageEffects::Poking) => Sound::EntityPlayerHurtSweetBerryBush,
-        Some(DamageEffects::Freezing) => Sound::EntityPlayerHurtFreeze,
     }
 }
 
@@ -4452,12 +4336,6 @@ impl LivingEntity {
             }
         }
 
-        if let Some(player) = caller.get_player()
-            && player.sleeping_since.load().is_some()
-        {
-            player.wake_up();
-        }
-
         // Vanilla parity: entities in FREEZE_HURTS_EXTRA_TYPES take 5x freezing damage.
         if damage_type == DamageType::FREEZE
             && self
@@ -4576,12 +4454,12 @@ impl LivingEntity {
                 data: VarInt(0),
                 fire_at_position: None,
             };
-            // Java viewers animate the hurt from the damage event below; vanilla
-            // `ServerPlayer.indicateDamage` sends the hurt animation to the hurt player only.
-            world.send_to_tracking_players_bedrock(&self.entity, &hurt_event);
-            if let Some(player) = caller.get_player() {
-                player.send_hurt_animation(hurt_yaw);
-            }
+            let hurt_animation = CHurtAnimation::new(entity_id.into(), hurt_yaw);
+            world.send_to_tracking_players_and_self_editioned(
+                &self.entity,
+                &hurt_animation,
+                &hurt_event,
+            );
         }
 
         if took_full_damage {
@@ -5038,11 +4916,7 @@ impl EntityBase for LivingEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            // Vanilla `Item.finishUsingItem` only consumes an item that has the `consumable`
-            // component. Anything else, like a bundle or a goat horn, just stops being used.
-            if let Some(item) = item_in_use.as_ref()
-                && let Some(consumable) = item.get_data_component::<ConsumableImpl>()
-            {
+            if let Some(item) = item_in_use.as_ref() {
                 // Consume item
                 self.consume_food_and_effects(caller, item);
 
@@ -5115,36 +4989,8 @@ impl EntityBase for LivingEntity {
                     }
                 }
 
-                let world = self.entity.world.load();
-                let consume_event = if consumable.animation
-                    == pumpkin_data::data_component_impl::ConsumeAnimation::Drink
-                {
-                    pumpkin_data::game_event::GameEvent::Drink
-                } else {
-                    pumpkin_data::game_event::GameEvent::Eat
-                };
-                world.game_event(
-                    consume_event,
-                    self.entity.pos.load(),
-                    crate::world::vibration::GameEventContext::of(
-                        crate::world::vibration::entity_handle(&world, caller),
-                        None,
-                    ),
-                );
                 self.clear_active_hand();
             }
-        }
-
-        if self.entity.is_fall_flying() && self.entity.age.load(Relaxed) % 10 == 0 {
-            let world = self.entity.world.load();
-            world.game_event(
-                pumpkin_data::game_event::GameEvent::ElytraGlide,
-                self.entity.pos.load(),
-                crate::world::vibration::GameEventContext::of(
-                    crate::world::vibration::entity_handle(&world, caller),
-                    None,
-                ),
-            );
         }
 
         if self.hurt_cooldown.load(Relaxed) > 0 {
@@ -5177,10 +5023,6 @@ impl EntityBase for LivingEntity {
                 }
                 // Players remain part of the world until their client requests a
                 // respawn. Removing one here breaks reconnecting while dead.
-                return;
-            }
-            // Vanilla `EnderDragon.tickDeath` takes 200 ticks; the dying phase runs it.
-            if self.entity.entity_type == &EntityType::ENDER_DRAGON {
                 return;
             }
             // Vanilla `LivingEntity.tickDeath` sends the POOF (60) particle event
@@ -5223,11 +5065,6 @@ pub const SPEED_MODIFIER_SPRINTING_ID: &str = "minecraft:sprinting";
 pub const SPEED_MODIFIER_SPRINTING_AMOUNT: f64 = 0.300_000_011_920_928_96;
 
 impl LivingEntity {
-    /// Vanilla `LivingEntity.isAlive`: dying entities are not alive while their death animation plays.
-    pub fn is_alive(&self) -> bool {
-        self.entity.is_alive() && self.health.load() > 0.0
-    }
-
     pub fn set_sprinting(&self, is_sprinting: bool) {
         self.entity.set_sprinting(is_sprinting);
         self.update_attribute(&Attributes::MOVEMENT_SPEED, |speed| {
@@ -5390,7 +5227,7 @@ impl LivingEntity {
 
     /// Applies data-driven `apply_effects` consume effects after an item completes use.
     /// Vanilla: `Consumable.onConsume` invokes every configured effect server-side.
-    pub(crate) fn apply_consumable_effects(&self, caller: &dyn EntityBase, item: &ItemStack) {
+    fn apply_consumable_effects(&self, caller: &dyn EntityBase, item: &ItemStack) {
         let Some(consumable) = item.get_data_component::<ConsumableImpl>() else {
             return;
         };

@@ -144,16 +144,7 @@ pub struct StriderEntity {
 
 impl StriderEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let mut mob_entity = MobEntity::new(entity);
-        let navigator = mob_entity
-            .navigator
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *navigator = Navigator::strider();
-        navigator.set_pathfinding_malus(PathType::Water, -1.0);
-        navigator.set_pathfinding_malus(PathType::Lava, 0.0);
-        navigator.set_pathfinding_malus(PathType::DangerFire, 0.0);
-        navigator.set_pathfinding_malus(PathType::DamageFire, 0.0);
+        let mob_entity = MobEntity::new(entity);
         let strider = Self {
             mob_entity,
             ageable_data: AgeableData::default(),
@@ -323,21 +314,6 @@ impl StriderEntity {
 }
 
 impl AgeableMob for StriderEntity {
-    /// Vanilla `Strider.finalizeSpawn`: an adult starts a new group (a 50% chance, or 0% after a
-    /// jockey) every time, so it never rolls a baby; a baby keeps the group it was given.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        if self.is_baby() {
-            group_data
-        } else {
-            Some(crate::entity::mob::spawn::SpawnGroupData::Ageable(
-                crate::entity::mob::spawn::AgeableGroupData::new(true, 0.5),
-            ))
-        }
-    }
-
     fn get_ageable_data(&self) -> &AgeableData {
         &self.ageable_data
     }
@@ -348,14 +324,6 @@ impl AgeableMob for StriderEntity {
 }
 
 impl Animal for StriderEntity {
-    fn play_eating_sound(&self) {
-        crate::entity::passive::animal::play_eating_sound(
-            self,
-            pumpkin_data::sound::Sound::EntityStriderEat,
-            1.0 + (rand::random::<f32>() - rand::random::<f32>()) * 0.2,
-        );
-    }
-
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         item_stack.item.has_tag(&tag::Item::MINECRAFT_STRIDER_FOOD)
     }

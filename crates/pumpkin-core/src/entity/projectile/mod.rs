@@ -88,61 +88,6 @@ impl ThrownItemEntity {
         }
     }
 
-    /// Vanilla `Projectile.checkLeftOwner` / `isOutsideOwnerCollisionRange`.
-    fn check_left_owner(&self, world: &World) {
-        if self.left_owner.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(owner_id) = self.owner_id else {
-            self.left_owner.store(true, Ordering::Relaxed);
-            return;
-        };
-        let owner = world.get_entity_by_id(owner_id).or_else(|| {
-            world
-                .get_player_by_id(owner_id)
-                .map(|p| p as Arc<dyn EntityBase>)
-        });
-        let Some(owner) = owner else {
-            self.left_owner.store(true, Ordering::Relaxed);
-            return;
-        };
-        let velocity = self.entity.velocity.load();
-        let area = self
-            .entity
-            .bounding_box
-            .load()
-            .expand_towards(velocity.x, velocity.y, velocity.z)
-            .expand_all(1.0);
-        let root_id = owner.get_entity().root_vehicle_id();
-        let root = world
-            .get_entity_by_id(root_id)
-            .or_else(|| {
-                world
-                    .get_player_by_id(root_id)
-                    .map(|p| p as Arc<dyn EntityBase>)
-            })
-            .unwrap_or_else(|| owner.clone());
-        let mut group = vec![root.clone()];
-        let mut i = 0;
-        while i < group.len() {
-            let passengers = group[i]
-                .get_entity()
-                .passengers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            group.extend(passengers);
-            i += 1;
-        }
-        let touching = group
-            .iter()
-            .filter(|e| e.can_hit())
-            .any(|e| area.intersects(&e.get_entity().bounding_box.load()));
-        if !touching {
-            self.left_owner.store(true, Ordering::Relaxed);
-        }
-    }
-
     pub fn set_velocity_from(&self, pitch: f32, yaw: f32, roll: f32, speed: f32, divergence: f32) {
         let yaw_rad = yaw.to_radians();
         let pitch_rad = pitch.to_radians();
@@ -247,13 +192,8 @@ impl ThrownItemEntity {
     const fn get_living_entity(&self) -> Option<&LivingEntity> {
         None
     }
-    /// Vanilla `Entity.getGravity`: none while `NoGravity` is set.
-    fn get_gravity(&self) -> f64 {
-        if self.entity.has_no_gravity() {
-            0.0
-        } else {
-            self.gravity
-        }
+    const fn get_gravity(&self) -> f64 {
+        self.gravity
     }
 }
 

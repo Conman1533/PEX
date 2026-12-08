@@ -8,33 +8,8 @@ use crate::entity::ai::util::default_random_pos;
 use crate::entity::mob::Mob;
 use crate::entity::passive::abstract_horse::AbstractHorse;
 use pumpkin_util::math::vector3::Vector3;
-use rand::RngExt;
 
-/// The vanilla `AbstractHorse` taming state `RunAroundLikeCrazyGoal` drives.
-pub trait RideTamable: Mob {
-    fn is_ride_tamed(&self) -> bool;
-    fn temper(&self) -> &AtomicI32;
-    /// Vanilla `getMaxTemper`: 100, llamas 30.
-    fn max_temper(&self) -> i32 {
-        100
-    }
-    /// Vanilla `tameWithName` without the entity event, which the goal sends.
-    fn tame_with_name(&self, player: &Player);
-    /// Vanilla `makeMad`.
-    fn make_mad(&self);
-    /// Vanilla `modifyTemper`: clamped to `0..=max_temper`.
-    fn modify_temper(&self, amount: i32) {
-        let max = self.max_temper();
-        let temper = self.temper();
-        let next = (temper.load(Ordering::Relaxed) + amount).clamp(0, max);
-        temper.store(next, Ordering::Relaxed);
-    }
-}
-
-/// Vanilla `RunAroundLikeCrazyGoal`: an untamed horse with a rider runs about, and every so
-/// often either accepts a player rider (more likely the higher its temper) or bucks them off.
 pub struct RunAroundLikeCrazyGoal {
-    horse: Weak<dyn RideTamable>,
     goal_control: Controls,
     speed_modifier: f64,
     pos_x: f64,
@@ -44,21 +19,14 @@ pub struct RunAroundLikeCrazyGoal {
 
 impl RunAroundLikeCrazyGoal {
     #[must_use]
-    pub const fn new(horse: Weak<dyn RideTamable>, speed_modifier: f64) -> Self {
+    pub const fn new(speed_modifier: f64) -> Self {
         Self {
-            horse,
             goal_control: Controls::MOVE,
             speed_modifier,
             pos_x: 0.0,
             pos_y: 0.0,
             pos_z: 0.0,
         }
-    }
-
-    fn is_tamed(&self) -> bool {
-        self.horse
-            .upgrade()
-            .is_none_or(|horse| horse.is_ride_tamed())
     }
 }
 
@@ -86,7 +54,7 @@ impl Goal for RunAroundLikeCrazyGoal {
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
         let is_idle = mob.is_navigator_idle();
 
-        !self.is_tamed() && !is_idle && mob.get_entity().has_passengers()
+        !mob.is_tamed() && !is_idle && mob.get_entity().has_passengers()
     }
 
     fn start(&mut self, mob: &dyn Mob) {

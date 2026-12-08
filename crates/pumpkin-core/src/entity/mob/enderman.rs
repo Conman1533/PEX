@@ -12,7 +12,6 @@ use pumpkin_data::{BlockStateId, attributes::Attributes};
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::{
-    Enchantment,
     damage::DamageType,
     data_component_impl::EquipmentSlot,
     enchantment_provider::EnchantmentProvider,
@@ -25,7 +24,6 @@ use pumpkin_data::{
     world::WorldEvent,
 };
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use pumpkin_world::block::BlockStateCodec;
@@ -190,11 +188,7 @@ impl EndermanEntity {
         self.teleport_to(x, y, z)
     }
 
-    /// Vanilla `Enderman.teleport(x, y, z)` over `LivingEntity.randomTeleport`.
     pub fn teleport_to(&self, x: f64, y: f64, z: f64) -> bool {
-        if self.is_passenger() {
-            return false;
-        }
         let entity = &self.mob_entity.living_entity.entity;
         if entity.has_vehicle() {
             return false;
@@ -293,16 +287,6 @@ impl EndermanEntity {
         *mob_target = target.as_ref().map(Arc::downgrade);
         drop(mob_target);
 
-        let entity = &self.mob_entity.living_entity.entity;
-        self.target_change_time.store(
-            if is_some {
-                entity.tick_count.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            Ordering::Relaxed,
-        );
-
         if is_some {
             self.set_creepy(true);
             // Use attribute modifier instead of direct speed arithmetic
@@ -386,7 +370,6 @@ impl EndermanEntity {
             return false;
         }
 
-        // Vanilla `isLookingAtMe(player, 0.025, true, false, getEyeY())`.
         let entity = &self.mob_entity.living_entity.entity;
         let pos = entity.pos.load();
         let gaze_y = entity.get_eye_y();
@@ -629,37 +612,6 @@ impl Mob for EndermanEntity {
         }
         if self.get_random().random_range(0..10) != 0 {
             self.teleport_randomly();
-        }
-    }
-
-    /// Vanilla `Enderman.dropCustomDeathLoot`: the carried block drops as if mined with the
-    /// silk-touch diamond axe of `ENDERMAN_LOOT_DROP`.
-    fn drop_inventory(&self) {
-        let Some(state_id) = self.carried_block.load() else {
-            return;
-        };
-        let entity = &self.mob_entity.living_entity.entity;
-        let world = entity.world.load();
-        if !world.level_info.load().game_rules.mob_drops {
-            return;
-        }
-        let block = Block::from_state_id(state_id);
-        let Some(table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
-            return;
-        };
-        let mut tool = ItemStack::new(1, &Item::DIAMOND_AXE);
-        tool.add_enchantment(&Enchantment::SILK_TOUCH, 1);
-        let params = LootContextParameters {
-            world: Some(&world),
-            block_state: Some(BlockState::from_id(state_id)),
-            this_entity: Some(self),
-            position: Some(entity.pos.load()),
-            tool: Some(tool),
-            ..Default::default()
-        };
-        let items = crate::world::loot::generate_loot_from_handle(&table, rand::random(), &params);
-        for stack in items {
-            entity.spawn_at_location(stack);
         }
     }
 }

@@ -1,4 +1,3 @@
-use crate::entity::passive::animal::animal_can_mate;
 use std::sync::{
     Arc,
     atomic::{AtomicI32, Ordering},
@@ -30,7 +29,6 @@ use crate::entity::{
         pathfinder::node::PathType,
         util::land_random_pos,
     },
-    ai::{pathfinder::NavigatorGoal, util::land_random_pos},
     item::ItemEntity,
     mob::{Mob, MobEntity, drop_from_gift_loot_table},
     passive::animal::Animal,
@@ -44,11 +42,6 @@ pub(crate) mod ai;
 const SNIFFER_DIGGING_LOOT_TABLE: &str = "minecraft:gameplay/sniffer_digging";
 pub const SNIFFER_BABY_START_AGE: i32 = -48000;
 pub const DIGGING_DROP_SEED_OFFSET_TICKS: i32 = 120;
-/// Vanilla `SnifferAi.SNIFFING_COOLDOWN_TICKS`, after a finished dig.
-const SNIFFING_COOLDOWN_TICKS: i64 = 9600;
-/// How often the idle sniffer starts scenting or sniffing. Vanilla rolls them as two of its
-/// idle choices, each taking a second or two.
-const SNIFF_CHOICE_INTERVAL: i32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(i32)]

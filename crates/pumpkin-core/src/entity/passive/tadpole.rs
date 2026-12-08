@@ -155,12 +155,6 @@ impl TadpoleEntity {
             self.get_ticks_left_until_adult(),
         ));
     }
-
-    /// Vanilla `Tadpole` isn't an `AgeableMob`: it saves `Age` and `AgeLocked`, no `ForcedAge`.
-    fn write_ageable_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_int("Age", self.get_age());
-        nbt.put_bool("AgeLocked", self.is_age_locked());
-    }
 }
 
 impl Mob for TadpoleEntity {

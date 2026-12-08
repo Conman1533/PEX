@@ -1,5 +1,4 @@
-use crate::PacketLimiterConfig;
-use crate::networking::compression::CompressionInfo;
+use crate::{CompressionConfig, PacketLimiterConfig};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZero;
@@ -184,9 +183,6 @@ pub struct BedrockConfig {
     /// Packet rate limiting settings.
     #[toml(default = Self::default().packet_limiter)]
     pub packet_limiter: PacketLimiterConfig,
-    /// Whether Bedrock players' hits follow the Java attack cooldown, with a charge bar under
-    /// the crosshair. Off gives them Bedrock's classic full-strength hits however fast they click.
-    pub combat_cooldown: bool,
 }
 
 impl Default for BedrockConfig {
@@ -199,15 +195,14 @@ impl Default for BedrockConfig {
             max_players: 1000,
             view_distance,
             simulation_distance,
-            compression: CompressionInfo::default(),
-            motd: "PEX, an experimental fork of Pumpkin".to_string(),
+            compression: CompressionConfig::default(),
+            motd: "A blazingly fast Pumpkin server!".to_string(),
             username_prefix: String::new(),
             replace_username_spaces: true,
             authentication: BedrockAuthenticationConfig::default(),
             nethernet: NetherNetConfig::default(),
             chunk_caching: true,
             packet_limiter: PacketLimiterConfig::default(),
-            combat_cooldown: true,
         }
     }
 }

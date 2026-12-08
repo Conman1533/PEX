@@ -418,7 +418,7 @@ impl BrewingStandBlockEntity {
                 }
             }
             // The fuel slot shrank, comparators needs an update.
-            crate::block::entities::mark_changed(self.position, &self.comparator_dirty);
+            self.comparator_dirty.store(true, Ordering::Relaxed);
             true
         } else {
             false
@@ -504,7 +504,7 @@ impl pumpkin_inventory::Inventory for BrewingStandBlockEntity {
 
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
-        crate::block::entities::mark_changed(self.position, &self.comparator_dirty);
+        self.comparator_dirty.store(true, Ordering::Relaxed);
     }
 
     fn as_any(&self) -> &dyn Any {

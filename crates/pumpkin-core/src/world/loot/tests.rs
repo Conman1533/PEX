@@ -202,10 +202,11 @@ async fn component_predicates_use_the_current_entity_color() {
 async fn damage_source_predicates_use_the_attackers_components() {
     let folder = tempfile::tempdir().unwrap();
     let world = world(&folder);
-    let cube = CubeMobEntity::new(
-        Entity::new(world.clone(), Vector3::default(), &EntityType::MAGMA_CUBE),
-        &MAGMA_CUBE,
-    );
+    let cube = MagmaCubeEntity::new(Entity::new(
+        world.clone(),
+        Vector3::default(),
+        &EntityType::MAGMA_CUBE,
+    ));
     let frog = FrogEntity::new(Entity::new(
         world.clone(),
         Vector3::default(),
@@ -215,7 +216,7 @@ async fn damage_source_predicates_use_the_attackers_components() {
         "../../../../../assets/datapack/data/minecraft/loot_table/entities/magma_cube.json"
     );
     for size in [1, 2] {
-        cube.set_size(size, true);
+        cube.slime.set_size(size, true);
         for (variant, light) in [
             (FrogVariant::Temperate, &Item::OCHRE_FROGLIGHT),
             (FrogVariant::Warm, &Item::PEARLESCENT_FROGLIGHT),

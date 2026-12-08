@@ -3,16 +3,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use pumpkin_inventory::Inventory;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_inventory::generic_container_screen_handler::{create_generic_9x3, create_hopper};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_inventory::screen_handler::{
     InventoryPlayer, ScreenHandlerFactory, SharedScreenHandler,
 };
+use pumpkin_inventory::{Clearable, Inventory};
+use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 
-use crate::entity::vehicle::container::VehicleInventory;
 use crate::entity::{Entity, player::Player};
 
 pub struct MinecartInventory {
@@ -188,7 +189,7 @@ impl Clearable for MinecartInventory {
 }
 
 struct MinecartScreenFactory {
-    inventory: Arc<VehicleInventory>,
+    inventory: Arc<MinecartInventory>,
     title: TextComponent,
     hopper: bool,
 }
@@ -220,7 +221,7 @@ impl ScreenHandlerFactory for MinecartScreenFactory {
 pub fn open(
     entity: &Entity,
     player: &Arc<Player>,
-    inventory: &Arc<VehicleInventory>,
+    inventory: &Arc<MinecartInventory>,
     title: TextComponent,
     hopper: bool,
 ) -> bool {
@@ -253,7 +254,7 @@ pub fn open(
 /// Vanilla `AbstractMinecartContainer.applyNaturalSlowdown`: fuller carts roll further.
 pub(super) fn slowdown(
     entity: &Entity,
-    inventory: &VehicleInventory,
+    inventory: &MinecartInventory,
     velocity: Vector3<f64>,
 ) -> Vector3<f64> {
     let mut keep = 0.98f32;
@@ -347,6 +348,4 @@ mod tests {
         assert_eq!(stack.get_item().id, Item::POWERED_RAIL.id);
         assert_eq!(stack.item_count, 3);
     }
-    let keep = f64::from(keep);
-    velocity.multiply(keep, 0.0, keep)
 }

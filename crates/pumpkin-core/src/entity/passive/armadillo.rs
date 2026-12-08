@@ -132,7 +132,6 @@ pub struct ArmadilloEntity {
 }
 
 impl ArmadilloEntity {
-    /// Vanilla `Armadillo`, on the Brain of `ArmadilloAi` (`ai.rs`).
     pub fn new(entity: Entity) -> Arc<Self> {
         let mut mob_entity = MobEntity::new(entity);
         mob_entity
@@ -315,57 +314,6 @@ impl ArmadilloEntity {
             pick_next_scute_drop_time(&mut self.get_random()),
             Ordering::Relaxed,
         );
-    }
-}
-
-/// The `armadillo_scare_detected` sensor's mob test.
-pub(crate) fn is_scared_by_mob(mob: &dyn Mob, entity: &dyn EntityBase) -> bool {
-    mob.cast_any()
-        .downcast_ref::<ArmadilloEntity>()
-        .is_some_and(|armadillo| armadillo.is_scared_by(entity))
-}
-
-/// The `armadillo_scare_detected` sensor's ready test, `canStayRolledUp`.
-pub(crate) fn can_stay_rolled_up_in_brain(tick: &BrainTick<'_>) -> bool {
-    let panicking = tick.state.has_memory_value(types::IS_PANICKING.id());
-    tick.mob
-        .cast_any()
-        .downcast_ref::<ArmadilloEntity>()
-        .is_some_and(|armadillo| armadillo.can_stay_rolled_up_with(panicking))
-}
-
-impl CustomSound for ArmadilloEntity {
-    /// Vanilla `Armadillo.getHurtSound`: muffled while curled up.
-    fn hurt_sound(&self) -> Option<Sound> {
-        Some(if self.is_scared() {
-            Sound::EntityArmadilloHurtReduced
-        } else {
-            Sound::EntityArmadilloHurt
-        })
-    }
-
-    fn death_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityArmadilloDeath)
-    }
-
-    fn sound_category(&self) -> SoundCategory {
-        SoundCategory::Neutral
-    }
-
-    /// Vanilla rolls up in `actuallyHurt`, before the hurt sound picks the muffled variant.
-    fn on_hurt_sound(&self) {
-        let living = &self.mob_entity.living_entity;
-        let attacker_is_living = living.get_last_hurt_by_id().is_some_and(|id| {
-            self.get_entity()
-                .world
-                .load()
-                .get_entity_by_id(id)
-                .is_some_and(|attacker| attacker.get_living_entity().is_some())
-        });
-        if let Some(damage_type) = living.get_last_damage_type() {
-            self.react_to_hurt(damage_type, attacker_is_living);
-            self.reacted_to_hurt.store(true, Ordering::Relaxed);
-        }
     }
 }
 

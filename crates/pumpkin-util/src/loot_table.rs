@@ -122,8 +122,6 @@ pub enum LootFunctionKind {
 #[derive(Clone, Debug)]
 pub struct LootFunction {
     pub kind: LootFunctionKind,
-    /// The enchantment the function reads. `EnchantRandomly` keeps its options here (ids or
-    /// `#tags` joined with `,`, none for every enchantment) and `SetPotion` the potion id.
     pub enchantment: Option<&'static str>,
     pub condition: LootCondition,
 }
@@ -334,7 +332,6 @@ impl From<LootCondition> for DynamicLootCondition {
 #[derive(Clone, Debug)]
 pub struct DynamicLootFunction {
     pub kind: LootFunctionKind,
-    /// See [`LootFunction::enchantment`].
     pub enchantment: Option<String>,
     pub condition: DynamicLootCondition,
 }

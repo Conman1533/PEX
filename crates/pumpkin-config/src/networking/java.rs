@@ -21,13 +21,6 @@ pub struct JavaConfig {
     /// Whether online mode is enabled. Requires valid Minecraft accounts.
     #[toml(default = Self::default().online_mode)]
     pub online_mode: bool,
-    /// Whether Java players must have a name vanilla accepts at login: at most 16 characters,
-    /// each from `!` to `~` (vanilla `StringUtil.isValidPlayerName`). Off also lets in names with
-    /// other characters, such as CJK or accented letters, up to 16 bytes, as PEX 1.x did (Paper's
-    /// `unsupported-settings.perform-username-validation` is the same switch). Names with spaces
-    /// or control characters are refused either way. Players with such names can't join a vanilla
-    /// server, and commands reach them only with the name in quotes.
-    pub validate_player_names: bool,
     /// The maximum number of players allowed on the server. Specifying `0` disables the limit.
     #[toml(default = Self::default().max_players)]
     pub max_players: u32,
@@ -41,8 +34,7 @@ pub struct JavaConfig {
     #[serde(
         alias = "keep-alive-time",
         alias = "keep_alive_interval",
-        alias = "keep-alive-interval",
-        deserialize_with = "deserialize_keep_alive_time"
+        alias = "keep-alive-interval"
     )]
     #[toml(default = Self::default().keep_alive_time, alias = "keep-alive-time", alias = "keep_alive_interval", alias = "keep-alive-interval")]
     pub keep_alive_time: u64,
@@ -63,19 +55,6 @@ pub struct JavaConfig {
     pub book_size: BookSizeConfig,
 }
 
-fn deserialize_keep_alive_time<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<u64, D::Error> {
-    let seconds = u64::deserialize(deserializer)?;
-    if seconds == 0 {
-        return Err(D::Error::invalid_value(
-            Unexpected::Unsigned(0),
-            &"a number of seconds above 0",
-        ));
-    }
-    Ok(seconds)
-}
-
 impl Default for JavaConfig {
     fn default() -> Self {
         let address = "0.0.0.0:25565"
@@ -88,13 +67,12 @@ impl Default for JavaConfig {
             address,
             encryption: true,
             online_mode: true,
-            validate_player_names: true,
             max_players: 1000,
             view_distance,
             simulation_distance,
             keep_alive_time: 15,
             compression: CompressionConfig::default(),
-            motd: "PEX, an experimental fork of Pumpkin".to_string(),
+            motd: "A blazingly fast Pumpkin server!".to_string(),
             authentication: AuthenticationConfig::default(),
             packet_limiter: PacketLimiterConfig::default(),
             book_size: BookSizeConfig::default(),

@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use pumpkin_protocol::java::client::play::TrailParticleOption;
-
 use pumpkin_data::{
     Block, BlockId, BlockStateId,
     effect::StatusEffect,
@@ -133,7 +131,13 @@ pub fn try_changing_state(world: &Arc<World>, current_block: &Block, pos: &Block
 
     world.set_block_state(pos, new_block.default_state.id, BlockFlags::NOTIFY_ALL);
 
-    spawn_transform_particle(world, pos, !is_open);
+    world.spawn_particle(
+        pos.to_centered_f64(),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        1,
+        Particle::Trail,
+    );
 
     let mut rng = rand::rng();
     for dx in -EYEBLOSSOM_XZ_RANGE..=EYEBLOSSOM_XZ_RANGE {
@@ -166,41 +170,4 @@ pub fn try_changing_state(world: &Arc<World>, current_block: &Block, pos: &Block
     }
 
     true
-}
-
-/// Vanilla `EyeblossomBlock.Type.spawnTransformParticle`. A trail particle needs its options;
-/// sending it without them made the client fail to decode the packet and disconnect.
-fn spawn_transform_particle(world: &World, pos: &BlockPos, opening: bool) {
-    const OPEN_PARTICLE_COLOR: i32 = 16_545_810;
-    const CLOSED_PARTICLE_COLOR: i32 = 6_250_335;
-
-    let mut rng = rand::rng();
-    let start = pos.to_centered_f64();
-    let lifetime = 0.5 + rng.random::<f64>();
-    let velocity = Vector3::new(
-        rng.random::<f64>() - 0.5,
-        rng.random::<f64>() + 1.0,
-        rng.random::<f64>() - 0.5,
-    );
-    let particle = TrailParticleOption {
-        target: start + velocity * lifetime,
-        color: if opening {
-            OPEN_PARTICLE_COLOR
-        } else {
-            CLOSED_PARTICLE_COLOR
-        },
-        duration: (20.0 * lifetime) as i32,
-    };
-
-    let mut data = Vec::new();
-    if particle.write(&mut data).is_ok() {
-        world.spawn_particles_with_data(
-            Particle::Trail,
-            start,
-            1,
-            Vector3::new(0.0, 0.0, 0.0),
-            0.0,
-            &data,
-        );
-    }
 }

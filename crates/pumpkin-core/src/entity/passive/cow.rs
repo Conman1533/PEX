@@ -1,4 +1,3 @@
-use crate::entity::passive::animal::create_offspring;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU8, Ordering},
@@ -11,7 +10,6 @@ use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{CowSoundVariantImpl, CowVariantImpl, DataComponentImpl};
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{entity::EntityType, item::Item};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -151,25 +149,23 @@ impl Animal for CowEntity {
             .has_tag(&pumpkin_data::tag::Item::MINECRAFT_COW_FOOD)
     }
 
-    fn get_breed_offspring(
-        &self,
-        world: &Arc<World>,
-        partner: &dyn Mob,
-    ) -> Option<Arc<dyn EntityBase>> {
-        let baby = create_offspring(&self.mob_entity, &EntityType::COW, world);
-        if let Some(child) = baby.cast_any().downcast_ref::<Self>()
-            && let Some(partner) = partner.cast_any().downcast_ref::<Self>()
-        {
+    fn get_breed_offspring(&self, partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
+        let entity = self.get_entity();
+        let baby = Self::new(Entity::new(
+            entity.world.load_full(),
+            entity.pos.load(),
+            &EntityType::COW,
+        ));
+        if let Some(partner) = partner.cast_any().downcast_ref::<Self>() {
             let parent = if self.get_random().random::<bool>() {
                 self
             } else {
                 partner
             };
-            child.set_variant(
-                CowVariant::from_id(parent.variant.load(Ordering::Relaxed)).unwrap_or_default(),
-            );
+            baby.variant
+                .store(parent.variant.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        Some(baby)
+        baby
     }
 }
 

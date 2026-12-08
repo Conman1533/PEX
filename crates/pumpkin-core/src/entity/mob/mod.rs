@@ -57,18 +57,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use uuid::Uuid;
 
-/// A mob's own step sound (vanilla `playStepSound` overrides that ignore the block).
-#[derive(Clone, Copy, Debug)]
-pub enum StepSound {
-    /// The block's step sound (vanilla `Entity.playStepSound`).
-    Block,
-    /// No step sound at all.
-    Silent,
-    /// This sound at this volume and pitch 1.
-    Sound(pumpkin_data::sound::Sound, f32),
-}
-
-pub mod abstract_piglin;
 pub mod bat;
 pub mod blaze;
 pub mod breeze;
@@ -94,6 +82,7 @@ pub mod neutral;
 pub mod patrol;
 pub mod phantom;
 pub mod piglin;
+pub mod piglin_ai;
 pub mod piglin_brute;
 pub mod pillager;
 pub mod raider;
@@ -115,10 +104,6 @@ pub mod zoglin;
 pub mod zombie;
 pub mod zombified_piglin;
 
-/// The ambient sound interval of vanilla `Mob`.
-const DEFAULT_AMBIENT_SOUND_INTERVAL: i32 = 80;
-/// The ambient sound interval of vanilla `Animal`, `AbstractGolem` and the water creatures.
-pub const ANIMAL_AMBIENT_SOUND_INTERVAL: i32 = 120;
 pub use metadata::MobMetadata;
 
 /// Vanilla `Monster.getWalkTargetValue`: darker spots score higher.
@@ -194,10 +179,8 @@ pub struct MobEntity {
     /// Set while a leash holds the home, so dropping the leash clears it.
     was_leashed: AtomicBool,
     pub love_ticks: AtomicI32,
-    /// Vanilla `Animal.loveCause`.
+    pub breeding_cooldown: AtomicI32,
     pub breeder: AtomicCell<Option<Uuid>>,
-    /// Vanilla `Mob.ambientSoundTime`.
-    pub ambient_sound_time: AtomicI32,
     pub persistence_required: AtomicBool,
     pub death_loot_table: std::sync::Mutex<Option<String>>,
     pub death_loot_table_seed: AtomicI64,
@@ -305,8 +288,6 @@ impl MobEntity {
 
     const CONTROL_FLAGS_UPDATE_INTERVAL: i32 = 5;
     const AI_DISABLED_FLAG: u8 = 1;
-    const RANDOM_DESPAWN_DELAY: i32 = 600;
-    const RANDOM_DESPAWN_CHANCE: i32 = 800;
     const LEFT_HANDED_FLAG: u8 = 2;
     const ATTACKING_FLAG: u8 = 4;
     const CAN_PICK_UP_LOOT_FLAG: u8 = 8;
@@ -396,7 +377,7 @@ impl MobEntity {
             position_target_range: AtomicI32::new(-1),
             was_leashed: AtomicBool::new(false),
             love_ticks: AtomicI32::new(0),
-            ambient_sound_time: AtomicI32::new(0),
+            breeding_cooldown: AtomicI32::new(0),
             breeder: AtomicCell::new(None),
             persistence_required: AtomicBool::new(false),
             death_loot_table: std::sync::Mutex::new(None),
@@ -583,9 +564,6 @@ impl MobEntity {
             GoalSelector::tick(&self.goals_selector, mob);
         }
 
-        // Vanilla `Creaking`'s navigation and look, move and jump controls only tick while it can
-        // move.
-        let frozen = mob.movement_frozen();
         let navigation_target = {
             let mut navigator = self
                 .navigator
@@ -614,10 +592,6 @@ impl MobEntity {
             self.reset_love_ticks();
         }
         mob.custom_server_ai_step(caller);
-
-        if frozen {
-            return;
-        }
 
         {
             let mut move_control = self
@@ -867,39 +841,6 @@ impl MobEntity {
         };
         self.process_brain_memory_clear();
         result
-    }
-
-    /// Like [`Self::with_brain`], but `None` instead of waiting while the brain is in use, such as
-    /// during the mob's own brain tick, whose callbacks read `BrainTick` instead.
-    pub fn try_with_brain<R>(
-        &self,
-        mob: &dyn Mob,
-        callback: impl FnOnce(&mut Brain) -> R,
-    ) -> Option<R> {
-        let result = {
-            let mut slot = match self.brain.try_lock() {
-                Ok(slot) => slot,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return None,
-            };
-            let brain = slot.get_or_insert_with(|| mob.make_brain(&PackedMemories::empty()));
-            if self.take_brain_memory_clear_request() {
-                brain.clear_memories();
-            }
-            callback(brain)
-        };
-        self.process_brain_memory_clear();
-        Some(result)
-    }
-
-    /// Vanilla `Mob.stopInPlace`.
-    pub fn stop_in_place(&self) {
-        let living = &self.living_entity;
-        self.steered().navigator().stop();
-        // setXxa, setYya and setSpeed: travel would otherwise keep walking on the last input.
-        living.movement_input.store(Vector3::default());
-        living.jumping.store(false, Ordering::Relaxed);
-        living.entity.velocity.store(Vector3::default());
     }
 
     /// Installs an already built brain, such as one restored from saved memories.
@@ -1265,16 +1206,6 @@ impl MobEntity {
     }
 
     pub fn try_attack(&self, caller: &dyn EntityBase, target: &dyn EntityBase) -> bool {
-        self.try_attack_with(caller, target, DamageType::MOB_ATTACK)
-    }
-
-    /// `try_attack` with the damage type of the mob's own `doHurtTarget` (a bee's `sting`).
-    pub fn try_attack_with(
-        &self,
-        caller: &dyn EntityBase,
-        target: &dyn EntityBase,
-        damage_type: DamageType,
-    ) -> bool {
         if self.living_entity.dead.load(Relaxed) {
             return false;
         }
@@ -1286,7 +1217,7 @@ impl MobEntity {
         let damaged = target.damage_with_context(
             target,
             attack_damage,
-            damage_type,
+            DamageType::MOB_ATTACK,
             None,
             Some(caller),
             Some(caller),
@@ -1421,12 +1352,6 @@ impl MobEntity {
             );
             return Some(true);
         }
-        if holder
-            .as_ref()
-            .is_some_and(|holder| holder.get_player().is_some())
-        {
-            return false;
-        }
 
         if item_stack.get_item() == &Item::LEAD
             && can_be_leashed
@@ -1466,73 +1391,31 @@ impl MobEntity {
         None
     }
 
-    /// Vanilla `Entity.playSound` for the lead sounds: skipped while silent.
-    fn play_lead_sound(&self, sound: pumpkin_data::sound::Sound) {
-        let entity = &self.living_entity.entity;
-        if !entity.is_silent() {
-            entity.world.load().play_sound_fine(
-                sound,
-                self.living_entity.sound_category(false),
-                &entity.pos.load(),
-                1.0,
-                1.0,
-            );
-        }
-    }
-
-    /// Vanilla `Mob.checkDespawn`.
     pub fn check_despawn(&self, mob: &dyn Mob) {
         let entity = &self.living_entity.entity;
+
         let world = entity.world.load();
-
-        if world.level_info.load().difficulty == Difficulty::Peaceful
-            && !mob.is_allowed_in_peaceful()
-        {
-            entity.remove();
-            return;
-        }
-
-        // Vanilla `isPersistenceRequired() || requiresCustomPersistence()`: passengers and
-        // leashed mobs never despawn. A name tag sets persistence in vanilla; Pumpkin checks
-        // the name directly.
-        let persistent = self.persistence_required.load(Relaxed)
-            || mob.requires_custom_persistence()
-            || entity.has_vehicle()
-            || entity.is_leashed()
-            || (**entity.custom_name.load()).is_some();
-
         let pos = entity.pos.load();
         let players = world.players.load();
 
-        // Vanilla `getNearestPlayer(this, -1.0)` skips spectators, and with no player at all
-        // nothing despawns.
-        let Some(dist_sq) = players
+        let nearest_dist_sq = players
             .iter()
             .filter(|p| p.gamemode.load() != pumpkin_util::GameMode::Spectator)
-            .map(|p| p.get_entity().pos.load().squared_distance_to_vec(&pos))
-            .reduce(f64::min)
-        else {
-            return;
-        };
+            .map(|p| {
+                let pp = p.get_entity().pos.load();
+                let dx = pp.x - pos.x;
+                let dy = pp.y - pos.y;
+                let dz = pp.z - pos.z;
+                dx * dx + dy * dy + dz * dz
+            })
+            .fold(f64::MAX, f64::min);
 
-        let despawn_distance = f64::from(entity.entity_type.category.despawn_distance);
-        if !persistent
-            && dist_sq > despawn_distance * despawn_distance
-            && mob.remove_when_far_away(dist_sq)
-        {
-            entity.remove();
+        if nearest_dist_sq == f64::MAX {
             return;
         }
 
         let no_despawn_distance = f64::from(pumpkin_data::entity::MobCategory::NO_DESPAWN_DISTANCE);
-        if !persistent
-            && self.living_entity.no_action_time.load(Relaxed) > Self::RANDOM_DESPAWN_DELAY
-            && rand::random_range(0..Self::RANDOM_DESPAWN_CHANCE) == 0
-            && dist_sq > no_despawn_distance * no_despawn_distance
-            && mob.remove_when_far_away(dist_sq)
-        {
-            entity.remove();
-        } else if dist_sq < no_despawn_distance * no_despawn_distance {
+        if nearest_dist_sq < no_despawn_distance * no_despawn_distance {
             self.living_entity.no_action_time.store(0, Relaxed);
         }
 
@@ -1902,31 +1785,10 @@ pub trait Mob: EntityBase + Send + Sync {
         self.get_mob_entity().living_entity.can_attack(target)
     }
 
-    /// The effect a vanilla `getArrow` override adds to every arrow this mob shoots from a bow:
-    /// poison for the bogged, slowness for the stray, weakness for the parched.
-    fn arrow_effect(&self) -> Option<pumpkin_data::data_component_impl::StatusEffectInstance> {
-        None
-    }
-
     /// Takes the navigation lock, so callers must not already hold it.
     fn is_navigator_idle(&self) -> bool {
         self.get_mob_entity().steered().navigator().is_idle()
     }
-
-    /// Vanilla `getNavigation().moveTo`. Takes the navigation lock.
-    fn navigate_to(&self, from: Vector3<f64>, to: Vector3<f64>, speed: f64) {
-        self.get_mob_entity().steered().navigator().set_progress(
-            crate::entity::ai::pathfinder::NavigatorGoal::new(from, to, speed),
-        );
-    }
-
-    /// Vanilla `getNavigation().stop`. Takes the navigation lock.
-    fn stop_navigation(&self) {
-        self.get_mob_entity().steered().navigator().stop();
-    }
-
-    /// Vanilla `Mob.onOffspringSpawnedFromEgg`, called on a baby a spawn egg made from its parent.
-    fn on_offspring_spawned_from_egg(&self, _player: &Player) {}
 
     fn has_line_of_sight(&self, target: &crate::entity::Entity) -> bool {
         let mob_entity = self.get_mob_entity();
@@ -2012,19 +1874,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
         self.as_animal().is_none()
-    }
-
-    /// Vanilla `EntityType.isAllowedInPeaceful`, which `EntityTypes` clears with `notInPeaceful()`
-    /// for most monsters. The flag isn't extracted into `pumpkin-data` yet, so those mobs override
-    /// this.
-    fn is_allowed_in_peaceful(&self) -> bool {
-        true
-    }
-
-    /// Vanilla `LivingEntity.calculateFallDamage` overrides: adjusts the fall damage computed
-    /// from the distance fallen.
-    fn calculate_fall_damage(&self, damage: f32) -> f32 {
-        damage
     }
 
     fn get_max_look_yaw_change(&self) -> f32 {
@@ -2207,12 +2056,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn get_path_aware_entity(&self) -> Option<&dyn PathAwareEntity> {
         None
-    }
-
-    /// Vanilla `PathfinderMob.isPanicking`; Brain mobs read their `is_panicking` memory.
-    fn mob_is_panicking(&self) -> bool {
-        self.get_path_aware_entity()
-            .is_some_and(PathAwareEntity::is_panicking)
     }
 
     fn get_item_steerable(&self) -> Option<&dyn crate::entity::item_steerable::ItemSteerable> {
@@ -2469,8 +2312,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn base_tick(&self) {}
 
-    /// Moves the mob for this tick in place of the usual walking and swimming
-    /// physics, returning whether it did; vanilla mobs that override `travel`.
     fn travel(&self, _caller: &dyn EntityBase) -> bool {
         false
     }
@@ -2489,20 +2330,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn pick_up_item(&self, item: &crate::entity::item::ItemEntity) {
         equipment::pick_up_item_as_equipment(self, item);
-    }
-
-    /// `wants_to_pick_up` for a brain sensor, which holds this mob's brain.
-    fn wants_to_pick_up_in_brain(
-        &self,
-        stack: &ItemStack,
-        _brain: &crate::entity::ai::brain::BrainState,
-    ) -> bool {
-        self.wants_to_pick_up(stack)
-    }
-
-    /// Vanilla `Entity.startRiding`, which `Piglin` overrides to climb a hoglin's stack.
-    fn start_riding(&self, vehicle: Arc<dyn EntityBase>) -> bool {
-        start_riding_default(self.get_mob_entity(), &vehicle)
     }
 
     fn can_pick_up_loot(&self, _brain: Option<&crate::entity::ai::brain::BrainState>) -> bool {
@@ -2721,107 +2548,6 @@ pub trait Mob: EntityBase + Send + Sync {
         None
     }
 
-    /// Vanilla `Entity.getMovementEmission`: whether walking plays step sounds, emits step
-    /// vibrations, or both.
-    fn movement_emission(&self) -> crate::entity::MovementEmission {
-        crate::entity::MovementEmission::All
-    }
-
-    /// Vanilla `playStepSound` for mobs whose step does not depend on the block.
-    fn mob_step_sound(&self) -> StepSound {
-        StepSound::Block
-    }
-
-    /// Vanilla `playStepSound`: the sound, volume and pitch of one step on `state` at `pos`,
-    /// or `None` for a silent step.
-    fn step_sound_on(
-        &self,
-        _world: &World,
-        _pos: &BlockPos,
-        block: &'static Block,
-        state: &'static pumpkin_data::BlockState,
-    ) -> Option<(pumpkin_data::sound::Sound, f32, f32)> {
-        match self.mob_step_sound() {
-            StepSound::Block => Some(crate::entity::block_step_sound(block, state)),
-            StepSound::Silent => None,
-            StepSound::Sound(sound, volume) => Some((sound, volume, 1.0)),
-        }
-    }
-
-    /// Vanilla `getSwimSound`: `Monster` uses the hostile splash.
-    fn swim_sound(&self) -> pumpkin_data::sound::Sound {
-        if self
-            .get_mob_entity()
-            .living_entity
-            .entity
-            .entity_type
-            .category
-            == &pumpkin_data::entity::MobCategory::MONSTER
-        {
-            pumpkin_data::sound::Sound::EntityHostileSwim
-        } else {
-            pumpkin_data::sound::Sound::EntityGenericSwim
-        }
-    }
-
-    /// Vanilla `getSoundVolume`.
-    fn get_sound_volume(&self) -> f32 {
-        1.0
-    }
-
-    /// Vanilla `LivingEntity.makeSound`: this mob's volume and voice pitch, nothing while silent.
-    fn make_sound(&self, sound: pumpkin_data::sound::Sound) {
-        let living = &self.get_mob_entity().living_entity;
-        let entity = &living.entity;
-        if entity.is_silent() {
-            return;
-        }
-        entity.world.load().play_sound_fine(
-            sound,
-            living.sound_category(false),
-            &entity.pos.load(),
-            self.get_sound_volume(),
-            living.get_pitch(),
-        );
-    }
-
-    /// Vanilla `getSwimSplashSound`: `Monster` uses the hostile splash.
-    fn swim_splash_sound(&self) -> pumpkin_data::sound::Sound {
-        if self
-            .get_mob_entity()
-            .living_entity
-            .entity
-            .entity_type
-            .category
-            == &pumpkin_data::entity::MobCategory::MONSTER
-        {
-            pumpkin_data::sound::Sound::EntityHostileSplash
-        } else {
-            pumpkin_data::sound::Sound::EntityGenericSplash
-        }
-    }
-
-    /// Vanilla `Mob.getAmbientSound`, silent unless the mob overrides it.
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        None
-    }
-
-    /// Vanilla `Mob.getAmbientSoundInterval`, which `Animal` raises to 120 ticks.
-    fn get_ambient_sound_interval(&self) -> i32 {
-        if self.as_animal().is_some() {
-            ANIMAL_AMBIENT_SOUND_INTERVAL
-        } else {
-            DEFAULT_AMBIENT_SOUND_INTERVAL
-        }
-    }
-
-    /// Vanilla `Mob.resetAmbientSoundTime`.
-    fn reset_ambient_sound_time(&self) {
-        self.get_mob_entity()
-            .ambient_sound_time
-            .store(-self.get_ambient_sound_interval(), Relaxed);
-    }
-
     fn as_ageable(&self) -> Option<&dyn crate::entity::ageable::AgeableMob> {
         None
     }
@@ -3030,15 +2756,6 @@ pub trait Mob: EntityBase + Send + Sync {
         None
     }
 
-    /// Vanilla `Entity.dampensVibrations`, overridden by `Warden`.
-    fn dampens_vibrations(&self) -> bool {
-        false
-    }
-
-    fn as_vibration_user(&self) -> Option<&dyn crate::world::vibration::VibrationUser> {
-        None
-    }
-
     /// Vanilla `Mob.finalizeSpawn`, run before the mob enters the world on spawns that
     /// vanilla finalizes. Overrides call `finalize_spawn_base` first. Riders queued with
     /// `add_pending_rider` are added by the world together with the mob.
@@ -3187,12 +2904,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
     /// Runs after navigation and before the movement controls, where vanilla ticks a mob's brain.
     fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {}
-
-    /// Whether the mob is held in place: its navigation and controls don't tick and it can't be
-    /// pushed or knocked back. Vanilla `Creaking` while `canMove()` is false.
-    fn movement_frozen(&self) -> bool {
-        false
-    }
 
     /// Builds this mob's brain from its saved memories; goal mobs keep the brain-dead default.
     fn make_brain(&self, _packed: &PackedMemories) -> Brain {
@@ -3573,14 +3284,6 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         Some(self)
     }
 
-    fn dampens_vibrations(&self) -> bool {
-        Mob::dampens_vibrations(self)
-    }
-
-    fn as_vibration_user(&self) -> Option<&dyn crate::world::vibration::VibrationUser> {
-        Mob::as_vibration_user(self)
-    }
-
     fn is_pushable(&self) -> bool {
         self.mob_is_pushable()
     }
@@ -3654,9 +3357,6 @@ impl<T: Mob + Send + 'static> EntityBase for T {
 
     fn init_data_tracker(&self) {
         self.mob_init_data_tracker();
-        if self.get_entity().loaded_from_save.load(Relaxed) {
-            return;
-        }
         let world = self.get_mob_entity().living_entity.entity.world.load();
         crate::entity::mob::equipment::equip_mob_on_spawn(self as &dyn EntityBase, &world);
     }
@@ -3680,7 +3380,6 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     #[allow(clippy::too_many_lines)]
     fn tick(&self, caller: &dyn EntityBase, server: &Server) {
         let mob_entity = self.get_mob_entity();
-        let entity = &mob_entity.living_entity.entity;
         mob_entity.process_navigation_updates();
         mob_entity.tick_leash(self);
         sun_burn::tick(self);
@@ -3709,9 +3408,7 @@ impl<T: Mob + Send + 'static> EntityBase for T {
             }
         }
 
-        if self.checks_despawn() {
-            mob_entity.check_despawn(self);
-        }
+        mob_entity.check_despawn(self);
         if mob_entity.living_entity.entity.is_removed() {
             return;
         }
@@ -3725,15 +3422,6 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         self.mob_tick(caller);
         if mob_entity.living_entity.entity.is_removed() {
             return;
-        }
-
-        // Vanilla `AgeableMob.aiStep` ages the mob after the AI step, with or without AI, and
-        // `Animal.aiStep` then counts down the love time.
-        if let Some(ageable) = self.as_ageable() {
-            ageable.ageable_ai_step();
-        }
-        if let Some(animal) = self.as_animal() {
-            animal.animal_ai_step();
         }
 
         mob_entity.living_entity.tick(caller, server);
@@ -4006,76 +3694,6 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     fn get_base_experience_reward(&self) -> u32 {
         Mob::get_base_experience_reward(self)
     }
-}
-
-/// Vanilla `Mob.getControllingPassenger`: a mob riding first steers, unless this mob has no AI.
-#[must_use]
-pub fn mob_rider_controller(entity: &Entity, no_ai: bool) -> Option<Arc<dyn EntityBase>> {
-    if no_ai {
-        return None;
-    }
-    let first = entity
-        .passengers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .first()
-        .cloned();
-    first.filter(|passenger| passenger.get_mob().is_some() && passenger.can_control_vehicle())
-}
-
-/// Vanilla `AbstractHorse.getControllingPassenger` (horses, donkeys, mules, camels) and the
-/// nautilus: a player riding first steers a saddled mob.
-#[must_use]
-pub fn saddled_player_controller(entity: &Entity, saddled: bool) -> Option<Arc<dyn EntityBase>> {
-    if !saddled {
-        return None;
-    }
-    entity
-        .passengers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .first()
-        .filter(|passenger| passenger.get_player().is_some())
-        .cloned()
-}
-
-/// Vanilla `Pig` and `Strider.getControllingPassenger`: the saddled rule, and the player must
-/// hold the steering item in either hand.
-#[must_use]
-pub fn item_steering_player_controller(
-    entity: &Entity,
-    saddled: bool,
-    item: &Item,
-) -> Option<Arc<dyn EntityBase>> {
-    saddled_player_controller(entity, saddled).filter(|rider| {
-        rider.get_player().is_some_and(|player| {
-            player.inventory.held_item().get_item() == item
-                || player.inventory.off_hand_item().get_item() == item
-        })
-    })
-}
-
-/// Whether a player steers this mob from their own client.
-///
-/// Vanilla's `isControlledByLocalInstance` is false on the server then, so the server skips the
-/// mob's own travel step and doesn't fight the rider's moves.
-#[must_use]
-pub fn player_steers(mob: &dyn Mob) -> bool {
-    mob.mob_controlling_passenger()
-        .is_some_and(|rider| rider.get_player().is_some())
-}
-
-/// The power a rider's jump is sent with after holding jump for `held_ticks` ticks past the first,
-/// as vanilla `LocalPlayer` charges `jumpRidingScale`: a tenth a tick up to 0.9, then falling
-/// back towards 0.8.
-#[must_use]
-pub fn riding_jump_power(held_ticks: i32) -> i32 {
-    let scale = if held_ticks < 10 {
-        held_ticks as f32 * 0.1
-    } else {
-        0.8 + 2.0 / (held_ticks - 9) as f32 * 0.1
-    };
-    (scale * 100.0).floor() as i32
 }
 
 #[expect(dead_code)]
@@ -4607,7 +4225,7 @@ mod lifecycle_tests {
     use super::*;
     use crate::entity::{
         ai::{goal::Goal, test_support::world},
-        mob::{cube_mob::CubeMobEntity, slime::SLIME},
+        mob::slime::SlimeEntity,
         passive::cow::CowEntity,
     };
 
@@ -4725,14 +4343,11 @@ mod lifecycle_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(rider.clone());
         assert_eq!(run_controlled_goals(&*cow), [false, false, false]);
-        let slime = CubeMobEntity::new(
-            Entity::new(
-                world.clone(),
-                Vector3::new(0.0, 64.0, 0.0),
-                &EntityType::SLIME,
-            ),
-            &SLIME,
-        );
+        let slime = SlimeEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::SLIME,
+        ));
         {
             let mut passengers = cow
                 .get_entity()
@@ -4868,41 +4483,4 @@ mod lifecycle_tests {
         assert!(!baby_in_love);
         Ok(())
     }
-}
-
-/// Vanilla `Entity.isInWaterOrRain`: in water, or rained on at the feet or the top of the box.
-/// Mobs that are `isSensitiveToWater` take 1 drowning damage each tick this holds.
-#[must_use]
-pub fn is_in_water_or_rain(entity: &crate::entity::Entity) -> bool {
-    if entity
-        .touching_water
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return true;
-    }
-    let world = entity.world.load();
-    world.is_raining_at(&entity.block_pos.load())
-        || world.is_raining_at(&entity.bounding_box.load().max_block_pos())
-}
-
-/// Vanilla `Entity.startRiding` without force: not while riding, not itself, and only onto a
-/// vehicle with no passenger yet (`Entity.canAddPassenger`).
-pub fn start_riding_default(mob: &MobEntity, vehicle: &Arc<dyn EntityBase>) -> bool {
-    let entity = &mob.living_entity.entity;
-    let vehicle_entity = vehicle.get_entity();
-    if entity.has_vehicle()
-        || vehicle_entity.entity_id == entity.entity_id
-        || !vehicle_entity
-            .passengers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-    {
-        return false;
-    }
-    let Some(passenger) = entity.world.load().get_entity_by_id(entity.entity_id) else {
-        return false;
-    };
-    vehicle_entity.add_passenger(vehicle.clone(), passenger);
-    entity.get_vehicle().is_some()
 }

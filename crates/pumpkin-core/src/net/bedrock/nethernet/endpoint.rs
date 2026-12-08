@@ -11,12 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use pumpkin_auth::p384::ecdsa::SigningKey;
+use pumpkin_auth::{jwt::Jwks, p384::ecdsa::SigningKey};
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use serde::Serialize;
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, OnceCell, mpsc},
 };
 use tracing::{debug, info, trace, warn};
 
@@ -41,7 +41,7 @@ impl NetherNetListener {
     pub async fn bind(
         server: &Arc<Server>,
         identity_key: Arc<SigningKey>,
-        oidc_verifier: Option<Arc<OidcKeys>>,
+        oidc_verifier: Option<Arc<OnceCell<(String, Jwks)>>>,
         ice_socket: IceSocket,
     ) -> std::io::Result<Self> {
         let config = &server.advanced_config.networking.bedrock.nethernet;
@@ -237,27 +237,5 @@ async fn join(
             warn!("NetherNet negotiation with {address} failed: {error}");
             (StatusCode::BAD_REQUEST, error).into_response()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_reports_the_current_bedrock_version() {
-        let status = NetherNetStatus {
-            name: "Pumpkin",
-            protocol: CURRENT_BEDROCK_MC_PROTOCOL,
-            version: CURRENT_BEDROCK_MC_VERSION,
-            level: "world",
-            players: 2,
-            max_players: 20,
-            game_type: 1,
-        };
-        assert_eq!(
-            serde_json::to_string(&status).unwrap(),
-            r#"{"name":"Pumpkin","protocol":2225,"version":"1.26.60","level":"world","players":2,"maxPlayers":20,"gameType":1}"#
-        );
     }
 }

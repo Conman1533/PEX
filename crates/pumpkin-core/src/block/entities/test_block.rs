@@ -237,10 +237,14 @@ impl TestBlockBlockEntity {
     pub fn trigger(&self, world: &Arc<World>) {
         let mode = self.world_mode(world);
         if mode == TestBlockMode::Start {
-            // Vanilla TestBlockEntity.trigger only asks willTickThisTick and never
-            // schedules the reset, so START stays powered for the rest of the test.
             self.set_powered(true);
             world.update_neighbors(&self.position, None);
+
+            // START is a one-tick redstone pulse. TestBlock::on_scheduled_tick
+            // calls reset(), which drops the signal and notifies neighbors again.
+            let block = world.get_block(&self.position);
+            world.schedule_block_tick(block, self.position, 1, TickPriority::Normal);
+
             self.log(mode);
             return;
         }

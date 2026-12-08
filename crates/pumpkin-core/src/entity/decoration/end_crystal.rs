@@ -109,25 +109,12 @@ impl EntityBase for EndCrystalEntity {
             world.run_explosion(&explosion.with_indirect_source(cause));
         }
 
-        let dragon_uuid = if let Some(ref fight_mutex) = world.dragon_fight
+        if let Some(ref fight_mutex) = world.dragon_fight
             && let Ok(mut fight) = fight_mutex.lock()
         {
-            fight.on_crystal_destroyed(&world, self.entity.entity_uuid)
-        } else {
-            None
-        };
-        // Vanilla `EnderDragonFight.onCrystalDestroyed` tells the dragon after the fight is done.
-        if let Some(dragon) = dragon_uuid.and_then(|uuid| world.get_entity_by_uuid(uuid))
-            && let Some(dragon) = dragon.cast_any().downcast_ref::<EnderDragonEntity>()
-        {
-            dragon.on_crystal_destroyed(self.entity.entity_uuid, self.entity.pos.load(), source);
+            fight.on_crystal_destroyed(&world, self.entity.entity_uuid);
         }
 
-        true
-    }
-
-    /// Vanilla `EndCrystal.isPickable`.
-    fn can_hit(&self) -> bool {
         true
     }
 

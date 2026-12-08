@@ -343,10 +343,10 @@ pub trait FlowingFluid: Send + Sync {
                 }
             }
         } else {
-            // Vanilla `FlowingFluid.spreadTo` replaces the block without breaking it.
+            // Replace non-fluid blocks
             let block = world.get_block(pos);
             if block.id != Block::AIR.id {
-                self.before_destroying_block(world, pos);
+                world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
             }
         }
 

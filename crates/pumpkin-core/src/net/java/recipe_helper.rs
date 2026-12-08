@@ -20,49 +20,14 @@ impl GenericIngredient<'_> {
     }
 }
 
-/// Groups identical stacks, so each placed stack comes from a single item with the same components.
-fn group_stacks(stacks: &[ItemStack]) -> Vec<(&ItemStack, u32)> {
-    let mut groups: Vec<(&ItemStack, u32)> = Vec::new();
-    for stack in stacks.iter().filter(|stack| !stack.is_empty()) {
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|(other, _)| other.are_items_and_components_equal(stack))
-        {
-            group.1 += u32::from(stack.item_count);
-        } else {
-            groups.push((stack, u32::from(stack.item_count)));
-        }
-    }
-    groups
-}
-
-/// Picks a group for every ingredient that can supply `amount` items without going over its max stack size.
-fn pick_groups(
-    groups: &[(&ItemStack, u32)],
-    ingredients: &[GenericIngredient<'_>],
-    amount: u32,
-) -> Option<Vec<usize>> {
-    let mut budget: Vec<u32> = groups.iter().map(|(_, count)| *count).collect();
-    ingredients
-        .iter()
-        .map(|ing| {
-            let idx = groups.iter().zip(&budget).position(|((stack, _), count)| {
-                *count >= amount
-                    && amount <= u32::from(stack.get_max_stack_size())
-                    && ing.match_item(stack.item)
-            })?;
-            budget[idx] -= amount;
-            Some(idx)
-        })
-        .collect()
-}
-
-/// Takes `amount` items for every ingredient, or nothing if the inventory can't supply all of them.
-pub fn take_ingredients(
+pub fn take_n_ingredient(
     inventory: &PlayerInventory,
-    ingredients: &[GenericIngredient<'_>],
-    amount: u8,
-) -> Option<Vec<ItemStack>> {
+    ingredient: &GenericIngredient<'_>,
+    count: u8,
+) -> ItemStack {
+    let mut taken = 0u8;
+    let mut result: Option<ItemStack> = None;
+
     let mut main_inventory = inventory
         .main_inventory
         .write()
@@ -93,18 +58,9 @@ pub fn take_ingredients(
             if taken >= target_count {
                 break;
             }
-            if !stack.is_empty() && stack.are_items_and_components_equal(template) {
-                let sub_stack = stack.split(amount - result.item_count);
-                if result.is_empty() {
-                    result = sub_stack;
-                } else {
-                    result.item_count += sub_stack.item_count;
-                }
-            }
         }
-        taken_stacks.push(result);
     }
-    Some(taken_stacks)
+    result.unwrap_or_else(|| ItemStack::EMPTY.clone())
 }
 
 pub fn compute_biggest_craftable(

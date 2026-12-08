@@ -3,17 +3,15 @@ use super::chunk_holder::ChunkHolder;
 use super::chunk_state::{Chunk, StagedChunkEnum};
 use super::dag::{DAG, EdgeKey, Node, NodeKey};
 use super::generation_cache::{Cache, SurfaceBiomeNeighborhood};
-use super::worker_logic::{RecvChunk, WriteBatch, io_read_work, io_write_work};
+use super::worker_logic::{RecvChunk, io_read_work, io_write_work};
 use super::{
     ChunkLevel, ChunkListener, ChunkLoading, ChunkPos, HashMapType, HashSetType, IOLock,
     LevelChannel,
 };
 use crate::chunk::io::Dirtiable;
 use crate::level::{Level, LoadedChunkChange, SyncChunk};
-use crate::world::WorldPortalExt;
 use dashmap::DashMap;
 use pumpkin_config::lighting::LightingEngineConfig;
-use pumpkin_util::background_event;
 use pumpkin_util::math::vector2::Vector2;
 use rustc_hash::FxBuildHasher;
 use slotmap::Key;
@@ -90,7 +88,7 @@ pub struct GenerationSchedule {
     last_dependency_gc: Instant,
     recv_chunk: crossbeam::channel::Receiver<(ChunkPos, RecvChunk)>,
     io_read: tokio::sync::mpsc::Sender<Vec<ChunkPos>>,
-    io_write: tokio::sync::mpsc::Sender<WriteBatch>,
+    io_write: tokio::sync::mpsc::Sender<Vec<(ChunkPos, Chunk)>>,
     send_chunk: crossbeam::channel::Sender<(ChunkPos, RecvChunk)>,
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
@@ -929,7 +927,7 @@ impl GenerationSchedule {
         }
     }
 
-    fn process_unload_queue(&mut self, portal: Option<&dyn WorldPortalExt>) {
+    fn process_unload_queue(&mut self) {
         if self.unload_chunks.is_empty() {
             return;
         }
@@ -953,25 +951,6 @@ impl GenerationSchedule {
                 continue;
             }
 
-            if holder.public {
-                // The levels this pass works from can be behind the tickets: a player joining into
-                // this chunk adds one and then reads the chunk as loaded. Vanilla keeps a holder
-                // that gets a ticket back before it is dropped (`ChunkMap.updateChunkScheduling`).
-                // Checking after taking the chunk out means a ticket sent at any point is seen
-                // either here or by the reader, who then waits for the chunk to load.
-                let chunk = self.unpublish_chunk(pos);
-                if self.send_level.has_pending_load(pos) {
-                    if let Some(chunk) = chunk {
-                        self.publish_chunk(pos, chunk.clone());
-                        self.listener.process_new_chunk(pos, &chunk);
-                    }
-                    self.chunk_map.insert(pos, holder);
-                    self.unload_chunks.insert(pos);
-                    continue;
-                }
-                holder.public = false;
-            }
-
             for task in holder.tasks {
                 if !task.is_null() {
                     let is_in_flight = self.graph.nodes.get(task).is_some_and(|n| n.in_flight);
@@ -985,10 +964,9 @@ impl GenerationSchedule {
             self.graph.drop_edge_chain(holder.occupied_by);
             holder.occupied_by = EdgeKey::null();
 
-            // After unpublishing, so the world cannot load a stale block entity back out of it, and
-            // before the dirty check, so what the world writes into the chunk is saved.
-            if let (Some(portal), Some(Chunk::Level(chunk))) = (portal, &holder.chunk) {
-                portal.before_chunk_unload(chunk);
+            if holder.public {
+                self.unpublish_chunk(pos);
+                holder.public = false;
             }
 
             if let Some(tmp) = holder.chunk {
@@ -1019,11 +997,7 @@ impl GenerationSchedule {
             *data.entry(*pos).or_insert(0) += 1;
         }
         drop(data);
-        let batch = WriteBatch {
-            chunks,
-            autosave: false,
-        };
-        if let Err(e) = self.io_write.blocking_send(batch) {
+        if let Err(e) = self.io_write.blocking_send(chunks) {
             error!(
                 "Failed to send chunks to io write thread during save (may have shut down): {:?}",
                 e
@@ -1031,10 +1005,7 @@ impl GenerationSchedule {
         }
     }
 
-    /// Sends every dirty chunk to the IO write task and returns how many it sent. Only the
-    /// periodic autosave leaves proto chunks out, so `save_proto_chunk == false` marks the batch
-    /// as an autosave.
-    fn save_all_chunk(&mut self, save_proto_chunk: bool) -> usize {
+    fn save_all_chunk(&mut self, save_proto_chunk: bool) {
         let mut chunks = Vec::with_capacity(self.chunk_map.len());
 
         for (pos, holder) in &mut self.chunk_map {
@@ -1062,7 +1033,7 @@ impl GenerationSchedule {
         }
 
         if chunks.is_empty() {
-            return 0;
+            return;
         }
 
         info!(
@@ -1081,15 +1052,9 @@ impl GenerationSchedule {
         }
         drop(data);
 
-        let count = chunks.len();
-        let batch = WriteBatch {
-            chunks,
-            autosave: !save_proto_chunk,
-        };
-        if let Err(e) = self.io_write.blocking_send(batch) {
+        if let Err(e) = self.io_write.blocking_send(chunks) {
             error!("Failed to send chunks to io write thread: {:?}", e);
         }
-        count
     }
 
     fn drop_node(&mut self, node: NodeKey) {
@@ -1384,26 +1349,15 @@ impl GenerationSchedule {
         loop {
             if level.should_unload.swap(false, Relaxed) {
                 self.garbage_collect_dependencies();
-                self.process_unload_queue(level.world_portal.load_full().as_deref());
+                self.process_unload_queue();
             }
             if level.should_save.swap(false, Relaxed) {
-                let at = std::time::SystemTime::now();
-                let start = std::time::Instant::now();
-                let chunks = self.save_all_chunk(false);
-                let elapsed = start.elapsed();
-                // An autosave that found nothing to write sends no batch, so it has no end event.
-                background_event::emit("autosave_start", at, || {
-                    format!(
-                        "dim={} chunks={chunks} collect_ms={:.2}",
-                        level.level_folder.dim_folder.display(),
-                        elapsed.as_secs_f64() * 1000.0
-                    )
-                });
+                self.save_all_chunk(false);
             }
             if level.shut_down_chunk_system.load(Relaxed) {
                 info!("Saving chunks before shutdown...");
                 self.garbage_collect_dependencies();
-                self.process_unload_queue(level.world_portal.load_full().as_deref());
+                self.process_unload_queue();
                 self.save_all_chunk(true);
                 break;
             }
@@ -1886,175 +1840,5 @@ impl GenerationSchedule {
             }
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chunk::ChunkData;
-
-    /// A scheduler without worker threads, driven by hand.
-    fn idle_schedule(send_level: Arc<LevelChannel>) -> GenerationSchedule {
-        let (send_chunk, recv_chunk) = crossbeam::channel::unbounded();
-        let (io_read, _) = tokio::sync::mpsc::channel(1);
-        let (io_write, _) = tokio::sync::mpsc::channel(1);
-        GenerationSchedule {
-            queue: BinaryHeap::new(),
-            graph: DAG::default(),
-            last_level: ChunkLevel::default(),
-            last_high_priority: Vec::new(),
-            send_level,
-            public_chunk_map: Arc::new(DashMap::new()),
-            loaded_chunk_changes: Arc::new(crossbeam::queue::SegQueue::new()),
-            chunk_map: HashMap::default(),
-            unload_chunks: HashSetType::default(),
-            waiting_for_chunks: HashSetType::default(),
-            io_lock: Arc::new((
-                Mutex::new(HashMapType::default()),
-                tokio::sync::Notify::new(),
-            )),
-            running_task_count: 0,
-            max_in_flight: 1,
-            queue_dirty: false,
-            recv_chunk,
-            io_read,
-            io_write,
-            send_chunk,
-            listener: Arc::new(ChunkListener::new()),
-            lighting_config: LightingEngineConfig::default(),
-            last_unload: std::time::Instant::now(),
-            generation_pool: Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .build()
-                    .expect("thread pool"),
-            ),
-        }
-    }
-
-    #[test]
-    fn unload_keeps_chunk_whose_ticket_is_still_in_the_channel() {
-        let channel = Arc::new(LevelChannel::new());
-        let mut schedule = idle_schedule(channel.clone());
-        let pos = ChunkPos::new(0, 0);
-        let chunk = ChunkData::empty_sync(pos.x, pos.y);
-
-        // A full chunk whose last ticket went away, waiting for the next unload pass.
-        schedule.chunk_map.insert(
-            pos,
-            ChunkHolder {
-                current_stage: StagedChunkEnum::Full,
-                chunk: Some(Chunk::Level(chunk.clone())),
-                public: true,
-                ..Default::default()
-            },
-        );
-        schedule.public_chunk_map.insert(pos, chunk);
-        schedule.unload_chunks.insert(pos);
-
-        // A player joins into it: its ticket reaches the channel before the unload pass applies
-        // the latest levels.
-        let mut changes = HashMapType::default();
-        changes.insert(pos, (StagedChunkEnum::None, StagedChunkEnum::Full));
-        let mut levels = ChunkLevel::default();
-        levels.insert(pos, ChunkLoading::FULL_CHUNK_LEVEL);
-        channel.set_level((changes, levels));
-
-        schedule.process_unload_queue(None);
-
-        assert!(schedule.public_chunk_map.contains_key(&pos));
-        assert!(
-            schedule
-                .chunk_map
-                .get(&pos)
-                .is_some_and(|holder| holder.public)
-        );
-    }
-    /// Records the chunks handed over before unloading and marks them dirty, as the world does
-    /// after writing their block entities into them.
-    #[derive(Default)]
-    struct UnloadRecorder(Mutex<Vec<ChunkPos>>);
-
-    impl WorldPortalExt for UnloadRecorder {
-        fn can_place_at(
-            &self,
-            _block: &pumpkin_data::Block,
-            _state: &pumpkin_data::BlockState,
-            _block_accessor: &dyn crate::world::BlockAccessor,
-            _block_pos: &pumpkin_util::math::position::BlockPos,
-        ) -> bool {
-            true
-        }
-
-        fn mirror(
-            &self,
-            block: &pumpkin_data::Block,
-            state_id: pumpkin_data::BlockStateId,
-            mirror: pumpkin_data::Mirror,
-        ) -> &'static pumpkin_data::BlockState {
-            block.mirror(state_id, mirror)
-        }
-
-        fn rotate(
-            &self,
-            block: &pumpkin_data::Block,
-            state_id: pumpkin_data::BlockStateId,
-            rotation: pumpkin_data::Rotation,
-        ) -> &'static pumpkin_data::BlockState {
-            block.rotate(state_id, rotation)
-        }
-
-        fn spawn_mobs_for_chunk_generation(
-            &self,
-            _cache: &mut dyn crate::generation::proto_chunk::GenerationCache,
-            _biome: &'static pumpkin_data::chunk::Biome,
-            _chunk_x: i32,
-            _chunk_z: i32,
-        ) {
-        }
-
-        fn before_chunk_unload(&self, chunk: &ChunkData) {
-            self.0.lock().unwrap().push(ChunkPos::new(chunk.x, chunk.z));
-            chunk.mark_dirty(true);
-        }
-    }
-
-    #[test]
-    fn unload_hands_the_world_only_chunks_it_unloads_before_saving_them() {
-        let channel = Arc::new(LevelChannel::new());
-        let mut schedule = idle_schedule(channel.clone());
-        let kept = ChunkPos::new(0, 0);
-        let unloaded = ChunkPos::new(1, 0);
-        for pos in [kept, unloaded] {
-            let chunk = ChunkData::empty_sync(pos.x, pos.y);
-            schedule.chunk_map.insert(
-                pos,
-                ChunkHolder {
-                    current_stage: StagedChunkEnum::Full,
-                    chunk: Some(Chunk::Level(chunk.clone())),
-                    public: true,
-                    ..Default::default()
-                },
-            );
-            schedule.public_chunk_map.insert(pos, chunk);
-            schedule.unload_chunks.insert(pos);
-        }
-        // A player joins into `kept`; its ticket is still in the channel.
-        let mut changes = HashMapType::default();
-        changes.insert(kept, (StagedChunkEnum::None, StagedChunkEnum::Full));
-        let mut levels = ChunkLevel::default();
-        levels.insert(kept, ChunkLoading::FULL_CHUNK_LEVEL);
-        channel.set_level((changes, levels));
-        let world = UnloadRecorder::default();
-
-        schedule.process_unload_queue(Some(&world));
-
-        // The kept chunk's block entities stay live in the world.
-        assert_eq!(*world.0.lock().unwrap(), [unloaded]);
-        // The unloaded chunk was clean until the world wrote into it, and is queued for saving.
-        let queued = schedule.io_lock.0.lock().unwrap();
-        assert!(queued.contains_key(&unloaded));
-        assert!(!queued.contains_key(&kept));
     }
 }

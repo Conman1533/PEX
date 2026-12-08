@@ -52,20 +52,6 @@ impl MeleeAttackGoal {
         }
     }
 
-    /// Vanilla `PolarBear.PolarBearMeleeAttackGoal`: rear up as a warning while the target is
-    /// close but out of reach, and bite without a swing.
-    #[must_use]
-    pub const fn warning_with(mut self, warning: StandUpWarning) -> Self {
-        self.warning = Some(warning);
-        self
-    }
-
-    /// Vanilla `Mob.doHurtTarget` with the mob's melee hooks, shared with the Brain's
-    /// `MeleeAttack`.
-    pub(crate) fn attack(mob: &dyn Mob, target: &dyn EntityBase) {
-        mob.do_hurt_target(target);
-    }
-
     /// Extra condition for starting and for continuing
     #[must_use]
     pub const fn gated_by(mut self, gate: MobFilter) -> Self {
@@ -227,7 +213,6 @@ impl Goal for MeleeAttackGoal {
                 current_progress: mob.get_entity().pos.load(),
                 destination: target_pos,
                 speed: self.speed,
-                reach_range: 0,
             });
             self.last_target_position = Some(target_pos);
         }
@@ -244,15 +229,14 @@ impl Goal for MeleeAttackGoal {
             .get_mob_entity()
             .get_target()
             .as_deref()
-            .is_some_and(|entity| !EntityPredicate::ExceptCreativeOrSpectator.test(entity));
+            .is_some_and(|entity| {
+                !EntityPredicate::ExceptCreativeOrSpectator.test(entity.get_entity())
+            });
         if should_clear {
             mob.set_mob_target(None, TargetReason::ForgotTarget);
         }
 
         mob.get_mob_entity().set_attacking(false);
-        if let Some(warning) = self.warning {
-            warning(mob, false);
-        }
 
         // Vanilla: this.mob.getNavigation().stop()
         mob.get_mob_entity().steered().navigator().stop();
@@ -291,7 +275,6 @@ impl Goal for MeleeAttackGoal {
                 current_progress: mob_pos,
                 destination: current_target_pos,
                 speed: self.speed,
-                reach_range: 0,
             });
             self.last_target_position = Some(current_target_pos);
             self.update_countdown_ticks = 4 + mob.get_random().random_range(0..7);

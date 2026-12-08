@@ -19,7 +19,7 @@ use pumpkin::plugin::player::player_bucket::{PlayerBucketEmptyEvent, PlayerBucke
 use pumpkin::plugin::player::player_interact_entity_event::PlayerInteractEntityEvent;
 use pumpkin::plugin::player::player_interact_event::{InteractAction, PlayerInteractEvent};
 use pumpkin::plugin::player::player_move::PlayerMoveEvent;
-use pumpkin::plugin::{BoxFuture, Context, EventHandler, EventPriority};
+use pumpkin::plugin::{BoxFuture, Context, EventPriority, EventRwHandler};
 use pumpkin::server::Server;
 use pumpkin::world::World;
 use pumpkin_data::Block;
@@ -37,8 +37,8 @@ macro_rules! handler {
     ($name:ident, $event:ty, |$shared:ident, $server:ident, $ev:ident| $body:block) => {
         struct $name(Shared);
 
-        impl EventHandler<$event> for $name {
-            fn handle_blocking<'a>(
+        impl EventRwHandler<$event> for $name {
+            fn handle<'a>(
                 &'a self,
                 server: &'a Arc<Server>,
                 event: &'a mut $event,
@@ -59,10 +59,9 @@ macro_rules! handler {
 pub fn register(context: &Context, shared: &Shared) {
     macro_rules! reg {
         ($event:ty, $handler:ident) => {
-            context.register_event::<$event, _>(
+            context.register_event_blocking::<$event, _>(
                 Arc::new($handler(shared.clone())),
                 EventPriority::High,
-                true,
             );
         };
     }

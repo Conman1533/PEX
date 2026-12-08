@@ -3,7 +3,6 @@ use rand::RngExt;
 
 use super::super::memory::{MemoryStatus, types};
 use super::{OneShot, utils};
-use crate::entity::EntityBase;
 
 #[must_use]
 pub fn create(max_dist: f32, min_interval: i32, max_interval: i32) -> OneShot {

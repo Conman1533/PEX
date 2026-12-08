@@ -62,14 +62,6 @@ impl ItemBehaviour for EnderEyeItem {
         props.eye = true;
         let new_state_id = props.to_state_id(block);
 
-        // Vanilla `EnderEyeItem.useOn`: the eye makes the frame taller, so lift whoever
-        // stands on it, and comparators reading the frame see the eye at once.
-        crate::block::push_entities_up(
-            &world,
-            pumpkin_data::BlockState::from_id(state_id),
-            pumpkin_data::BlockState::from_id(new_state_id),
-            &location,
-        );
         world.set_block_state(&location, new_state_id, BlockFlags::NOTIFY_LISTENERS);
         world.update_neighbour_for_output_signal(&location, block);
         // Consume one item.
@@ -154,9 +146,7 @@ fn find_stronghold(world: &Arc<World>, origin: BlockPos) -> Option<BlockPos> {
 
     let strongholds = StructureSet::get("strongholds")?;
 
-    // Vanilla `getRingPositionsFor` joins the ring search, so an eye thrown right after startup
-    // waits for it instead of doing nothing.
-    global_cache.wait_for_stronghold_chunks();
+    // Pending positions leave the eye unthrown and unconsumed, so the player can retry
     match find_nearest_structure(
         origin,
         &[&strongholds.placement],

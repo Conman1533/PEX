@@ -8,7 +8,6 @@ use pumpkin_data::entity_variant::{AxolotlVariant, FoxVariant, HorseVariant, Rab
 use rand::RngExt;
 
 use crate::entity::EntityBase;
-use crate::entity::ageable::AgeableMob;
 use crate::entity::attributes::{Modifier, ModifierOperation};
 use crate::entity::mob::MobEntity;
 use crate::world::World;
@@ -306,115 +305,5 @@ impl MobEntity {
             std::sync::atomic::Ordering::Relaxed,
         );
         entity.refresh_dimensions();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering::Relaxed;
-
-    use pumpkin_data::entity::EntityType;
-    use pumpkin_util::math::vector3::Vector3;
-
-    use super::{AgeableGroupData, DEFAULT_BABY_SPAWN_CHANCE, finalize_spawn};
-    use crate::entity::r#type::from_type;
-    use crate::world::{World, test_world};
-
-    #[test]
-    fn the_first_of_a_group_is_never_a_baby() {
-        let mut group = AgeableGroupData::new(true, 1.0);
-        assert!(!group.roll_baby_and_grow(|| 0.0));
-        assert_eq!(group.group_size, 1);
-        assert!(group.roll_baby_and_grow(|| 0.0));
-        assert_eq!(group.group_size, 2);
-    }
-
-    #[test]
-    fn a_baby_when_the_roll_is_at_most_the_chance() {
-        let mut group = AgeableGroupData::new(true, DEFAULT_BABY_SPAWN_CHANCE);
-        group.group_size = 1;
-        assert!(group.roll_baby_and_grow(|| 0.05));
-        assert!(!group.roll_baby_and_grow(|| 0.050_001));
-        assert_eq!(group.group_size, 3);
-    }
-
-    #[test]
-    fn a_group_without_babies_never_rolls() {
-        let mut group = AgeableGroupData::new(false, 1.0);
-        let mut rolls = 0;
-        for _ in 0..3 {
-            assert!(!group.roll_baby_and_grow(|| {
-                rolls += 1;
-                0.0
-            }));
-        }
-        assert_eq!(rolls, 0, "a group without babies rolled");
-        assert_eq!(group.group_size, 3);
-    }
-
-    /// Finalizes `count` mobs of one group the way the natural spawner does. Returns whether the
-    /// first was a baby, and how many babies there were in all.
-    fn spawn_group(
-        world: &Arc<World>,
-        entity_type: &'static EntityType,
-        count: usize,
-    ) -> (bool, usize) {
-        let mut group_data = None;
-        let mut first_is_baby = false;
-        let mut babies = 0;
-        for i in 0..count {
-            let entity = from_type(
-                entity_type,
-                Vector3::new(0.5, 64.0, 0.5),
-                world,
-                uuid::Uuid::new_v4(),
-            );
-            group_data = finalize_spawn(&entity, world, group_data);
-            let baby = entity.get_entity().age.load(Relaxed) < 0;
-            if i == 0 {
-                first_is_baby = baby;
-            }
-            babies += usize::from(baby);
-        }
-        (first_is_baby, babies)
-    }
-
-    /// Vanilla `AgeableMob.finalizeSpawn` and the groups each mob hands it. The bounds are about
-    /// four standard deviations either side.
-    #[tokio::test]
-    async fn natural_groups_spawn_babies_at_the_vanilla_rates() {
-        let world = test_world();
-
-        // The default `AgeableMobGroupData`: 5%, so about 200 of the 4000 after the first.
-        let (first, calves) = spawn_group(&world, &EntityType::COW, 4001);
-        assert!(!first, "the first cow of a group was a calf");
-        assert!((140..=260).contains(&calves), "{calves} calves in 4000");
-
-        // `summon` and spawn eggs pass no group, so each cow is the first of its own group and
-        // never a calf.
-        let summoned_calves: usize = (0..1000)
-            .map(|_| spawn_group(&world, &EntityType::COW, 1).1)
-            .sum();
-        assert_eq!(summoned_calves, 0, "summoned cows were calves");
-
-        // `Horse.HorseGroupData`: 5%, so about 200 of the 4000 after the first.
-        let (first, foals) = spawn_group(&world, &EntityType::HORSE, 4001);
-        assert!(!first, "the first horse of a group was a foal");
-        assert!((140..=260).contains(&foals), "{foals} horse foals in 4000");
-
-        // `AbstractHorse.finalizeSpawn`: 20%, so about 400 of the 2000 after the first.
-        let (first, foals) = spawn_group(&world, &EntityType::DONKEY, 2001);
-        assert!(!first, "the first donkey of a group was a foal");
-        assert!((320..=480).contains(&foals), "{foals} donkey foals in 2000");
-
-        // `Rabbit.RabbitGroupData`: every rabbit after the first.
-        let (first, babies) = spawn_group(&world, &EntityType::RABBIT, 50);
-        assert!(!first, "the first rabbit of a group was a baby");
-        assert_eq!(babies, 49);
-
-        // `AbstractVillager` and `Wolf.WolfPackData`: never.
-        assert_eq!(spawn_group(&world, &EntityType::VILLAGER, 200).1, 0);
-        assert_eq!(spawn_group(&world, &EntityType::WOLF, 200).1, 0);
     }
 }

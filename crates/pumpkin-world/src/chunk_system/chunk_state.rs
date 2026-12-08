@@ -287,7 +287,6 @@ impl Chunk {
                 status: ChunkStatus::Empty,
                 blending_data: None,
                 dirty: AtomicBool::new(false),
-                change_count: std::sync::atomic::AtomicU64::new(0),
                 inhabited_time: AtomicU64::new(0),
                 custom_data: Mutex::new(NbtCompound::new()),
                 preserved_tags: Mutex::new(NbtCompound::new()),
@@ -298,24 +297,7 @@ impl Chunk {
             Self::Level(_) => panic!("Cannot upgrade a Level chunk"),
         };
 
-        let mut proto_chunk = *proto_chunk_box;
-        // Save the structure starts and references PEX found like vanilla (G7-07), on top of the
-        // ones a chunk loaded from disk was saved with.
-        let structures = crate::generation::structure::save::structures_tag(
-            proto_chunk.x,
-            proto_chunk.z,
-            &proto_chunk.structure_starts,
-            &proto_chunk.structure_reference_starts,
-        );
-        if let Some(pumpkin_nbt::tag::NbtTag::Compound(saved)) =
-            proto_chunk.passthrough.child_tags.get_mut("structures")
-        {
-            crate::generation::structure::save::merge_structures(saved, structures);
-        } else {
-            proto_chunk
-                .passthrough
-                .put_compound("structures", structures);
-        }
+        let proto_chunk = *proto_chunk_box;
 
         let sections = Self::build_level_sections(&proto_chunk, dimension);
         let heightmaps = Self::build_level_heightmaps(&proto_chunk, dimension.min_y);
@@ -323,8 +305,7 @@ impl Chunk {
         // Move the light data instead of cloning it
         // By taking ownership of proto_chunk, we can move the light data directly
         // This prevents keeping duplicate lighting data in memory
-        let mut light_data = proto_chunk.light;
-        light_data.compact();
+        let light_data = proto_chunk.light;
 
         // Only mark lit if past the lighting stage, and the lighting config is "default" ("full" and "dark" modes skip proper lighting)
         let is_lit = proto_chunk.stage >= StagedChunkEnum::Lighting
@@ -380,12 +361,11 @@ impl Chunk {
             x: proto_chunk.x,
             z: proto_chunk.z,
             dirty: AtomicBool::new(true),
-            block_ticks: ChunkTickScheduler::from_iter(proto_chunk.block_ticks),
+            block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::from_iter(proto_chunk.fluid_ticks),
             pending_block_entities: Mutex::new(pending_block_entities),
             status: proto_chunk.stage.into(),
             blending_data: proto_chunk.blending_data,
-            change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: AtomicU64::new(0),
             custom_data: Mutex::new(NbtCompound::new()),
             preserved_tags: Mutex::new(NbtCompound::new()),

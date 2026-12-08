@@ -1,5 +1,3 @@
-use crate::entity::passive::animal::{animal_can_mate, create_offspring, get_mixed_color};
-use crate::world::World;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -66,7 +64,6 @@ const LIE_DOWN_PURR_INTERVAL: i32 = 5;
 
 pub struct CatEntity {
     pub mob_entity: MobEntity,
-    pub ageable_data: AgeableData,
     pub variant: AtomicU8,
     pub sound_variant: AtomicU8,
     pub collar_color: AtomicU8,
@@ -81,7 +78,6 @@ impl CatEntity {
         let mob_entity = MobEntity::new(entity);
         let cat = Self {
             mob_entity,
-            ageable_data: AgeableData::default(),
             variant: AtomicU8::new(CatVariant::Black.id()),
             sound_variant: AtomicU8::new(0), // Default to classic
             collar_color: AtomicU8::new(14), // Default to red
@@ -362,12 +358,6 @@ impl AgeableMob for CatEntity {
 impl TamableAnimal for CatEntity {
     fn get_tamable_data(&self) -> &TamableData {
         &self.tamable_data
-    }
-}
-
-impl AgeableMob for CatEntity {
-    fn get_ageable_data(&self) -> &AgeableData {
-        &self.ageable_data
     }
 }
 

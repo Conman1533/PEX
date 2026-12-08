@@ -1,8 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::tag::{Block as BlockTag, Tag, Taggable};
-use pumpkin_data::{Block, BlockState, block_properties::BLOCK_ENTITY_TYPES};
+use pumpkin_data::{Block, block_properties::BLOCK_ENTITY_TYPES};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 
@@ -70,81 +69,12 @@ pub use furnace_like_block_entity::ExperienceContainer;
 pub use pumpkin_inventory::PropertyDelegate;
 
 //TODO: We need a mark_dirty for chests
-thread_local! {
-    /// Block entities changed inside a [`ChangeScope`] on this thread, in the order they changed.
-    static CHANGED_BLOCK_ENTITIES: std::cell::RefCell<Option<Vec<BlockPos>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Changes made outside any [`ChangeScope`] so far, so a world knows when to look for flags.
-static UNSCOPED_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The output-signal half of vanilla `BlockEntity.setChanged`.
-///
-/// Inside a [`ChangeScope`] the position queues for the world to tell comparators as soon as the
-/// current tick step ends. Elsewhere (players, entities, commands) the flag waits for the
-/// world's next flush.
-pub fn mark_changed(position: BlockPos, comparator_dirty: &std::sync::atomic::AtomicBool) {
-    let queued = CHANGED_BLOCK_ENTITIES.with(|changed| {
-        changed
-            .borrow_mut()
-            .as_mut()
-            .map(|queue| queue.push(position))
-            .is_some()
-    });
-    if !queued {
-        comparator_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        UNSCOPED_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// While alive, block entity changes on this thread queue for [`take_changed`] instead of
-/// setting their flags. The world opens one around the steps of its tick that run on one thread.
-pub(crate) struct ChangeScope {
-    outer: Option<Vec<BlockPos>>,
-}
-
-impl ChangeScope {
-    pub(crate) fn enter() -> Self {
-        let outer = CHANGED_BLOCK_ENTITIES.with(|changed| changed.borrow_mut().replace(Vec::new()));
-        Self { outer }
-    }
-}
-
-impl Drop for ChangeScope {
-    fn drop(&mut self) {
-        let outer = self.outer.take();
-        CHANGED_BLOCK_ENTITIES.with(|changed| *changed.borrow_mut() = outer);
-    }
-}
-
-/// The positions changed inside this thread's [`ChangeScope`] since the last call.
-pub(crate) fn take_changed() -> Vec<BlockPos> {
-    CHANGED_BLOCK_ENTITIES.with(|changed| {
-        changed
-            .borrow_mut()
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
-    })
-}
-
-/// How many changes ever happened outside a [`ChangeScope`].
-pub(crate) fn unscoped_changes() -> u64 {
-    UNSCOPED_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 pub trait BlockEntity: Any + Send + Sync {
     fn write_nbt(&self, nbt: &mut NbtCompound);
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
     where
         Self: Sized;
     fn tick(&self, _world: &Arc<World>) {}
-
-    /// The block entity's vibration listener, for sculk sensors and shriekers.
-    fn as_vibration_user(&self) -> Option<&dyn crate::world::vibration::VibrationUser> {
-        None
-    }
     fn resource_location(&self) -> &'static str;
     fn get_position(&self) -> BlockPos;
 
@@ -184,14 +114,6 @@ pub trait BlockEntity: Any + Send + Sync {
             .iter()
             .position(|block_entity_name| *block_entity_name == name)
             .unwrap_or(0) as u32
-    }
-
-    /// Vanilla `BlockEntity.isValidBlockState`: whether a block in `state` takes this block entity.
-    fn is_valid_block_state(&self, state: &BlockState) -> bool {
-        let name = self.resource_location().split(':').next_back();
-        BLOCK_ENTITY_TYPES
-            .get(usize::from(state.block_entity_type))
-            .is_some_and(|valid| Some(*valid) == name)
     }
 
     /// Obtain NBT data for sending to the client in `ChunkData`
@@ -581,22 +503,6 @@ pub fn has_block_block_entity(block: &Block) -> bool {
     BLOCK_ENTITY_TYPES.contains(&block.name)
 }
 
-/// Whether replacing `old_block` with `new_block` removes its block entity.
-///
-/// Vanilla `LevelChunk.setBlockState`: a block replaced by another one loses its block entity,
-/// unless the new block keeps it (`shouldChangedStateKeepBlockEntity`: copper chests and copper
-/// golem statues while they oxidize or are waxed). Beds have no block entity type in vanilla, but
-/// PEX gives them one.
-#[must_use]
-pub fn replacing_removes_block_entity(old_block: &Block, new_block: &Block) -> bool {
-    let keeps = |tag: &'static Tag| old_block.has_tag(tag) && new_block.has_tag(tag);
-    old_block != new_block
-        && (old_block.default_state.block_entity_type != u16::MAX
-            || bed::BedBlockEntity::is_bed(old_block))
-        && !keeps(&BlockTag::MINECRAFT_COPPER_CHESTS)
-        && !keeps(&BlockTag::MINECRAFT_COPPER_GOLEM_STATUES)
-}
-
 #[must_use]
 pub fn create_block_entity_for_state(
     state_id: BlockStateId,
@@ -740,77 +646,12 @@ pub fn create_block_entity(
 
 #[cfg(test)]
 mod test {
-    use super::{
-        BlockEntity, block_entity_from_nbt, create_block_entity, furnace::FurnaceBlockEntity,
-    };
-    use pumpkin_data::{BlockStateId, item::Item, item_stack::ItemStack};
+    use super::{BlockEntity, block_entity_from_nbt, furnace::FurnaceBlockEntity};
+    use pumpkin_data::{item::Item, item_stack::ItemStack};
     use pumpkin_inventory::Inventory;
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_util::math::position::BlockPos;
     use std::sync::Arc;
-
-    /// A vanilla furnace's keys PEX doesn't model come back unchanged, and the times it does
-    /// model are read and written as vanilla's ints.
-    #[test]
-    fn a_vanilla_furnace_keeps_its_unmodelled_keys_and_times() {
-        use super::{unmodeled_block_entity_keys, write_kept_block_entity_keys};
-        use pumpkin_nbt::tag::NbtTag;
-
-        let mut saved = NbtCompound::new();
-        saved.put_string("id", "minecraft:furnace".to_string());
-        saved.put_int("x", 0);
-        saved.put_int("y", 100);
-        saved.put_int("z", 0);
-        saved.put_compound("components", NbtCompound::new());
-        saved.put_bool("keepPacked", false);
-        saved.put_float("speed_multiplier", 1.0);
-        saved.put_string("mymod:charge", "full".to_string());
-        saved.put_int("cooking_time_spent", 18);
-        saved.put_int("cooking_total_time", 100);
-        saved.put_int("lit_time_remaining", 0);
-        saved.put_int("lit_total_time", 0);
-        saved.put("RecipesUsed", NbtTag::Compound(NbtCompound::new()));
-        saved.put("Items", NbtTag::List(Vec::new()));
-
-        let furnace = block_entity_from_nbt(&saved).expect("a furnace");
-        let kept = unmodeled_block_entity_keys(&saved, furnace.as_ref());
-        let mut kept_keys: Vec<&str> = kept.child_tags.keys().map(AsRef::as_ref).collect();
-        kept_keys.sort_unstable();
-        assert_eq!(
-            kept_keys,
-            [
-                "components",
-                "keepPacked",
-                "mymod:charge",
-                "speed_multiplier"
-            ]
-        );
-
-        let mut written = NbtCompound::new();
-        furnace.write_internal(&mut written);
-        write_kept_block_entity_keys(&mut written, &kept);
-        assert_eq!(written, saved);
-    }
-
-    /// The world only ticks a block entity that its block takes, so a block entity whose id
-    /// differs from the block entity type of the blocks that create it would never tick.
-    #[test]
-    fn block_entities_are_valid_on_the_blocks_that_create_them() {
-        for id in 0..BlockStateId::COUNT {
-            let Some(state) = BlockStateId::new(id).map(BlockStateId::to_state) else {
-                continue;
-            };
-            if let Some(block_entity) =
-                create_block_entity(state.block_entity_type, BlockPos::new(0, 0, 0))
-            {
-                assert!(
-                    block_entity.is_valid_block_state(state),
-                    "{} on state {id}",
-                    block_entity.resource_location()
-                );
-            }
-        }
-    }
 
     /// A loaded block entity is serialized back into its chunk with
     /// `write_internal`, so whatever it holds has to survive that round trip or

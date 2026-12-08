@@ -520,10 +520,9 @@ impl NetherPortal {
 
         let mut candidate_chunks: Vec<Vector2<i32>> = Vec::new();
         for pos in &portal_positions {
-            for chunk in super::ChunkHold::around(Vector2::new(pos.0.x >> 4, pos.0.z >> 4)) {
-                if !candidate_chunks.contains(&chunk) {
-                    candidate_chunks.push(chunk);
-                }
+            let chunk = Vector2::new(pos.0.x >> 4, pos.0.z >> 4);
+            if !candidate_chunks.contains(&chunk) {
+                candidate_chunks.push(chunk);
             }
         }
         for chunk in &candidate_chunks {

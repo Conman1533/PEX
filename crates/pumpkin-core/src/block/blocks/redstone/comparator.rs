@@ -95,18 +95,6 @@ impl BlockBehaviour for ComparatorBlock {
         );
     }
 
-    /// Vanilla `DiodeBlock.onPlace`: a mode or power change tells the block in front, so a
-    /// `POWERED` flip tells it twice with `update`'s own call.
-    fn state_changed(&self, args: PlacedArgs<'_>) {
-        RedstoneGateBlock::update_target(
-            self,
-            args.world,
-            *args.position,
-            args.state_id,
-            args.block,
-        );
-    }
-
     fn player_placed(&self, args: PlayerPlacedArgs<'_>) {
         RedstoneGateBlock::player_placed(self, args);
     }
@@ -179,7 +167,7 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
     }
 
     fn update_powered(&self, world: &World, pos: BlockPos, state: &BlockState, block: &Block) {
-        if world.will_block_tick_this_tick(&pos, block) {
+        if world.is_block_tick_scheduled(&pos, block) {
             return;
         }
         let i = self.calculate_output_signal(world, pos, state, block);

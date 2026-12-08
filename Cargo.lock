@@ -2715,7 +2715,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pex-common"
-version = "0.2.1+26.3-26.60"
+version = "0.2.2+26.3-26.63"
 dependencies = [
  "pumpkin-core",
  "pumpkin-util",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "pexguard"
-version = "0.2.1+26.3-26.60"
+version = "0.2.2+26.3-26.63"
 dependencies = [
  "pex-common",
  "pumpkin-config",
@@ -2735,6 +2735,7 @@ dependencies = [
  "pumpkin-util",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "toml",
  "tracing",
@@ -2743,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "pexprotect"
-version = "0.2.1+26.3-26.60"
+version = "0.2.2+26.3-26.63"
 dependencies = [
  "pex-common",
  "pumpkin-core",
@@ -2757,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "pextemplate"
-version = "0.2.1+26.3-26.60"
+version = "0.2.2+26.3-26.63"
 dependencies = [
  "pex-common",
  "pumpkin-core",
@@ -3206,6 +3207,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "rustc-hash",
+ "rustc_version",
  "rustls",
  "rustyline",
  "serde",
@@ -3242,6 +3244,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "tracing",
  "zip",
 ]
@@ -3574,6 +3577,7 @@ dependencies = [
  "dashmap",
  "flate2",
  "futures",
+ "libc",
  "lz4-java-wrc",
  "md5",
  "pumpkin-config",
@@ -4985,7 +4989,7 @@ version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0454309849e01bb15a8591a5032d706694445b393f0b1ac84b5e3b0b07ca8d69"
 dependencies = [
- "foldhash",
+ "foldhash 0.2.0",
  "serde",
  "toml-spanner-macros",
 ]
@@ -5003,19 +5007,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.17+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "toml_writer",
- "winnow",
 ]
 
 [[package]]
@@ -6211,7 +6202,7 @@ dependencies = [
 
 [[package]]
 name = "worldpumpkin"
-version = "0.2.1+26.3-26.60"
+version = "0.2.2+26.3-26.63"
 dependencies = [
  "pex-common",
  "pumpkin-core",

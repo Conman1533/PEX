@@ -15,7 +15,7 @@ const CANNOT_TRACK: i32 = 2;
 pub struct TrackTargetGoal {
     goal_control: Controls,
     check_visibility: bool,
-    pub(crate) check_can_navigate: bool,
+    check_can_navigate: bool,
     can_navigate_flag: i32,
     check_can_navigate_cooldown: i32,
     time_without_visibility: i32,
@@ -114,10 +114,6 @@ impl TrackTargetGoal {
             return false;
         };
 
-        if !target.is_alive() {
-            return false;
-        }
-
         let mob_entity = mob.get_mob_entity();
         let world = mob_entity.living_entity.entity.world.load();
 
@@ -167,7 +163,7 @@ impl Goal for TrackTargetGoal {
             return false;
         };
 
-        if !target_base.is_alive() || !mob.can_attack(target_base.as_ref()) {
+        if !mob.can_attack(target_base.as_ref()) {
             return false;
         }
 

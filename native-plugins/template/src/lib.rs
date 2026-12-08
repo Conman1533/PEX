@@ -13,7 +13,7 @@ use pumpkin::command::context::command_context::CommandContext;
 use pumpkin::command::node::{CommandExecutor, CommandExecutorResult};
 use pumpkin::plugin::block::block_break::BlockBreakEvent;
 use pumpkin::plugin::server::server_tick_start::ServerTickStartEvent;
-use pumpkin::plugin::{BoxFuture, Context, EventHandler, EventPriority, Plugin, PluginFuture};
+use pumpkin::plugin::{BoxFuture, Context, EventPriority, EventRwHandler, Plugin, PluginFuture};
 use pumpkin::server::Server;
 use pumpkin_util::permission::{Permission, PermissionDefault};
 use pumpkin_util::text::color::NamedColor;
@@ -87,15 +87,13 @@ impl Plugin for TemplatePlugin {
                 );
             context.register_command(node, PERM_HELLO);
 
-            context.register_event::<BlockBreakEvent, _>(
+            context.register_event_blocking::<BlockBreakEvent, _>(
                 Arc::new(BreakHandler(shared.clone())),
                 EventPriority::Normal,
-                true,
             );
-            context.register_event::<ServerTickStartEvent, _>(
+            context.register_event_blocking::<ServerTickStartEvent, _>(
                 Arc::new(TickHandler(shared)),
                 EventPriority::Normal,
-                true,
             );
 
             tracing::info!("{} loaded", env!("CARGO_PKG_NAME"));
@@ -119,8 +117,8 @@ impl CommandExecutor for HelloCommand {
 
 struct BreakHandler(Shared);
 
-impl EventHandler<BlockBreakEvent> for BreakHandler {
-    fn handle_blocking<'a>(
+impl EventRwHandler<BlockBreakEvent> for BreakHandler {
+    fn handle<'a>(
         &'a self,
         server: &'a Arc<Server>,
         event: &'a mut BlockBreakEvent,
@@ -147,8 +145,8 @@ impl EventHandler<BlockBreakEvent> for BreakHandler {
 
 struct TickHandler(Shared);
 
-impl EventHandler<ServerTickStartEvent> for TickHandler {
-    fn handle_blocking<'a>(
+impl EventRwHandler<ServerTickStartEvent> for TickHandler {
+    fn handle<'a>(
         &'a self,
         _server: &'a Arc<Server>,
         _event: &'a mut ServerTickStartEvent,

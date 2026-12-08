@@ -3,7 +3,6 @@ use crate::entity::EntityBase;
 use crate::entity::mob::spawn::{SpawnRuleLevel, finalize_spawn};
 use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::world::World;
-use crate::world::brightness::light_level_curve;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pumpkin_data::biome::Spawner;
@@ -17,7 +16,6 @@ use pumpkin_data::tag::Taggable;
 use pumpkin_data::tag::WorldgenBiome::MINECRAFT_REDUCE_WATER_AMBIENT_SPAWNS;
 use pumpkin_data::{Block, BlockDirection, BlockState, SpawnFloorPredicate};
 use pumpkin_util::GameMode;
-use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::get_section_cord;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
@@ -29,7 +27,6 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, rng};
-use rayon::prelude::*;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -450,8 +447,10 @@ impl SpawnState {
             {
                 continue;
             }
-            if is_mob {
-                local_mob_cap.add_mob(chunk_pos, world, category);
+            let base_entity = entity.get_entity();
+            let entity_type = base_entity.entity_type;
+            if entity_type.category == &MobCategory::MISC {
+                continue;
             }
             let chunk_pos = base_entity.chunk_pos.load();
             let entity_pos = base_entity.block_pos.load();
@@ -636,7 +635,7 @@ pub fn spawn_mobs_for_chunk_generation(
     chunk_z: i32,
 ) {
     let mob_settings = &biome.spawners;
-    let creatures = mob_settings.creature;
+    let creatures = &mob_settings.creature;
 
     if !creatures.iter().any(|s| s.weight > 0) || !world.level_info.load().game_rules.spawn_mobs {
         return;
@@ -659,7 +658,7 @@ pub fn spawn_mobs_for_chunk_generation(
             .strip_prefix("minecraft:")
             .unwrap_or(spawner_data.r#type);
         let Some(entity_type) = EntityType::from_name(name) else {
-            continue;
+            return;
         };
 
         let mut x = xo + rand::random_range(0..16);
@@ -731,159 +730,6 @@ pub fn spawn_mobs_for_chunk_generation(
             }
         }
     }
-}
-
-/// Vanilla `WeightedList.getRandom`: an entry chosen by weight, or none when the weights sum to 0.
-#[must_use]
-pub fn pick_weighted(spawners: &'static [Spawner]) -> Option<&'static Spawner> {
-    let total: u32 = spawners.iter().map(|spawner| spawner.weight).sum();
-    if total == 0 {
-        return None;
-    }
-    let mut roll = rng().random_range(0..total);
-    for spawner in spawners {
-        if roll < spawner.weight {
-            return Some(spawner);
-        }
-        roll -= spawner.weight;
-    }
-    None
-}
-
-fn generation_block(cache: &dyn GenerationCache, pos: &BlockPos) -> &'static Block {
-    Block::from_state_id(GenerationCache::get_block_state(cache, &pos.0))
-}
-
-/// Raw brightness in a chunk being generated. Vanilla `WorldGenRegion` has no sky darkening, so
-/// this is the larger of the sky and block light.
-fn generation_raw_brightness(cache: &dyn GenerationCache, pos: &BlockPos) -> u8 {
-    let Some(chunk) = cache.get_chunk(pos.0.x >> 4, pos.0.z >> 4) else {
-        return 0;
-    };
-    let Ok(dy) = usize::try_from(pos.0.y - i32::from(chunk.bottom_y())) else {
-        return 0;
-    };
-    let (x, y, z) = ((pos.0.x & 15) as usize, dy % 16, (pos.0.z & 15) as usize);
-    let section = dy / 16;
-    let sky = chunk
-        .light
-        .sky_light
-        .get(section)
-        .map_or(15, |light| light.get(x, y, z));
-    let block = chunk
-        .light
-        .block_light
-        .get(section)
-        .map_or(0, |light| light.get(x, y, z));
-    sky.max(block)
-}
-
-/// Vanilla `noCollision(aabb)` on a `WorldGenRegion`: block shapes only, as the region has no
-/// entities.
-fn no_block_collision_in_cache(cache: &dyn GenerationCache, bounding_box: &BoundingBox) -> bool {
-    BlockPos::iterate(bounding_box.min_block_pos(), bounding_box.max_block_pos()).all(|pos| {
-        let state = GenerationCache::get_block_state(cache, &pos.0).to_state();
-        !World::check_collision(bounding_box, pos, state, false, |_| ())
-    })
-}
-
-/// Vanilla `SpawnPlacements.checkSpawnRules` with `CHUNK_GENERATION` for the creatures a biome
-/// lists, read from the chunk being generated.
-fn check_generation_spawn_rules(
-    entity_type: &'static EntityType,
-    world: &World,
-    cache: &dyn GenerationCache,
-    pos: &BlockPos,
-) -> bool {
-    let id = entity_type.id;
-
-    if id == EntityType::STRIDER.id {
-        let top = world.min_y + world.dimension.height;
-        let mut check_pos = *pos;
-        while check_pos.0.y < top
-            && cache
-                .get_fluid_and_fluid_state(&check_pos.0)
-                .0
-                .has_tag(&MINECRAFT_LAVA)
-        {
-            check_pos = check_pos.up();
-        }
-        return generation_block(cache, &check_pos).is_air();
-    }
-
-    let below = generation_block(cache, &pos.down());
-    let bright = generation_raw_brightness(cache, pos) > 8;
-
-    if id == EntityType::TURTLE.id {
-        return pos.0.y < world.sea_level + 4
-            && below.has_tag(&tag::Block::MINECRAFT_SAND)
-            && bright;
-    }
-    if id == EntityType::POLAR_BEAR.id
-        && cache
-            .get_biome_for_terrain_gen(pos.0.x, pos.0.y, pos.0.z)
-            .has_tag(&tag::WorldgenBiome::MINECRAFT_POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS)
-    {
-        return bright && below.has_tag(&tag::Block::MINECRAFT_POLAR_BEARS_SPAWNABLE_ON_ALTERNATE);
-    }
-
-    let floor = if id == EntityType::ARMADILLO.id {
-        &tag::Block::MINECRAFT_ARMADILLO_SPAWNABLE_ON
-    } else if id == EntityType::CAMEL.id {
-        &tag::Block::MINECRAFT_CAMELS_SPAWNABLE_ON
-    } else if id == EntityType::FROG.id {
-        &tag::Block::MINECRAFT_FROGS_SPAWNABLE_ON
-    } else if id == EntityType::GOAT.id {
-        &tag::Block::MINECRAFT_GOATS_SPAWNABLE_ON
-    } else if id == EntityType::MOOSHROOM.id {
-        &tag::Block::MINECRAFT_MOOSHROOMS_SPAWNABLE_ON
-    } else if id == EntityType::PARROT.id {
-        &tag::Block::MINECRAFT_PARROTS_SPAWNABLE_ON
-    } else if id == EntityType::RABBIT.id {
-        &tag::Block::MINECRAFT_RABBITS_SPAWNABLE_ON
-    } else if id == EntityType::WOLF.id {
-        &tag::Block::MINECRAFT_WOLVES_SPAWNABLE_ON
-    } else if id == EntityType::FOX.id {
-        &tag::Block::MINECRAFT_FOXES_SPAWNABLE_ON
-    } else {
-        // Chicken, cow, donkey, horse, llama, panda, pig, sheep and polar bears elsewhere use
-        // `Animal.checkAnimalSpawnRules`.
-        &tag::Block::MINECRAFT_ANIMALS_SPAWNABLE_ON
-    };
-    below.has_tag(floor) && bright
-}
-
-/// Vanilla `Mob.checkSpawnRules`: the walk target value at the spawn is not negative. Animals
-/// score 10 on grass (mooshrooms on mycelium, turtles on sand or in water) and the light curve
-/// minus 0.5 elsewhere; a strider out of lava scores 0.
-fn generation_walk_target_ok(
-    entity_type: &'static EntityType,
-    world: &World,
-    cache: &dyn GenerationCache,
-    pos: &BlockPos,
-) -> bool {
-    let id = entity_type.id;
-    if id == EntityType::STRIDER.id {
-        return true;
-    }
-    let below = generation_block(cache, &pos.down());
-    let favourite = if id == EntityType::MOOSHROOM.id {
-        below == &Block::MYCELIUM
-    } else if id == EntityType::TURTLE.id {
-        cache
-            .get_fluid_and_fluid_state(&pos.0)
-            .0
-            .has_tag(&MINECRAFT_WATER)
-            || below.has_tag(&tag::Block::MINECRAFT_SAND)
-    } else {
-        below == &Block::GRASS_BLOCK
-    };
-    favourite
-        || light_level_curve(
-            generation_raw_brightness(cache, pos),
-            world.dimension.ambient_light,
-        ) - 0.5
-            >= 0.0
 }
 
 pub fn get_top_non_colliding_pos(
@@ -1439,11 +1285,7 @@ pub(crate) fn is_valid_spawn_floor(
     }
 }
 
-/// Vanilla `EntityType.isBlockDangerous`.
-pub(crate) fn is_block_dangerous(
-    entity_type: &'static EntityType,
-    state: &'static BlockState,
-) -> bool {
+fn is_block_dangerous(entity_type: &'static EntityType, state: &'static BlockState) -> bool {
     let block = Block::from_state_id(state.id);
     if block.has_tag(entity_type.immune_to) {
         return false;

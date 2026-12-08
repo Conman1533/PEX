@@ -8,26 +8,22 @@ impl JavaClient {
         player.update_last_action_time();
         match client_status.action_id.0 {
             SClientCommand::PERFORM_RESPAWN => {
-                // Vanilla `handleClientCommand`: after the credits the player respawns alive
-                // with everything it has; otherwise only a dead player respawns.
-                let won_game = player
-                    .won_game
-                    .swap(false, std::sync::atomic::Ordering::Relaxed);
-                if !won_game && player.living_entity.health.load() > 0.0 {
+                // Perform respawn
+                if player.living_entity.health.load() > 0.0 {
                     return;
                 }
                 let player_c = player.clone();
                 let Some(server) = player.world().server.upgrade() else {
                     return;
                 };
-                let hardcore = server.level_info.load().hardcore;
+                let hardcore = server.basic_config.hardcore;
                 server.spawn_task(async move {
                     player_c
                         .world()
                         .clone()
-                        .respawn_player(&player_c, won_game)
+                        .respawn_player(&player_c, false)
                         .await;
-                    if hardcore && !won_game {
+                    if hardcore {
                         player_c.set_gamemode(GameMode::Spectator);
                     }
 

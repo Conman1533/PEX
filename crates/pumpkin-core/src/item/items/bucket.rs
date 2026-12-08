@@ -105,17 +105,7 @@ const fn get_fill_sound(item: &Item) -> Sound {
     }
 }
 
-/// Mirrors vanilla's `BucketItem.getEmptySuccessItem`.
-pub(crate) fn get_empty_success_item(item: ItemStack, player: &Player) -> ItemStack {
-    if player.gamemode.load() == GameMode::Creative {
-        item
-    } else {
-        ItemStack::new(1, &Item::BUCKET)
-    }
-}
-
-/// Vanilla `ItemUtils.createFilledResult`.
-pub(crate) fn give_filled_bucket_stack(
+fn give_filled_bucket_stack(
     stack: &mut ItemStack,
     player: &Player,
     filled: ItemStack,
@@ -174,9 +164,7 @@ pub(crate) fn fill_bucket_stack(stack: &mut ItemStack, player: &Player, item: &'
     give_filled_bucket_stack(stack, player, ItemStack::new(1, item), true);
 }
 
-/// Vanilla `Bucketable.bucketMobPickup`'s bucket: the mob's data saved into a filled bucket,
-/// handed to the player.
-pub(crate) fn fill_mob_bucket_stack(
+fn fill_mob_bucket_stack(
     stack: &mut ItemStack,
     player: &Player,
     item: &'static Item,

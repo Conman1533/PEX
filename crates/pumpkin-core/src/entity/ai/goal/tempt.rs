@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
 
-use super::revenge::MobFilter;
 use super::{Controls, Goal, GoalReach, to_goal_ticks};
 use crate::entity::EntityBase;
 use crate::entity::ai::target_predicate::TargetPredicate;
@@ -50,8 +49,8 @@ pub struct TemptGoal {
 
 impl TemptGoal {
     #[must_use]
-    pub fn new(speed: f64, items: TemptItems, can_scare: bool) -> Self {
-        Self::with_stop_distance(speed, items, can_scare, DEFAULT_STOP_DISTANCE)
+    pub fn new(speed: f64, tempt_items: &'static [&'static Item], can_scare: bool) -> Self {
+        Self::with_stop_distance(speed, tempt_items, can_scare, DEFAULT_STOP_DISTANCE)
     }
 
     #[must_use]
@@ -75,7 +74,7 @@ impl TemptGoal {
     #[must_use]
     pub fn with_stop_distance(
         speed: f64,
-        items: TemptItems,
+        tempt_items: &'static [&'static Item],
         can_scare: bool,
         stop_distance: f64,
     ) -> Self {
@@ -135,28 +134,6 @@ impl TemptGoal {
             navigation: TemptNavigation::MoveControl,
             ..Self::with_predicate_and_stop_distance(speed, predicate, can_scare, stop_distance)
         }
-    }
-
-    /// Moves the mob through `movement` instead of its navigator, and claims only `controls`.
-    #[must_use]
-    pub const fn moving_with(mut self, movement: TemptMovement, controls: Controls) -> Self {
-        self.movement = Some(movement);
-        self.goal_control = controls;
-        self
-    }
-
-    /// Extra condition for starting and for continuing, e.g. an untamed cat.
-    #[must_use]
-    pub const fn gated_by(mut self, can_use: MobFilter) -> Self {
-        self.can_use = Some(can_use);
-        self
-    }
-
-    /// Extra condition for being startled by the player, e.g. an ocelot that does not trust yet.
-    #[must_use]
-    pub const fn scared_only_if(mut self, condition: MobFilter) -> Self {
-        self.scare_condition = Some(condition);
-        self
     }
 
     #[must_use]

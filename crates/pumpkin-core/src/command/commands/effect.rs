@@ -21,6 +21,11 @@ use crate::entity::living::INFINITE_DURATION;
 const DESCRIPTION: &str = "Adds or removes the status effects of players and other entities.";
 const PERMISSION: &str = "minecraft:command.effect";
 
+const ERROR_NOT_PLAYER: CommandErrorType<0> = CommandErrorType::new(
+    translation::java::PERMISSIONS_REQUIRES_PLAYER,
+    translation::java::PERMISSIONS_REQUIRES_PLAYER,
+);
+
 const ERROR_GIVE_FAILED: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_EFFECT_GIVE_FAILED,
     translation::java::COMMANDS_EFFECT_GIVE_FAILED,
@@ -267,27 +272,6 @@ impl CommandExecutor for ClearExecutor {
             }
         }
     }
-}
-
-/// Vanilla `LivingEntity.removeAllEffects`: true when the target had any effect to lose.
-fn remove_all_effects(target: &dyn EntityBase) -> bool {
-    if let Some(player) = target.get_player() {
-        return player.remove_all_effects();
-    }
-    let Some(living) = target.get_living_entity() else {
-        return false;
-    };
-    let effects: Vec<_> = living
-        .active_effects
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .copied()
-        .collect();
-    for effect in &effects {
-        living.remove_effect(effect);
-    }
-    !effects.is_empty()
 }
 
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {

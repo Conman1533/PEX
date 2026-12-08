@@ -102,10 +102,6 @@ pub trait GenerationCache: HeightLimitView + BlockAccessor {
     fn get_sea_level(&self) -> i32 {
         self.get_center_chunk().get_sea_level()
     }
-    /// The world seed, vanilla's `WorldGenLevel.getSeed()`.
-    fn seed(&self) -> u64 {
-        self.get_center_chunk().seed()
-    }
 }
 
 const AIR_BLOCK: Block = Block::AIR;
@@ -145,7 +141,6 @@ pub struct ProtoChunk {
     pub z: i32,
     pub default_block: &'static BlockState,
     biome_mixer_seed: i64,
-    seed: u64,
     pub(crate) flat_block_map: Vec<BlockStateId>,
     pub flat_biome_map: Box<[u8]>,
     pub flat_surface_height_map: [i16; CHUNK_AREA],
@@ -156,9 +151,6 @@ pub struct ProtoChunk {
     pub flat_motion_blocking_no_leaves_height_map: [i16; CHUNK_AREA],
     pub(crate) structure_starts: FxHashMap<StructureKeys, StructureInstance>,
     pub(crate) structure_references: Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)>,
-    /// The start chunk of each structure reaching into this chunk, for its saved `References`
-    /// (G7-07).
-    pub(crate) structure_reference_starts: Vec<(StructureKeys, i32, i32)>,
 
     height: u16,
     bottom_y: i8,
@@ -213,11 +205,6 @@ impl ProtoChunk {
         self.sea_level
     }
 
-    #[must_use]
-    pub const fn seed(&self) -> u64 {
-        self.seed
-    }
-
     #[cfg(test)]
     pub(crate) fn has_structure(&self, key: StructureKeys) -> bool {
         self.structure_starts.contains_key(&key)
@@ -263,7 +250,6 @@ impl ProtoChunk {
             z,
             default_block,
             biome_mixer_seed,
-            seed: generator.seed(),
             flat_block_map: Vec::new(),
             flat_biome_map: vec![
                 Biome::PLAINS.id;
@@ -280,7 +266,6 @@ impl ProtoChunk {
             flat_motion_blocking_no_leaves_height_map: default_heightmap,
             structure_starts: FxHashMap::default(),
             structure_references: Vec::new(),
-            structure_reference_starts: Vec::new(),
             height,
             bottom_y,
             generation_height,
@@ -320,10 +305,6 @@ impl ProtoChunk {
         proto_chunk
             .blending_data
             .clone_from(&chunk_data.blending_data);
-        proto_chunk.passthrough = chunk_data.passthrough.clone();
-        // Keep a saved proto-chunk's scheduled ticks, and a full chunk's when it is relit.
-        proto_chunk.block_ticks = chunk_data.block_ticks.to_vec();
-        proto_chunk.fluid_ticks = chunk_data.fluid_ticks.to_vec();
 
         // Chunks loaded from disk carry their block entities in the chunk data.
         // Keep them so the world can create the block entities when the chunk
@@ -495,18 +476,6 @@ impl ProtoChunk {
     }
 
     pub fn add_block_entity(&mut self, nbt: NbtCompound) {
-        if let Some(x) = nbt.get_int("x")
-            && let Some(y) = nbt.get_int("y")
-            && let Some(z) = nbt.get_int("z")
-            && let Some(existing) = self.pending_block_entities.iter_mut().find(|existing| {
-                existing.get_int("x") == Some(x)
-                    && existing.get_int("y") == Some(y)
-                    && existing.get_int("z") == Some(z)
-            })
-        {
-            *existing = nbt;
-            return;
-        }
         self.pending_block_entities.push(nbt);
     }
 
@@ -843,7 +812,6 @@ impl ProtoChunk {
         } else if self.flat_block_map[index] == block_state.id {
             return;
         }
-        let old_state_id = self.flat_block_map[index];
         self.flat_block_map[index] = block_state.id;
 
         let hm_index = Self::local_position_to_height_map_index(local_x, local_z);

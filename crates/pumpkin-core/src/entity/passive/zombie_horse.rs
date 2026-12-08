@@ -140,11 +140,6 @@ impl Animal for ZombieHorseEntity {
     fn can_mate(&self, _partner: &dyn EntityBase) -> bool {
         false
     }
-
-    /// Vanilla `AbstractHorse.canMate`: only horses, donkeys, llamas and camels override it.
-    fn can_mate(&self, _partner: &dyn Mob) -> bool {
-        false
-    }
 }
 
 impl Mob for ZombieHorseEntity {

@@ -5,18 +5,13 @@ use crate::{
 use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::background_event;
-use pumpkin_world::chunk::io::write_file_atomically;
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
-use serde_json::Value;
 use std::sync::Arc;
 use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 use tracing::{debug, error};
-use uuid::Uuid;
 
 /// Helper for managing player data in the server context.
 ///
@@ -24,8 +19,6 @@ use uuid::Uuid;
 /// convenience methods for player handling.
 pub struct ServerPlayerData {
     storage: Arc<PlayerDataStorage>,
-    /// Vanilla `LevelResource.PLAYER_STATS_DIR`, `players/stats` next to `players/data`.
-    stats_dir: PathBuf,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
 }
@@ -33,13 +26,8 @@ pub struct ServerPlayerData {
 impl ServerPlayerData {
     /// Creates a new `ServerPlayerData` with specified configuration.
     pub fn new(data_path: impl Into<PathBuf>, save_interval: Duration, enabled: bool) -> Self {
-        let data_path = data_path.into();
-        let stats_dir = data_path
-            .parent()
-            .map_or_else(|| PathBuf::from("stats"), |players| players.join("stats"));
         Self {
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
-            stats_dir,
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
         }
@@ -80,7 +68,6 @@ impl ServerPlayerData {
 
         if should_save && self.storage.is_save_enabled() {
             self.last_save.store(now);
-            let snapshot_at = SystemTime::now();
             // Snapshot all online players periodically across all worlds
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
@@ -90,19 +77,10 @@ impl ServerPlayerData {
                     }
                     let mut nbt = NbtCompound::new();
                     player.write_nbt(&mut nbt);
-                    let stats = (self.stats_path(&player.gameprofile.id), stats_json(player));
-                    snapshots.push((player.gameprofile.id, nbt, stats));
+                    snapshots.push((player.gameprofile.id, nbt));
                 }
             }
 
-            let snapshot_elapsed = now.elapsed();
-            let players = snapshots.len();
-            background_event::emit("player_snapshot", snapshot_at, || {
-                format!(
-                    "players={players} ms={:.2}",
-                    snapshot_elapsed.as_secs_f64() * 1000.0
-                )
-            });
             if snapshots.is_empty() {
                 return;
             }
@@ -115,23 +93,13 @@ impl ServerPlayerData {
                     if let Err(e) = storage.save_player_data(&uuid, nbt) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
-                    if let Err(e) = write_stats(&stats_path, &stats) {
-                        error!("Failed to save statistics for {uuid}: {e}");
-                    }
                 }
-                let save_elapsed = save_start.elapsed();
-                background_event::emit("player_save", save_at, || {
-                    format!(
-                        "players={players} ms={:.2}",
-                        save_elapsed.as_secs_f64() * 1000.0
-                    )
-                });
                 debug!("Periodic player data save completed");
             });
         }
     }
 
-    /// Saves the data of every given player now, for shutdown and `save-all`.
+    /// Saves all players' data immediately.
     ///
     /// This function immediately saves all online players' data to disk.
     /// Useful for server shutdown or backup operations.
@@ -151,7 +119,8 @@ impl ServerPlayerData {
             }
         }
 
-        debug!("Saved data for {saved} of {} online players", players.len());
+        debug!("Saved data for {total_players} online players");
+        Ok(())
     }
 
     /// Loads player data and applies it to a player.
@@ -170,14 +139,10 @@ impl ServerPlayerData {
         let result = self.storage.load_player_data(uuid);
 
         match result {
-            Ok((should_load, mut data)) => {
+            Ok((should_load, data)) => {
                 if !should_load {
                     // No data to load, continue with default data
                     return Ok(None);
-                }
-                // An older vanilla's save (roadmap D7-2).
-                if let Some(version) = pumpkin_world::datafix::data_version(&data) {
-                    pumpkin_world::datafix::upgrade_tree(&mut data, version);
                 }
                 Ok(Some(data))
             }
@@ -216,33 +181,15 @@ impl ServerPlayerData {
         player.write_nbt(&mut nbt);
 
         self.storage.save_player_data(&uuid, nbt)?;
-        self.save_stats(player)
+        Ok(())
     }
-}
-
-fn stats_json(player: &Player) -> Value {
-    player
-        .stats
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .to_vanilla_json()
-}
-
-/// Writes a statistics file the way vanilla's GSON pretty printer lays it out.
-pub(crate) fn write_stats(path: &Path, json: &Value) -> Result<(), PlayerDataError> {
-    let bytes = serde_json::to_vec_pretty(json).map_err(io::Error::other)?;
-    write_file_atomically(path, &bytes, false)?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod test {
     use crate::data::player_server::ServerPlayerData;
-    use crate::world::{test_player, test_world};
     use pumpkin_nbt::compound::NbtCompound;
-    use pumpkin_util::math::vector3::Vector3;
     use pumpkin_world::data::player_data::PlayerDataStorage;
-    use std::fs;
     use std::time::Duration;
     use std::time::Instant;
     use tempfile::tempdir;
@@ -347,36 +294,6 @@ mod test {
         assert!(
             Instant::now().duration_since(player_data.last_save.load()) < Duration::from_secs(1)
         );
-    }
-
-    #[tokio::test]
-    async fn save_all_players_continues_after_a_failed_save() {
-        let temp_dir = tempdir().unwrap();
-        let player_data = ServerPlayerData::new(temp_dir.path(), Duration::from_mins(5), true);
-        let world = test_world();
-        let players: Vec<_> = (0..3)
-            .map(|_| test_player(&world, Vector3::new(0.5, 64.0, 0.5)))
-            .collect();
-
-        // A directory where the first player's `.dat_old` goes makes that save fail, also for root.
-        let failing = players[0].gameprofile.id;
-        fs::write(temp_dir.path().join(format!("{failing}.dat")), b"").unwrap();
-        fs::create_dir_all(temp_dir.path().join(format!("{failing}.dat_old/blocker"))).unwrap();
-
-        player_data.save_all_players(&players);
-
-        assert!(
-            fs::read(temp_dir.path().join(format!("{failing}.dat")))
-                .unwrap()
-                .is_empty()
-        );
-        for player in &players[1..] {
-            let uuid = player.gameprofile.id;
-            assert!(
-                player_data.load_data(&uuid).unwrap().is_some(),
-                "{uuid} wasn't saved after the failed save"
-            );
-        }
     }
 
     #[tokio::test]

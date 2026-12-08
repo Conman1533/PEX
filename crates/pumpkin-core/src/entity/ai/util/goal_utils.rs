@@ -34,9 +34,6 @@ pub fn is_restricted(restrict: bool, mob: &dyn Mob, pos: &BlockPos) -> bool {
     restrict && !mob.get_mob_entity().is_in_position_target_range_pos(pos)
 }
 
-/// Nowhere the mob's navigation can settle, which for a walker means nothing
-/// solid to stand on and for a swimmer means inside a block.
-///
 /// Takes the navigation lock, so callers must not already hold it.
 #[must_use]
 pub fn is_not_stable(mob: &dyn Mob, world: &World, pos: &BlockPos) -> bool {
@@ -53,9 +50,6 @@ pub fn is_water(world: &World, pos: &BlockPos) -> bool {
         .is_some_and(|fluid| fluid.has_tag(&tag::Fluid::MINECRAFT_WATER))
 }
 
-/// Vanilla reads the walking path type here whatever the mob's navigation, so an air block
-/// next to water counts as a water border.
-///
 /// Takes the navigation lock, so callers must not already hold it.
 #[must_use]
 pub fn has_malus(mob: &dyn Mob, context: &mut PathfindingContext, pos: &BlockPos) -> bool {
@@ -101,7 +95,7 @@ pub fn nearby_same_type(mob: &dyn Mob) -> Vec<std::sync::Arc<dyn crate::entity::
             let other_entity = other.get_entity();
             other_entity.entity_id != entity.entity_id
                 && other_entity.entity_type == entity.entity_type
-                && EntityPredicate::ExceptSpectator.test(other.as_ref())
+                && EntityPredicate::ExceptSpectator.test(other_entity)
         })
         .collect()
 }

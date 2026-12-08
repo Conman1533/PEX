@@ -21,7 +21,7 @@ use player::Player;
 use projectile_deflection::ProjectileDeflection;
 use pumpkin_data::BlockState;
 use pumpkin_data::biome::Biome;
-use pumpkin_data::block_sound::BlockSoundType;
+use pumpkin_data::block_properties::blocks_movement;
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::{EntityAttachments, EntityStatus};
@@ -39,7 +39,7 @@ use pumpkin_data::{
     sound::{Sound, SoundCategory},
 };
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-use pumpkin_protocol::bedrock::client::CAddActor;
+use pumpkin_protocol::bedrock::client::{CAddActor, CSetActorMotion};
 use pumpkin_protocol::codec::var_long::VarLong;
 use pumpkin_protocol::{
     PositionFlag,
@@ -50,8 +50,8 @@ use pumpkin_protocol::{
     codec::var_int::VarInt,
     codec::var_ulong::VarULong,
     java::client::play::{
-        CEntityPositionSync, CSetEntityMetadata, CSetPassengers, CSpawnEntity, Metadata,
-        MetadataSerializer,
+        CEntityPositionSync, CEntityVelocity, CPlayerPosition, CSetEntityMetadata, CSetPassengers,
+        CSpawnEntity, Metadata, MetadataSerializer,
     },
 };
 use pumpkin_util::math::vector3::Axis;
@@ -66,7 +66,7 @@ use pumpkin_util::math::{
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::hover::HoverEvent;
 use pumpkin_util::version::JavaMinecraftVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     Arc, Weak,
     atomic::{
@@ -108,7 +108,6 @@ pub mod spawn_util;
 pub mod synched_entity_data;
 pub mod tnt;
 pub mod r#type;
-pub mod util;
 pub mod vehicle;
 pub mod velocity_transfer;
 pub mod weak_slot;
@@ -252,124 +251,6 @@ pub const fn entity_type_to_bedrock_identifier(entity_type: &EntityType) -> &'st
     } else {
         entity_type.resource_name
     }
-}
-
-/// Maps Java entity types to Bedrock runtime entity identifiers where the naming differs.
-#[must_use]
-pub const fn entity_type_to_bedrock_identifier(entity_type: &EntityType) -> &'static str {
-    if entity_type.id == EntityType::EXPERIENCE_ORB.id {
-        "minecraft:xp_orb"
-    } else if entity_type.id == EntityType::FISHING_BOBBER.id {
-        "minecraft:fishing_hook"
-    } else if entity_type.id == EntityType::EVOKER_FANGS.id {
-        "minecraft:evocation_fang"
-    } else if entity_type.id == EntityType::TRIDENT.id {
-        "minecraft:thrown_trident"
-    } else if entity_type.id == EntityType::FIREWORK_ROCKET.id {
-        "minecraft:fireworks_rocket"
-    } else if entity_type.id == EntityType::EYE_OF_ENDER.id {
-        "minecraft:eye_of_ender_signal"
-    } else if entity_type.id == EntityType::ZOMBIE_VILLAGER.id {
-        "minecraft:zombie_villager_v2"
-    } else {
-        entity_type.resource_name
-    }
-}
-
-/// Vanilla `Entity.MovementEmission`: what walking emits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MovementEmission {
-    None,
-    Events,
-    All,
-}
-
-impl MovementEmission {
-    #[must_use]
-    pub const fn emits_sounds(self) -> bool {
-        matches!(self, Self::All)
-    }
-
-    #[must_use]
-    pub const fn emits_events(self) -> bool {
-        matches!(self, Self::Events | Self::All)
-    }
-}
-
-/// Vanilla `Entity.collideWithShapes`: `movement` resolved one axis at a time, vertical first,
-/// then the longer horizontal one, each against `bounding_box` moved by the axes before it.
-fn collide_with_boxes(
-    movement: Vector3<f64>,
-    bounding_box: BoundingBox,
-    colliders: &[BoundingBox],
-) -> Vector3<f64> {
-    let order = if movement.x.abs() < movement.z.abs() {
-        [Axis::Y, Axis::Z, Axis::X]
-    } else {
-        [Axis::Y, Axis::X, Axis::Z]
-    };
-    let mut resolved = Vector3::new(0.0, 0.0, 0.0);
-    for axis in order {
-        let along = movement.get_axis(axis);
-        if along == 0.0 {
-            continue;
-        }
-        let moved = bounding_box.shift(resolved);
-        let mut axis_movement = Vector3::new(0.0, 0.0, 0.0);
-        axis_movement.set_axis(axis, along);
-        let time = colliders.iter().fold(1.0, |max_time, collider| {
-            moved
-                .calculate_collision_time(collider, axis_movement, axis, max_time)
-                .unwrap_or(max_time)
-        });
-        resolved.set_axis(axis, along * time);
-    }
-    resolved
-}
-
-/// Keeps the `saddle` equipment slot of a saved mob in step with whether it is saddled:
-/// vanilla 26.3 saves the saddle there, not as a flag.
-pub fn write_saddle_equipment(nbt: &mut NbtCompound, saddled: bool) {
-    let mut equipment = nbt.get_compound("equipment").cloned().unwrap_or_default();
-    if saddled == equipment.has("saddle") {
-        return;
-    }
-    if saddled {
-        let mut saddle = NbtCompound::new();
-        saddle.put_string("id", "minecraft:saddle".to_string());
-        saddle.put_int("count", 1);
-        equipment.put_compound("saddle", saddle);
-    } else {
-        equipment.child_tags.remove("saddle");
-    }
-    if equipment.child_tags.is_empty() {
-        nbt.child_tags.remove("equipment");
-    } else {
-        nbt.put_compound("equipment", equipment);
-    }
-}
-
-/// Whether a saved mob is saddled: a `saddle` equipment item, or the old `Saddle` flag.
-#[must_use]
-pub fn saved_saddle(nbt: &NbtCompound) -> Option<bool> {
-    if nbt
-        .get_compound("equipment")
-        .is_some_and(|equipment| equipment.has("saddle"))
-    {
-        return Some(true);
-    }
-    nbt.get_bool("Saddle")
-}
-
-/// Vanilla `Entity.playStepSound`: the block's step sound at 0.15 of its volume.
-#[must_use]
-pub fn block_step_sound(block: &Block, state: &BlockState) -> (Sound, f32, f32) {
-    let sound_type = BlockSoundType::of(block.id, state.id);
-    (
-        sound_type.step_sound,
-        sound_type.volume * 0.15,
-        sound_type.pitch,
-    )
 }
 
 pub trait EntityBase: Send + Sync + std::any::Any {
@@ -1346,6 +1227,18 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn set_paddle_state(&self, _left: bool, _right: bool) {}
 
+    fn is_in_love(&self) -> bool {
+        false
+    }
+
+    fn is_breeding_ready(&self) -> bool {
+        false
+    }
+
+    fn reset_love(&self) {}
+
+    fn set_breeding_cooldown(&self, _ticks: i32) {}
+
     fn is_panicking(&self) -> bool {
         false
     }
@@ -1723,12 +1616,6 @@ pub struct Entity {
     pub chunk_pos: AtomicCell<Vector2<i32>>,
     /// Indicates whether the entity is sneaking
     pub sneaking: AtomicBool,
-    /// `Entity.moveDist` and `Entity.nextStep`: walked distance and when the next step falls.
-    pub move_dist: AtomicCell<f32>,
-    pub next_step: AtomicCell<f32>,
-    /// `Entity.crystalSoundIntensity` and `lastCrystalSoundPlayTick`: amethyst chimes.
-    crystal_sound_intensity: AtomicCell<f32>,
-    last_crystal_sound_play_tick: AtomicI32,
     /// Indicates whether the entity is sprinting
     pub sprinting: AtomicBool,
     /// Indicates whether the entity is swimming
@@ -1745,7 +1632,6 @@ pub struct Entity {
     pub velocity: AtomicCell<Vector3<f64>>,
     /// Tracks a horizontal collision
     pub horizontal_collision: AtomicBool,
-    /// Vanilla `verticalCollision`: the last move was cut short on the Y axis.
     pub vertical_collision: AtomicBool,
     /// Indicates whether the entity is on the ground (may not always be accurate).
     pub on_ground: AtomicBool,
@@ -1782,11 +1668,7 @@ pub struct Entity {
     // Whether the entity is immune to fire (to disable visual fire and fire damage)
     pub fire_immune: AtomicBool,
     pub fire_ticks: AtomicI32,
-    /// Vanilla `hasVisualFire`: fire shown without burning, set by commands or saved data and
-    /// saved as `HasVisualFire`.
     pub has_visual_fire: AtomicBool,
-    /// The shared `OnFire` flag clients see: burning, or [`Self::has_visual_fire`].
-    pub on_fire_flag: AtomicBool,
     /// The number of ticks the entity has been frozen (in powder snow)
     /// Max is 140 ticks (7 seconds). Increases by 1/tick in powder snow, decreases by 2/tick outside.
     pub frozen_ticks: AtomicI32,
@@ -1838,7 +1720,7 @@ pub struct Entity {
     pub has_no_gravity: AtomicBool,
     /// Scoreboard tags attached to this entity, managed with `/tag`.
     /// Vanilla allows at most [`MAX_SCOREBOARD_TAGS`] tags per entity.
-    pub scoreboard_tags: std::sync::Mutex<indexmap::IndexSet<String>>,
+    pub scoreboard_tags: std::sync::Mutex<HashSet<String>>,
     /// The data send in the Entity Spawn packet
     pub data: AtomicI32,
     /// Stores entity boolean flags (on fire, sneaking, invisible, glowing, etc.)
@@ -1877,13 +1759,6 @@ pub struct Entity {
     pub last_sent_velocity: AtomicCell<Vector3<f64>>,
     /// Persistent custom data container for plugins
     pub custom_data: std::sync::Mutex<NbtCompound>,
-    /// The saved keys PEX doesn't write, from the NBT this entity was loaded from (D7-1).
-    kept_nbt: std::sync::Mutex<Option<Box<NbtCompound>>>,
-    /// Loaded from a saved chunk or summoned with NBT, so spawn-time setup such as default
-    /// equipment is skipped.
-    pub loaded_from_save: AtomicBool,
-    /// The section this entity is filed under in its world's entity section storage.
-    pub entity_section: std::sync::Mutex<Option<Vector3<i32>>>,
 }
 
 /// Entity bounds that keep the world's spatial queries current when written.
@@ -2076,10 +1951,6 @@ impl Entity {
                 get_section_cord(floor_z),
             )),
             sneaking: AtomicBool::new(false),
-            move_dist: AtomicCell::new(0.0),
-            next_step: AtomicCell::new(1.0),
-            crystal_sound_intensity: AtomicCell::new(0.0),
-            last_crystal_sound_play_tick: AtomicI32::new(0),
             swimming: AtomicBool::new(false),
             invisible: AtomicBool::new(false),
             glowing: AtomicBool::new(false),
@@ -2102,17 +1973,11 @@ impl Entity {
             damage_immunities: std::sync::Mutex::new(Vec::new()),
             data: AtomicI32::new(0),
             flags: std::sync::atomic::AtomicI8::new(0),
-            bedrock_flags: std::sync::atomic::AtomicI64::new(
-                (1i64 << entity_data_flag::HAS_GRAVITY)
-                    | (1i64 << entity_data_flag::CLIMB)
-                    | (1i64 << entity_data_flag::HAS_COLLISION)
-                    | (1i64 << entity_data_flag::BREATHING),
-            ),
+            bedrock_flags: std::sync::atomic::AtomicI64::new(0),
             bedrock_flags_two: std::sync::atomic::AtomicI64::new(0),
             fire_immune: AtomicBool::new(false),
             fire_ticks: AtomicI32::new(-1),
             has_visual_fire: AtomicBool::new(false),
-            on_fire_flag: AtomicBool::new(false),
             frozen_ticks: AtomicI32::new(0),
             is_in_powder_snow: AtomicBool::new(false),
             was_in_powder_snow: AtomicBool::new(false),
@@ -2144,7 +2009,7 @@ impl Entity {
             silent: AtomicBool::new(false),
             air_supply: AtomicI32::new(breath::MAX_AIR),
             has_no_gravity: AtomicBool::new(false),
-            scoreboard_tags: std::sync::Mutex::new(indexmap::IndexSet::new()),
+            scoreboard_tags: std::sync::Mutex::new(HashSet::new()),
             no_physics: AtomicBool::new(false),
             first_tick: AtomicBool::new(true),
             synched_data: synched_entity_data::SynchedEntityData::new(),
@@ -2160,10 +2025,16 @@ impl Entity {
             last_sent_pos: AtomicCell::new(position),
             last_sent_velocity: AtomicCell::new(Vector3::default()),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
-            kept_nbt: std::sync::Mutex::new(None),
-            loaded_from_save: AtomicBool::new(false),
-            entity_section: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn add_velocity(&self, velocity: Vector3<f64>) {
+        self.set_velocity(self.velocity.load() + velocity);
+    }
+
+    pub fn set_velocity(&self, velocity: Vector3<f64>) {
+        self.velocity.store(velocity);
+        self.send_velocity();
     }
 
     /// Updates the world reference for this entity.
@@ -2357,7 +2228,7 @@ impl Entity {
         self.scoreboard_tags
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shift_remove(tag)
+            .remove(tag)
     }
 
     /// Sets a custom name for the entity, typically used with nametags
@@ -2627,7 +2498,6 @@ impl Entity {
 
     /// Block collisions, then stepping up onto what was hit.
     #[expect(clippy::float_cmp)]
-    #[expect(clippy::too_many_lines)]
     fn adjust_movement_for_collisions(
         &self,
         movement: Vector3<f64>,
@@ -3012,18 +2882,8 @@ impl Entity {
 
             z = (rand::random::<f64>() - rand::random::<f64>()) * 0.01;
         }
-        let (mut colliders, _) = self.world.load().get_block_collisions(step_area, caller);
-        colliders.extend(self.entity_collisions(caller, step_area));
 
-        let skip = collided.y as f32;
-        let mut heights: Vec<f32> = colliders
-            .iter()
-            .flat_map(|collider| [collider.min.y, collider.max.y])
-            .map(|y| (y - grounded.min.y) as f32)
-            .filter(|height| *height >= 0.0 && *height != skip && *height <= max_up_step)
-            .collect();
-        heights.sort_by(f32::total_cmp);
-        heights.dedup();
+        let var8 = Vector3::new(x, 0.0, z).normalize() * strength;
 
         let velocity = self.velocity.load();
         let target = Vector3::new(
@@ -3492,7 +3352,7 @@ impl Entity {
 
     // Entity.updateVelocity in yarn
 
-    pub(crate) fn update_velocity_from_input(&self, movement_input: Vector3<f64>, speed: f64) {
+    fn update_velocity_from_input(&self, movement_input: Vector3<f64>, speed: f64) {
         let final_input = self.movement_input_to_velocity(movement_input, speed);
 
         self.velocity.store(self.velocity.load() + final_input);
@@ -3604,7 +3464,6 @@ impl Entity {
             self.velocity.store(Vector3::default());
         }
 
-        let was_on_ground = self.on_ground.load(Ordering::SeqCst);
         let final_move = self.adjust_movement_for_collisions(motion, caller);
 
         self.move_pos(final_move);
@@ -3915,12 +3774,7 @@ impl Entity {
     }
 
     fn tick_portal(&self, caller: &dyn EntityBase) {
-        // A player still loading into the dimension it came to stands in the exit portal, and
-        // its movement isn't taken yet, so nothing refreshes the cooldown. Counting down then
-        // sends it straight back as soon as it has loaded, whenever the new chunks take longer
-        // than the cooldown to reach it. The client-load timeout still bounds the wait.
-        let still_arriving = caller.get_player().is_some_and(|p| !p.has_client_loaded());
-        if !still_arriving && self.portal_cooldown.load(Ordering::Relaxed) > 0 {
+        if self.portal_cooldown.load(Ordering::Relaxed) > 0 {
             self.portal_cooldown.fetch_sub(1, Ordering::Relaxed);
         }
         let Ok(mut manager_guard) = self.portal_manager.try_lock() else {
@@ -4291,24 +4145,6 @@ impl Entity {
         )
     }
 
-    /// Vanilla `Entity.getRandomX`.
-    #[must_use]
-    pub fn get_random_x(&self, scale: f64) -> f64 {
-        self.pos.load().x + f64::from(self.width()) * (2.0 * rand::random::<f64>() - 1.0) * scale
-    }
-
-    /// Vanilla `Entity.getRandomY`.
-    #[must_use]
-    pub fn get_random_y(&self) -> f64 {
-        self.pos.load().y + f64::from(self.height()) * rand::random::<f64>()
-    }
-
-    /// Vanilla `Entity.getRandomZ`.
-    #[must_use]
-    pub fn get_random_z(&self, scale: f64) -> f64 {
-        self.pos.load().z + f64::from(self.width()) * (2.0 * rand::random::<f64>() - 1.0) * scale
-    }
-
     pub fn width(&self) -> f32 {
         self.entity_dimension.load().width
     }
@@ -4322,317 +4158,6 @@ impl Entity {
         self.sneaking.store(sneaking, Relaxed);
         self.set_flag(Flag::Sneaking, sneaking);
     }
-    /// Vanilla `getMovementEmission`: flying or sneaking players are quiet, mobs choose.
-    fn movement_emission(&self, caller: &dyn EntityBase, on_ground: bool) -> MovementEmission {
-        let Some(player) = caller.get_player() else {
-            return caller
-                .get_mob()
-                .map_or(MovementEmission::All, mob::Mob::movement_emission);
-        };
-        let flying = player
-            .abilities
-            .lock()
-            .is_ok_and(|abilities| abilities.flying);
-        if flying || (on_ground && self.is_sneaking()) {
-            MovementEmission::None
-        } else {
-            MovementEmission::All
-        }
-    }
-
-    /// Vanilla `Entity.applyMovementEmissionAndPlaySound`: every step's worth of walking
-    /// (horizontal distance x 0.6, or total distance while climbing) plays a step sound and
-    /// emits a `step` vibration with the block walked on, or swims in water.
-    #[expect(clippy::too_many_lines)]
-    pub fn emit_movement_events(&self, caller: &dyn EntityBase, movement: Vector3<f64>) {
-        if self.vehicle.lock().is_ok_and(|vehicle| vehicle.is_some()) {
-            return;
-        }
-        let on_ground = self.on_ground.load(Ordering::Relaxed);
-        let emission = self.movement_emission(caller, on_ground);
-        if emission == MovementEmission::None {
-            return;
-        }
-        let world = self.world.load_full();
-        let supporting_pos = self.get_supporting_block_pos();
-        let supporting = supporting_pos.unwrap_or_else(|| self.block_pos.load().down());
-        let (block, state) = world.get_block_and_state(&supporting);
-        let climbable = |block: &Block| {
-            block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_CLIMBABLE)
-                || block.id == pumpkin_data::BlockId::POWDER_SNOW
-        };
-        let moved = if climbable(block) {
-            movement.length() as f32 * 0.6
-        } else {
-            movement.x.hypot(movement.z) as f32 * 0.6
-        };
-        let move_dist = self.move_dist.load() + moved;
-        self.move_dist.store(move_dist);
-        if move_dist <= self.next_step.load() {
-            return;
-        }
-        let source = crate::world::vibration::entity_handle(&world, caller);
-        if state.is_air() {
-            if !on_ground
-                && matches!(
-                    self.entity_type.id,
-                    id if id == EntityType::ALLAY.id
-                        || id == EntityType::BEE.id
-                        || id == EntityType::BAT.id
-                        || id == EntityType::PARROT.id
-                        || id == EntityType::CHICKEN.id
-                        || id == EntityType::PHANTOM.id
-                        || id == EntityType::VEX.id
-                        || id == EntityType::ENDER_DRAGON.id
-                )
-            {
-                self.next_step.store(move_dist.floor() + 1.0);
-                world.game_event(
-                    pumpkin_data::game_event::GameEvent::Flap,
-                    self.pos.load(),
-                    crate::world::vibration::GameEventContext::of(source, None),
-                );
-            }
-            return;
-        }
-        // Vanilla `getOnPosLegacy`: sounds come from the block 0.2 below the feet, unless the
-        // supporting block is a fence, wall or gate.
-        let pos = self.pos.load();
-        let effect_pos = match supporting_pos {
-            Some(supporting_pos)
-                if !block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_FENCES)
-                    && !block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_WALLS)
-                    && !block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_FENCE_GATES) =>
-            {
-                BlockPos::new(
-                    supporting_pos.0.x,
-                    (pos.y - 0.2).floor() as i32,
-                    supporting_pos.0.z,
-                )
-            }
-            Some(supporting_pos) => supporting_pos,
-            None => BlockPos::new(
-                pos.x.floor() as i32,
-                (pos.y - 0.2).floor() as i32,
-                pos.z.floor() as i32,
-            ),
-        };
-        let only_effect = effect_pos == supporting;
-        let (effect_block, effect_state) = if only_effect {
-            (block, state)
-        } else {
-            world.get_block_and_state(&effect_pos)
-        };
-        let sneaking_still = self.is_sneaking() && movement.y == 0.0;
-        let swimming = self.is_swimming();
-        let steps_on = |block: &Block, state: &BlockState| {
-            !state.is_air() && !swimming && (on_ground || climbable(block) || sneaking_still)
-        };
-        let motion = if caller.get_player().is_some() {
-            movement
-        } else {
-            self.velocity.load()
-        };
-        let mut stepped = false;
-        if steps_on(effect_block, effect_state) {
-            stepped = true;
-            if emission.emits_sounds() {
-                self.walking_step_sound(
-                    caller,
-                    &world,
-                    &effect_pos,
-                    effect_block,
-                    effect_state,
-                    motion,
-                );
-            }
-            if only_effect {
-                world.game_event(
-                    pumpkin_data::game_event::GameEvent::Step,
-                    pos,
-                    crate::world::vibration::GameEventContext::of(
-                        source.clone(),
-                        Some(effect_state.id),
-                    ),
-                );
-            }
-        }
-        if !only_effect && steps_on(block, state) {
-            stepped = true;
-            if emission.emits_events() {
-                world.game_event(
-                    pumpkin_data::game_event::GameEvent::Step,
-                    pos,
-                    crate::world::vibration::GameEventContext::of(source.clone(), Some(state.id)),
-                );
-            }
-        }
-        if stepped {
-            self.next_step.store(move_dist.floor() + 1.0);
-        } else if self.touching_water.load(Ordering::SeqCst) {
-            self.next_step.store(move_dist.floor() + 1.0);
-            if emission.emits_sounds() {
-                self.water_swim_sound(caller, motion);
-            }
-            if emission.emits_events() {
-                world.game_event(
-                    pumpkin_data::game_event::GameEvent::Swim,
-                    pos,
-                    crate::world::vibration::GameEventContext::of(source, None),
-                );
-            }
-        }
-    }
-
-    /// Vanilla `Entity.walkingStepSound`: the step itself, then an amethyst chime at most once
-    /// a second on crystal blocks.
-    fn walking_step_sound(
-        &self,
-        caller: &dyn EntityBase,
-        world: &World,
-        pos: &BlockPos,
-        block: &'static Block,
-        state: &'static BlockState,
-        motion: Vector3<f64>,
-    ) {
-        if caller.get_player().is_some() {
-            self.player_step_sound(caller, world, pos, block, state, motion);
-        } else {
-            let step = caller.get_mob().map_or_else(
-                || Some(block_step_sound(block, state)),
-                |mob| mob.step_sound_on(world, pos, block, state),
-            );
-            if let Some((sound, volume, pitch)) = step {
-                self.play_movement_sound(caller, sound, volume, pitch);
-            }
-        }
-        let tick = self.tick_count.load(Ordering::Relaxed);
-        let last = self.last_crystal_sound_play_tick.load(Ordering::Relaxed);
-        if block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_CRYSTAL_SOUND_BLOCKS)
-            && tick >= last + 20
-        {
-            let decay = 0.997f64.powi(tick - last) as f32;
-            let intensity = (self.crystal_sound_intensity.load() * decay + 0.07).min(1.0);
-            self.crystal_sound_intensity.store(intensity);
-            let pitch = 0.5 + intensity * rand::random::<f32>() * 1.2;
-            let volume = 0.1 + intensity * 1.2;
-            self.play_movement_sound(caller, Sound::BlockAmethystBlockChime, volume, pitch);
-            self.last_crystal_sound_play_tick
-                .store(tick, Ordering::Relaxed);
-        }
-    }
-
-    /// Vanilla `Player.playStepSound`: swimming plus a muffled step in water, carpets and
-    /// snow layers above the block instead of it, and both for combination blocks.
-    fn player_step_sound(
-        &self,
-        caller: &dyn EntityBase,
-        world: &World,
-        pos: &BlockPos,
-        block: &'static Block,
-        state: &'static BlockState,
-        motion: Vector3<f64>,
-    ) {
-        let muffled = |block: &Block, state: &BlockState| {
-            let sound_type = BlockSoundType::of(block.id, state.id);
-            self.play_movement_sound(
-                caller,
-                sound_type.step_sound,
-                sound_type.volume * 0.05,
-                sound_type.pitch * 0.8,
-            );
-        };
-        if self.is_in_water() {
-            self.water_swim_sound(caller, motion);
-            muffled(block, state);
-            return;
-        }
-        let (above_block, above_state) = world.get_block_and_state(&pos.up());
-        let combination =
-            above_block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_COMBINATION_STEP_SOUND_BLOCKS);
-        let (sound, volume, pitch) = if combination
-            || above_block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_INSIDE_STEP_SOUND_BLOCKS)
-        {
-            block_step_sound(above_block, above_state)
-        } else {
-            block_step_sound(block, state)
-        };
-        self.play_movement_sound(caller, sound, volume, pitch);
-        if combination {
-            muffled(block, state);
-        }
-    }
-
-    /// The sound of vanilla `Entity.doWaterSplashEffect`: louder the faster the entity falls in,
-    /// with a high-speed variant past a quarter volume. Spectators and experience orbs are quiet.
-    fn water_splash_sound(&self, caller: &dyn EntityBase) {
-        if self.entity_type.id == EntityType::EXPERIENCE_ORB.id {
-            return;
-        }
-        let player = caller.get_player();
-        if player.is_some_and(|player| player.gamemode.load() == pumpkin_util::GameMode::Spectator)
-        {
-            return;
-        }
-        let motion = self.velocity.load();
-        let speed = ((motion.x * motion.x * 0.2 + motion.y * motion.y + motion.z * motion.z * 0.2)
-            .sqrt() as f32
-            * 0.2)
-            .min(1.0);
-        let high_speed = speed >= 0.25;
-        let sound = match (player.is_some(), high_speed) {
-            (true, true) => Sound::EntityPlayerSplashHighSpeed,
-            (true, false) => Sound::EntityPlayerSplash,
-            (false, true) => Sound::EntityGenericSplash,
-            (false, false) => caller
-                .get_mob()
-                .map_or(Sound::EntityGenericSplash, mob::Mob::swim_splash_sound),
-        };
-        let pitch = 1.0 + (rand::random::<f32>() - rand::random::<f32>()) * 0.4;
-        self.play_movement_sound(caller, sound, speed, pitch);
-    }
-
-    /// Vanilla `Entity.waterSwimSound`: louder the faster the entity moves.
-    fn water_swim_sound(&self, caller: &dyn EntityBase, motion: Vector3<f64>) {
-        let speed = ((motion.x * motion.x * 0.2 + motion.y * motion.y + motion.z * motion.z * 0.2)
-            .sqrt() as f32
-            * 0.35)
-            .min(1.0);
-        let sound = if caller.get_player().is_some() {
-            Sound::EntityPlayerSwim
-        } else {
-            caller
-                .get_mob()
-                .map_or(Sound::EntityGenericSwim, mob::Mob::swim_sound)
-        };
-        let pitch = 1.0 + (rand::random::<f32>() - rand::random::<f32>()) * 0.4;
-        self.play_movement_sound(caller, sound, speed, pitch);
-    }
-
-    /// Vanilla `Entity.playSound`, skipped for silent entities, and `Player.playSound`, which
-    /// leaves the player out because their own client plays it.
-    fn play_movement_sound(&self, caller: &dyn EntityBase, sound: Sound, volume: f32, pitch: f32) {
-        let world = self.world.load();
-        let pos = self.pos.load();
-        if let Some(player) = caller.get_player() {
-            world.play_sound_raw_expect(
-                player,
-                sound as u16,
-                SoundCategory::Players,
-                &pos,
-                volume,
-                pitch,
-            );
-        } else if !self.is_silent() {
-            let category = caller
-                .get_living_entity()
-                .map_or(SoundCategory::Neutral, |living| {
-                    living.sound_category(false)
-                });
-            world.play_sound_fine(sound, category, &pos, volume, pitch);
-        }
-    }
-
     pub fn is_sneaking(&self) -> bool {
         self.sneaking.load(Ordering::Relaxed)
     }
@@ -4737,16 +4262,7 @@ impl Entity {
             }
             self.swimming.store(event.is_swimming, Relaxed);
             self.set_flag(Flag::Swimming, event.is_swimming);
-            self.update_bedrock_crawling();
         }
-    }
-
-    /// Bedrock shows crawling with its own actor flag, where Java only has the swimming pose:
-    /// vanilla `isVisuallyCrawling` is that pose without the swimming flag.
-    fn update_bedrock_crawling(&self) {
-        let crawling =
-            self.pose.load() == EntityPose::Swimming && !self.swimming.load(Ordering::Relaxed);
-        self.set_bedrock_flag(entity_data_flag::CRAWLING, crawling);
     }
 
     /// Sets whether the entity is invisible and sends updated metadata.
@@ -4778,9 +4294,9 @@ impl Entity {
 
     /// Sets whether the entity is on fire for visual and damage purposes. This is separate from `fire_ticks` which tracks the damage aspect of being on fire.
     pub fn set_on_fire(&self, on_fire: bool) {
-        let shown = on_fire || self.has_visual_fire.load(Ordering::Relaxed);
-        if self.on_fire_flag.swap(shown, Ordering::Relaxed) != shown {
-            self.set_flag(Flag::OnFire, shown);
+        if self.has_visual_fire.load(Ordering::Relaxed) != on_fire {
+            self.has_visual_fire.store(on_fire, Ordering::Relaxed);
+            self.set_flag(Flag::OnFire, on_fire);
         }
     }
 
@@ -5170,24 +4686,7 @@ impl Entity {
         self.synched_data.clear_dirty();
     }
 
-    /// Sets the pose, resizing the entity to the pose table when it changes.
     pub fn set_pose(&self, pose: EntityPose) {
-        self.set_pose_inner(pose, true);
-    }
-
-    /// Vanilla `Entity.setPose` shape: sync the pose without recalculating dimensions.
-    ///
-    /// Vanilla refreshes dimensions in a separate `refreshDimensions` call, and
-    /// `LivingEntity.getDimensions` only swaps boxes for `Sleeping` — so a mob whose pose is
-    /// cosmetic (the feline crouch) keeps its species dimensions instead of the player-sized
-    /// pose table.
-    pub fn set_pose_keep_dimensions(&self, pose: EntityPose) {
-        self.set_pose_inner(pose, false);
-    }
-
-    /// Shared body of the two pose setters; `refresh_dimensions` decides whether the bounding
-    /// box and stored dimensions follow the pose table.
-    fn set_pose_inner(&self, pose: EntityPose, refresh_dimensions: bool) {
         if self.pose.load() == pose {
             return;
         }
@@ -5211,7 +4710,6 @@ impl Entity {
         self.refresh_dimensions_into(&mut bedrock_meta);
         self.set_synced_data(tracked_data::entity::DATA_POSE, VarInt(pose));
         self.send_bedrock_actor_data(&bedrock_meta);
-        self.update_bedrock_crawling();
     }
 
     /// Vanilla `getDefaultDimensions` changed, e.g. a baby growing up.
@@ -5524,12 +5022,12 @@ impl Entity {
         let world = self.world.load();
 
         for pos in BlockPos::iterate(min, max) {
-            let state = world.get_block_state(&pos);
+            let (block, state) = world.get_block_and_state(&pos);
             if state.is_air() {
                 continue;
             }
 
-            if state.is_suffocating() {
+            if blocks_movement(state, block.id) && state.is_full_cube() {
                 return true;
             }
         }
@@ -5539,56 +5037,6 @@ impl Entity {
 
     pub const LEASH_SNAP_DISTANCE: f64 = 12.0;
     pub const LEASH_ELASTIC_DISTANCE: f64 = 6.0;
-    /// Vanilla `Leashable.restoreLeashFromSave` only retries until the entity's `tickCount` passes
-    /// this, then drops a lead and forgets the leash.
-    pub const LEASH_RESTORE_TIMEOUT_TICKS: i32 = 100;
-
-    /// Reattaches a leash read from NBT once its holder is loaded. Vanilla resolves the stored
-    /// `leash` tag while reading the entity; Pumpkin defers it to the mob's first tick because the
-    /// holder (a fence knot or another entity) may not be in the world when the NBT is read.
-    pub fn try_restore_leash(&self) {
-        let pending = *self
-            .pending_leash
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(pending) = pending else {
-            return;
-        };
-
-        let world = self.world.load();
-        let holder: Option<Arc<dyn EntityBase>> = match pending {
-            // Vanilla `Leashable.restoreLeashFromSave`: knots aren't saved, so the mob makes its
-            // own (`LeashFenceKnotEntity.getOrCreateKnot`).
-            LeashRef::Knot(pos) => Some(
-                crate::entity::decoration::leash_knot::LeashKnotEntity::find_or_spawn_knot(
-                    &world, pos,
-                ),
-            ),
-            LeashRef::Entity(uuid) => world.get_entity_by_uuid(uuid).or_else(|| {
-                world
-                    .get_player_by_uuid(uuid)
-                    .map(|p| p as Arc<dyn EntityBase>)
-            }),
-        };
-
-        let Some(holder) = holder else {
-            // Vanilla `Leashable.restoreLeashFromSave`: if the holder never loads, drop a lead and
-            // forget the leash once the entity has ticked past the timeout.
-            if self.pending_leash_ticks.fetch_add(1, Relaxed) >= Self::LEASH_RESTORE_TIMEOUT_TICKS {
-                self.pending_leash_ticks.store(0, Relaxed);
-                *self
-                    .pending_leash
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                let lead_item = ItemStack::new(1, &pumpkin_data::item::Item::LEAD);
-                world.drop_stack(&self.block_pos.load(), lead_item);
-            }
-            return;
-        };
-
-        self.pending_leash_ticks.store(0, Relaxed);
-        self.leash_to(holder);
-    }
 
     #[expect(
         clippy::needless_pass_by_value,
@@ -5770,8 +5218,6 @@ impl Entity {
             &je_packet,
             &be_packet,
         );
-        self.send_bedrock_actor_data(&bedrock_meta);
-        self.set_bedrock_flag(entity_data_flag::LEASHED, holder_id >= 0);
     }
 
     /// Removes the leash unless plugins cancel, returning whether this call removed it.
@@ -6367,25 +5813,6 @@ impl Entity {
         world.spawn_entity(Arc::new(item_entity));
     }
 
-    /// Vanilla `Leashable.dropLeash(true)`: release the holder and drop a lead item.
-    fn drop_leash_with_item(&self) {
-        // `unleash` fires a cancellable `EntityUnleashEvent` and leaves the holder in place when a
-        // plugin cancels it, and it is a no-op when there is no leash. Only refund a lead when a
-        // leash was present and actually released, otherwise every tick would drop another one.
-        if !self.is_leashed() {
-            return;
-        }
-        self.unleash();
-        if self.is_leashed() {
-            return;
-        }
-        let lead_item =
-            pumpkin_data::item_stack::ItemStack::new(1, &pumpkin_data::item::Item::LEAD);
-        self.world
-            .load()
-            .drop_stack(&self.block_pos.load(), lead_item);
-    }
-
     pub fn has_passengers(&self) -> bool {
         !self
             .passengers
@@ -6408,29 +5835,6 @@ impl Entity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|v| v.strong_count() > 0)
-    }
-
-    /// Vanilla `isPassengerOfSameVehicle`.
-    pub fn is_passenger_of_same_vehicle(&self, other: &Self) -> bool {
-        self.root_vehicle_id() == other.root_vehicle_id()
-    }
-
-    /// boxes of entities `caller` can't move through
-    fn entity_collisions(&self, caller: &dyn EntityBase, area: BoundingBox) -> Vec<BoundingBox> {
-        if !caller.has_entity_collisions() {
-            return Vec::new();
-        }
-        self.world
-            .load()
-            .get_all_at_box(&area.expand_all(1.0E-7))
-            .into_iter()
-            .filter(|other| {
-                other.get_entity().entity_id != self.entity_id
-                    && !other.is_spectator()
-                    && caller.can_collide_with(other.as_ref())
-            })
-            .map(|other| other.get_entity().bounding_box.load())
-            .collect()
     }
 
     pub fn get_vehicle(&self) -> Option<Arc<dyn EntityBase>> {
@@ -6859,23 +6263,27 @@ impl Entity {
             let vehicle_box = self.bounding_box.load();
             let passenger_entity = passenger.get_entity();
 
-            // Block movement packets BEFORE sending CSetPassengers. This prevents a race
-            // condition where the client receives the dismount packet, sends stale position
-            // packets from the old riding position, and the server processes them before the
-            // teleport arrives. The placeholder is never sent; the dismount teleport below
-            // replaces it.
-            if reposition
-                && let Some(player) = passenger.get_player()
-                && let ClientPlatform::Java(_) = player.client.as_ref()
-            {
+            // Pre-allocate teleport ID and block movement packets BEFORE sending
+            // CSetPassengers. This prevents a race condition where the client receives
+            // the dismount packet, sends stale position packets from the old riding
+            // position, and the server processes them before the teleport arrives.
+            let teleport_id = if reposition && let Some(player) = passenger.get_player() {
+                let id = player
+                    .teleport_id_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                // Use fallback position as placeholder — updated below with real position
                 let placeholder =
                     Vector3::new(self.pos.load().x, vehicle_box.max.y, self.pos.load().z);
-                player
+                *player
                     .awaiting_teleport
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .start(placeholder, player.tick_counter.load(Relaxed));
-            }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((id.into(), placeholder));
+                Some(id)
+            } else {
+                None
+            };
 
             // Vanilla: ridingCooldown = 60 (prevents immediate re-mount)
             passenger_entity.riding_cooldown.store(60, Relaxed);
@@ -6915,10 +6323,6 @@ impl Entity {
             } else {
                 world.broadcast_to_chunk_editioned(chunk_pos, &passengers_packet, &be_unlink);
             }
-            world.broadcast_to_chunk_bedrock(
-                chunk_pos,
-                &self.bedrock_ride_link(passenger_id, None, false),
-            );
 
             if !reposition {
                 return;
@@ -6936,15 +6340,22 @@ impl Entity {
 
             // Phase 2: Teleport to safety (unblocks movement)
             if let Some(player) = passenger.get_player() {
-                player.get_entity().set_pos(dismount_pos);
-                // The teleport goes through the same packet queue as CSetPassengers, preserving
-                // send order.
-                // Vanilla uses DELTA | ROT flags: position absolute, delta/rotation relative.
-                // With rotation relative and yaw/pitch=0, the client preserves its current look.
-                match player.client.as_ref() {
-                    ClientPlatform::Java(client) => client.teleport(
-                        player,
+                if let Some(id) = teleport_id {
+                    player.get_entity().set_pos(dismount_pos);
+                    // Update awaiting_teleport with the real dismount position
+                    *player
+                        .awaiting_teleport
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((id.into(), dismount_pos));
+                    // Use send_client_packet so the teleport goes through
+                    // the same packet queue as CSetPassengers, preserving send order.
+                    // Vanilla uses DELTA | ROT flags: position absolute, delta/rotation relative.
+                    // With rotation relative and yaw/pitch=0, the client preserves its current look.
+                    player.try_send_client_packet(&CPlayerPosition::new(
+                        id.into(),
                         dismount_pos,
+                        Vector3::new(0.0, 0.0, 0.0),
                         0.0,
                         0.0,
                         vec![
@@ -7190,9 +6601,8 @@ impl Entity {
             nbt.put(
                 "Tags",
                 NbtTag::List(
-                    java_hash_set_order(&tags)
-                        .into_iter()
-                        .map(|tag| NbtTag::String(tag.into()))
+                    tags.iter()
+                        .map(|tag| NbtTag::String(tag.as_str().into()))
                         .collect(),
                 ),
             );

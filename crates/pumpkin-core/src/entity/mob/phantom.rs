@@ -83,8 +83,6 @@ impl PhantomEntity {
         };
         let mob_arc = Arc::new(phantom);
 
-        // Flies without the NoGravity flag, which vanilla never sets on a phantom: its gravity is
-        // zero (`get_mob_gravity`), like a bat.
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
             goal_selector.add_goal(1, Box::new(PhantomAttackStrategyGoal::default()));

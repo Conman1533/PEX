@@ -364,7 +364,7 @@ macro_rules! impl_inventory_for_cooking {
 
             fn mark_dirty(&self) {
                 self.dirty.store(true, Ordering::Relaxed);
-                $crate::block::entities::mark_changed(self.position, &self.comparator_dirty);
+                self.comparator_dirty.store(true, Ordering::Relaxed);
             }
 
             fn is_valid_slot_for(&self, slot: usize, stack: &ItemStack) -> bool {
@@ -628,16 +628,20 @@ macro_rules! impl_block_entity_for_cooking {
                 Self: Sized,
             {
                 let cooking_total_time = AtomicU16::new(
-                    $crate::block::entities::furnace_like_block_entity::saved_time(nbt, "cooking_total_time"),
+                    nbt.get_short("cooking_total_time")
+                        .map_or(0, |cooking_total_time| cooking_total_time as u16),
                 );
                 let cooking_time_spent = AtomicU16::new(
-                    $crate::block::entities::furnace_like_block_entity::saved_time(nbt, "cooking_time_spent"),
+                    nbt.get_short("cooking_time_spent")
+                        .map_or(0, |cooking_time_spent| cooking_time_spent as u16),
                 );
                 let lit_total_time = AtomicU16::new(
-                    $crate::block::entities::furnace_like_block_entity::saved_time(nbt, "lit_total_time"),
+                    nbt.get_short("lit_total_time")
+                        .map_or(0, |lit_total_time| lit_total_time as u16),
                 );
                 let lit_time_remaining = AtomicU16::new(
-                    $crate::block::entities::furnace_like_block_entity::saved_time(nbt, "lit_time_remaining"),
+                    nbt.get_short("lit_time_remaining")
+                        .map_or(0, |lit_time_remaining| lit_time_remaining as u16),
                 );
                 // Load RecipesUsed from NBT (vanilla format: map of recipe ID -> craft count)
                 let mut recipes_used_map = HashMap::new();
@@ -667,29 +671,30 @@ macro_rules! impl_block_entity_for_cooking {
             }
 
             fn write_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
-                nbt.put_int("cooking_total_time", i32::from(self.get_cooking_total_time()));
-                nbt.put_int("cooking_time_spent", i32::from(self.get_cooking_time_spent()));
-                nbt.put_int("lit_total_time", i32::from(self.get_lit_total_time()));
-                nbt.put_int("lit_time_remaining", i32::from(self.get_lit_time_remaining()));
+                nbt.put_short("cooking_total_time", self.get_cooking_total_time() as i16);
+                nbt.put_short("cooking_time_spent", self.get_cooking_time_spent() as i16);
+                nbt.put_short("lit_total_time", self.get_lit_total_time() as i16);
+                nbt.put_short("lit_time_remaining", self.get_lit_time_remaining() as i16);
 
-                // Save RecipesUsed in vanilla format (map of recipe ID -> craft count), empty
-                // included, as vanilla does.
+                // Save RecipesUsed in vanilla format (map of recipe ID -> craft count)
                 {
                     let recipes = self
                         .recipes_used
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut recipes_compound = pumpkin_nbt::compound::NbtCompound::new();
-                    for (recipe_id, count) in recipes.iter() {
-                        recipes_compound.put(
-                            recipe_id.as_str(),
-                            pumpkin_nbt::tag::NbtTag::Int(*count as i32),
+                    if !recipes.is_empty() {
+                        let mut recipes_compound = pumpkin_nbt::compound::NbtCompound::new();
+                        for (recipe_id, count) in recipes.iter() {
+                            recipes_compound.put(
+                                recipe_id.as_str(),
+                                pumpkin_nbt::tag::NbtTag::Int(*count as i32),
+                            );
+                        }
+                        nbt.put(
+                            "RecipesUsed",
+                            pumpkin_nbt::tag::NbtTag::Compound(recipes_compound),
                         );
                     }
-                    nbt.put(
-                        "RecipesUsed",
-                        pumpkin_nbt::tag::NbtTag::Compound(recipes_compound),
-                    );
                 }
 
                 self.write_inventory_nbt(nbt, true);
@@ -747,10 +752,10 @@ macro_rules! impl_block_entity_for_cooking {
 
             fn chunk_data_nbt(&self) -> Option<pumpkin_nbt::compound::NbtCompound> {
                 let mut nbt = pumpkin_nbt::compound::NbtCompound::new();
-                nbt.put_int("cooking_total_time", i32::from(self.get_cooking_total_time()));
-                nbt.put_int("cooking_time_spent", i32::from(self.get_cooking_time_spent()));
-                nbt.put_int("lit_total_time", i32::from(self.get_lit_total_time()));
-                nbt.put_int("lit_time_remaining", i32::from(self.get_lit_time_remaining()));
+                nbt.put_short("cooking_total_time", self.get_cooking_total_time() as i16);
+                nbt.put_short("cooking_time_spent", self.get_cooking_time_spent() as i16);
+                nbt.put_short("lit_total_time", self.get_lit_total_time() as i16);
+                nbt.put_short("lit_time_remaining", self.get_lit_time_remaining() as i16);
 
                 if let Ok(recipes) = self.recipes_used.lock() {
                     if !recipes.is_empty() {

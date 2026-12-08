@@ -51,19 +51,6 @@ const BACK_SEAT_OFFSET: f32 = -0.7;
 const ANIMAL_SEAT_SHIFT: f32 = 0.2;
 const REMOVED_SEAT_HEIGHT: f64 = 0.01;
 
-/// Vanilla `Camel.isInPoseTransition`: sitting down takes 40 ticks, standing up 52.
-const SIT_DOWN_TICKS: i64 = 40;
-const STAND_UP_TICKS: i64 = 52;
-/// Vanilla `Camel.DASH_COOLDOWN_TICKS`.
-const DASH_COOLDOWN_TICKS: i32 = 55;
-/// Vanilla `Camel.MAX_HEAD_Y_ROT`.
-const MAX_HEAD_Y_ROT: f32 = 30.0;
-/// Vanilla `Camel.SITTING_HEIGHT_DIFFERENCE`: a sitting adult is this much lower.
-const SITTING_HEIGHT_DIFFERENCE: f32 = 1.43;
-/// Vanilla `Camel.ADULT_SITTING_DIMENSIONS` eye height.
-const ADULT_SITTING_EYE_HEIGHT: f32 = 0.845;
-
-/// The camel and the camel husk (vanilla `CamelHusk extends Camel`).
 pub struct CamelEntity {
     husk: bool,
     pub mob_entity: MobEntity,
@@ -101,8 +88,6 @@ impl CamelEntity {
         self.dashing.load(Ordering::Relaxed)
     }
 
-    /// Vanilla `setDashing`, with the server side of `onSyncedDataUpdated`: a change of the dash
-    /// flag starts the dash cooldown if none is running.
     pub fn set_dashing(&self, dashing: bool) {
         let changed = self.dashing.swap(dashing, Ordering::Relaxed) != dashing;
         let entity = self.get_entity();
@@ -310,217 +295,6 @@ impl CamelEntity {
         let clamped = diff.clamp(-MAX_HEAD_Y_ROT, MAX_HEAD_Y_ROT);
         entity.head_yaw.store(head + diff - clamped);
     }
-
-    fn game_time(&self) -> i64 {
-        self.get_entity().world.load().get_world_age()
-    }
-
-    fn set_last_pose_tick(&self, tick: i64) {
-        self.last_pose_tick.store(tick, Ordering::Relaxed);
-        self.get_entity().set_synced_data(
-            pumpkin_data::tracked_data::camel::LAST_POSE_CHANGE_TICK,
-            tick,
-        );
-    }
-
-    #[must_use]
-    pub fn is_camel_sitting(&self) -> bool {
-        self.last_pose_tick.load(Ordering::Relaxed) < 0
-    }
-
-    #[must_use]
-    pub fn pose_time(&self) -> i64 {
-        self.game_time() - self.last_pose_tick.load(Ordering::Relaxed).abs()
-    }
-
-    #[must_use]
-    pub fn is_in_pose_transition(&self) -> bool {
-        self.pose_time()
-            < if self.is_camel_sitting() {
-                SIT_DOWN_TICKS
-            } else {
-                STAND_UP_TICKS
-            }
-    }
-
-    /// Vanilla `Camel.refuseToMove`: sitting, or still sitting down or getting up.
-    #[must_use]
-    pub fn refuse_to_move(&self) -> bool {
-        self.is_camel_sitting() || self.is_in_pose_transition()
-    }
-
-    pub fn sit_down(&self) {
-        if !self.is_camel_sitting() {
-            self.mob_entity.living_entity.make_sound(if self.husk {
-                Sound::EntityCamelHuskSit
-            } else {
-                Sound::EntityCamelSit
-            });
-            self.set_camel_pose(EntityPose::Sitting);
-            self.emit_entity_action();
-            self.set_last_pose_tick(-self.game_time());
-        }
-    }
-
-    pub fn stand_up(&self) {
-        if self.is_camel_sitting() {
-            self.mob_entity.living_entity.make_sound(if self.husk {
-                Sound::EntityCamelHuskStand
-            } else {
-                Sound::EntityCamelStand
-            });
-            self.set_camel_pose(EntityPose::Standing);
-            self.emit_entity_action();
-            self.set_last_pose_tick(self.game_time());
-        }
-    }
-
-    /// Vanilla `Camel.standUpInstantly`: skips the getting-up animation.
-    pub fn stand_up_instantly(&self) {
-        self.set_camel_pose(EntityPose::Standing);
-        self.emit_entity_action();
-        self.set_last_pose_tick((self.game_time() - STAND_UP_TICKS - 1).max(0));
-    }
-
-    /// Vanilla `gameEvent(GameEvent.ENTITY_ACTION)`.
-    fn emit_entity_action(&self) {
-        let entity = self.get_entity();
-        entity.world.load().emit_game_event_with_context(
-            "entity_action",
-            entity.pos.load(),
-            &crate::world::game_event::GameEventContext {
-                source_entity: Some(self),
-            },
-        );
-    }
-
-    /// Vanilla `Camel.getDefaultDimensions`: an adult sitting camel is 1.43 blocks lower. Babies
-    /// keep their box, since this server does not scale babies.
-    fn camel_dimensions(&self, pose: EntityPose) -> EntityDimensions {
-        let entity = self.get_entity();
-        let standing = Entity::type_dimensions(entity.entity_type);
-        if pose == EntityPose::Sitting && !self.is_baby() {
-            EntityDimensions::new(
-                standing.width,
-                standing.height - SITTING_HEIGHT_DIFFERENCE,
-                ADULT_SITTING_EYE_HEIGHT,
-            )
-        } else {
-            standing
-        }
-    }
-
-    /// Vanilla `setPose` followed by `refreshDimensions` with the camel's sitting box.
-    fn set_camel_pose(&self, pose: EntityPose) {
-        let entity = self.get_entity();
-        entity.set_pose_keep_dimensions(pose);
-        let dimensions = self.camel_dimensions(pose);
-        let pos = entity.pos.load();
-        entity
-            .bounding_box
-            .store(BoundingBox::new_from_pos(pos.x, pos.y, pos.z, &dimensions));
-        entity.entity_dimension.store(dimensions);
-    }
-
-    /// Vanilla `Camel.canCamelChangePose`: the box of the other pose is free of blocks.
-    #[must_use]
-    pub fn can_camel_change_pose(&self) -> bool {
-        let entity = self.get_entity();
-        let target = if self.is_camel_sitting() {
-            EntityPose::Standing
-        } else {
-            EntityPose::Sitting
-        };
-        let pos = entity.pos.load();
-        let bounding_box =
-            BoundingBox::new_from_pos(pos.x, pos.y, pos.z, &self.camel_dimensions(target));
-        entity.world.load().is_space_empty(bounding_box)
-    }
-
-    /// Vanilla `AbstractHorse.isMobControlled` (false) and `CamelHusk.isMobControlled`: a camel
-    /// husk is steered by the mob riding in front.
-    #[must_use]
-    pub fn is_mob_controlled(&self) -> bool {
-        self.husk
-            && self
-                .get_entity()
-                .passengers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .first()
-                .is_some_and(|passenger| passenger.get_mob().is_some())
-    }
-}
-
-/// Vanilla `Camel.CamelMoveControl`: a sitting camel told to walk gets up first, unless leashed.
-struct CamelMoveControl(MoveControl);
-
-impl Control for CamelMoveControl {}
-
-impl MoveControlTrait for CamelMoveControl {
-    fn tick(&mut self, mob: &dyn Mob) {
-        if self.0.operation == Operation::MoveTo
-            && !mob.get_entity().is_leashed()
-            && let Some(camel) = mob.cast_any().downcast_ref::<CamelEntity>()
-            && camel.is_camel_sitting()
-            && !camel.is_in_pose_transition()
-            && camel.can_camel_change_pose()
-        {
-            camel.stand_up();
-        }
-        self.0.tick(mob);
-    }
-
-    fn set_wanted_position(&mut self, x: f64, y: f64, z: f64, speed_modifier: f64) {
-        self.0.set_wanted_position(x, y, z, speed_modifier);
-    }
-
-    fn strafe(&mut self, forward: f32, right: f32) {
-        self.0.strafe(forward, right);
-    }
-
-    fn has_wanted(&self) -> bool {
-        self.0.has_wanted()
-    }
-
-    fn wanted_position(&self) -> Option<Vector3<f64>> {
-        MoveControlTrait::wanted_position(&self.0)
-    }
-}
-
-/// Vanilla `Camel.CamelLookControl`: no head turning while someone steers it.
-struct CamelLookControl(LookControl);
-
-impl Control for CamelLookControl {}
-
-impl LookControlTrait for CamelLookControl {
-    fn tick(&mut self, mob: &dyn Mob) {
-        if mob.mob_controlling_passenger().is_none() {
-            LookControlTrait::tick(&mut self.0, mob);
-        }
-    }
-
-    fn look_at_with_range(
-        &mut self,
-        x: f64,
-        y: f64,
-        z: f64,
-        max_yaw_change: f32,
-        max_pitch_change: f32,
-    ) {
-        LookControlTrait::look_at_with_range(
-            &mut self.0,
-            x,
-            y,
-            z,
-            max_yaw_change,
-            max_pitch_change,
-        );
-    }
-
-    fn looking_at(&self) -> Option<Vector3<f64>> {
-        LookControlTrait::looking_at(&self.0)
-    }
 }
 
 crate::impl_abstract_horse!(
@@ -637,18 +411,6 @@ crate::impl_abstract_horse!(
 );
 
 impl Animal for CamelEntity {
-    fn play_eating_sound(&self) {
-        crate::entity::passive::animal::play_eating_sound(
-            self,
-            if self.husk {
-                pumpkin_data::sound::Sound::EntityCamelHuskEat
-            } else {
-                pumpkin_data::sound::Sound::EntityCamelEat
-            },
-            1.0 + (rand::random::<f32>() - rand::random::<f32>()) * 0.2,
-        );
-    }
-
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         item_stack.item.has_tag(if self.is_husk() {
             &tag::Item::MINECRAFT_CAMEL_HUSK_FOOD

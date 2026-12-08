@@ -340,37 +340,12 @@ pub static EQUIPMENT_REGISTRY: LazyLock<HashMap<&'static str, MobEquipmentDef>> 
             },
         );
 
-        // ─── Illusioner ───
-        // Vanilla `Illusioner.finalizeSpawn` only puts a bow in the main hand.
-        m.insert(
-            "illusioner",
-            MobEquipmentDef {
-                entity_type: "illusioner",
-                weapon: WeaponConfig::Always(&Item::BOW),
-                armor: ArmorConfig::None,
-                enchanted: false,
-                can_pick_up_loot: false,
-            },
-        );
-
         // ─── Vindicator ───
         m.insert(
             "vindicator",
             MobEquipmentDef {
                 entity_type: "vindicator",
                 weapon: WeaponConfig::Always(&Item::IRON_AXE),
-                armor: ArmorConfig::None,
-                enchanted: true,
-                can_pick_up_loot: false,
-            },
-        );
-
-        // ─── Vex ───
-        m.insert(
-            "vex",
-            MobEquipmentDef {
-                entity_type: "vex",
-                weapon: WeaponConfig::Always(&Item::IRON_SWORD),
                 armor: ArmorConfig::None,
                 enchanted: true,
                 can_pick_up_loot: false,
@@ -774,12 +749,6 @@ pub fn equip_mob_on_spawn(mob: &dyn EntityBase, world: &Arc<crate::world::World>
 
     for (slot, stack, drop_chance) in changes_with_drops {
         equipment.put(&slot, stack.clone());
-        // Vanilla `Vex.populateDefaultEquipmentSlots`: the sword never drops.
-        let drop_chance = if entity_name == "vex" {
-            0.0
-        } else {
-            drop_chance
-        };
         drop_chances.insert(slot.clone(), drop_chance);
         equipment_changes.push((slot, stack));
     }
@@ -788,11 +757,6 @@ pub fn equip_mob_on_spawn(mob: &dyn EntityBase, world: &Arc<crate::world::World>
     drop(drop_chances);
 
     living.send_equipment_changes(&equipment_changes);
-    if let Some(mob) = mob.get_mob() {
-        for (slot, _) in &equipment_changes {
-            mob.on_equip_item(slot);
-        }
-    }
 }
 
 #[must_use]

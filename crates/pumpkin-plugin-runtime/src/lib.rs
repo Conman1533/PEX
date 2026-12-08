@@ -632,7 +632,6 @@ mod tests {
             .await
             .expect("spawn background component call");
         started.notified().await;
-        assert!(!dropped.load(Ordering::SeqCst));
 
         // The shutdown drain must keep polling the guest after unload wakes it.
         store

@@ -1,4 +1,3 @@
-use crate::entity::passive::animal::create_offspring;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
@@ -184,25 +183,23 @@ impl Animal for ChickenEntity {
             .has_tag(&pumpkin_data::tag::Item::MINECRAFT_CHICKEN_FOOD)
     }
 
-    fn get_breed_offspring(
-        &self,
-        world: &Arc<World>,
-        partner: &dyn Mob,
-    ) -> Option<Arc<dyn EntityBase>> {
-        let baby = create_offspring(&self.mob_entity, &EntityType::CHICKEN, world);
-        if let Some(child) = baby.cast_any().downcast_ref::<Self>()
-            && let Some(partner) = partner.cast_any().downcast_ref::<Self>()
-        {
+    fn get_breed_offspring(&self, partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
+        let entity = self.get_entity();
+        let baby = Self::new(Entity::new(
+            entity.world.load_full(),
+            entity.pos.load(),
+            &EntityType::CHICKEN,
+        ));
+        if let Some(partner) = partner.cast_any().downcast_ref::<Self>() {
             let parent = if self.get_random().random::<bool>() {
                 self
             } else {
                 partner
             };
-            child.set_variant(
-                ChickenVariant::from_id(parent.variant.load(Ordering::Relaxed)).unwrap_or_default(),
-            );
+            baby.variant
+                .store(parent.variant.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        Some(baby)
+        baby
     }
 }
 

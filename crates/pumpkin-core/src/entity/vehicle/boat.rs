@@ -1,16 +1,7 @@
-mod chest;
-mod container;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam::atomic::AtomicCell;
-use pumpkin_data::entity::EntityType;
-use pumpkin_data::translation;
-use pumpkin_inventory::Inventory;
-use pumpkin_nbt::NbtCompound;
-use pumpkin_util::GameMode;
-use pumpkin_util::text::TextComponent;
 
 use crate::entity::player::Player;
 use crate::entity::vehicle::minecart::container::{self, MinecartInventory};
@@ -56,16 +47,10 @@ pub const fn is_chest_boat(entity_type: &EntityType) -> bool {
 
 pub struct BoatEntity {
     pub vehicle: VehicleEntity,
-    kind: BoatKind,
     ticks_underwater: AtomicCell<f32>,
     left_paddle_moving: AtomicBool,
     right_paddle_moving: AtomicBool,
     inventory: Option<Arc<MinecartInventory>>,
-}
-
-enum BoatKind {
-    Normal,
-    Chest(ChestBoat),
 }
 
 impl BoatEntity {
@@ -76,7 +61,6 @@ impl BoatEntity {
             .then(|| Arc::new(MinecartInventory::new(CHEST_BOAT_CONTAINER_SIZE)));
         Self {
             vehicle: VehicleEntity::new(entity),
-            kind,
             ticks_underwater: AtomicCell::new(0.0),
             left_paddle_moving: AtomicBool::new(false),
             right_paddle_moving: AtomicBool::new(false),
@@ -366,17 +350,5 @@ impl EntityBase for BoatEntity {
     // (another boat: below its top) push it.
     fn is_pushable(&self) -> bool {
         true
-    }
-
-    fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
-        if let BoatKind::Chest(boat) = &self.kind {
-            boat.write_nbt(nbt);
-        }
-    }
-
-    fn read_custom_nbt(&self, nbt: &NbtCompound) {
-        if let BoatKind::Chest(boat) = &self.kind {
-            boat.read_nbt(nbt);
-        }
     }
 }

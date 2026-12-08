@@ -1,6 +1,3 @@
-use crate::entity::passive::animal::create_offspring;
-use crate::world::World;
-use rand::RngExt;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU8, Ordering},

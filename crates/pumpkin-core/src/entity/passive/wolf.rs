@@ -1,5 +1,3 @@
-use crate::entity::passive::animal::{create_offspring, get_mixed_color};
-use crate::world::World;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU8, Ordering},
@@ -165,18 +163,6 @@ impl WolfEntity {
 }
 
 impl AgeableMob for WolfEntity {
-    /// Vanilla `Wolf.WolfPackData`: a pack never spawns pups.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        crate::entity::mob::spawn::ageable_group_or(
-            group_data,
-            false,
-            crate::entity::mob::spawn::DEFAULT_BABY_SPAWN_CHANCE,
-        )
-    }
-
     fn get_ageable_data(&self) -> &crate::entity::ageable::AgeableData {
         &self.ageable_data
     }
@@ -184,75 +170,14 @@ impl AgeableMob for WolfEntity {
 
 impl Animal for WolfEntity {
     fn is_food(&self, item_stack: &ItemStack) -> bool {
-        item_stack
-            .get_item()
-            .has_tag(&tag::Item::MINECRAFT_WOLF_FOOD)
-    }
-
-    /// Vanilla `Wolf.canMate`: both tamed, the partner not sitting.
-    fn can_mate(&self, partner: &dyn Mob) -> bool {
-        let Some(wolf) = partner.cast_any().downcast_ref::<Self>() else {
-            return false;
-        };
-        wolf.get_entity().entity_id != self.get_entity().entity_id
-            && self.is_tame()
-            && wolf.is_tame()
-            && !wolf.is_in_sitting_pose()
-            && self.mob_entity.is_in_love()
-            && wolf.mob_entity.is_in_love()
-    }
-
-    /// Vanilla `Wolf.getBreedOffspring`: a parent's variant, and a tamed parent's owner.
-    fn get_breed_offspring(
-        &self,
-        world: &Arc<World>,
-        partner: &dyn Mob,
-    ) -> Option<Arc<dyn EntityBase>> {
-        let baby = create_offspring(&self.mob_entity, &EntityType::WOLF, world);
-        if let Some(puppy) = baby.cast_any().downcast_ref::<Self>()
-            && let Some(partner) = partner.cast_any().downcast_ref::<Self>()
-        {
-            let parent = if self.get_random().random::<bool>() {
-                self
-            } else {
-                partner
-            };
-            let variant_id = parent.variant.load(Ordering::Relaxed);
-            if let Some(variant) = WolfVariant::all().iter().find(|v| v.id() == variant_id) {
-                puppy.set_variant(*variant);
-            }
-            let sound_variants = WolfSoundVariant::ALL;
-            puppy.set_sound_variant(
-                sound_variants[self.get_random().random_range(0..sound_variants.len())],
-            );
-            if self.is_tame() {
-                puppy.set_owner(self.get_owner());
-                TamableAnimal::set_tame(puppy, true);
-                puppy.apply_taming_side_effects();
-                puppy.set_collar_color(get_mixed_color(
-                    self.get_collar_color(),
-                    partner.get_collar_color(),
-                ));
-            }
-        }
-        Some(baby)
+        let item = item_stack.get_item();
+        item.has_tag(&tag::Item::MINECRAFT_WOLF_FOOD) || item == &Item::BONE
     }
 }
 
 impl TamableAnimal for WolfEntity {
     fn get_tamable_data(&self) -> &TamableData {
         &self.tamable_data
-    }
-
-    /// Vanilla `Wolf.applyTamingSideEffects`: a tamed wolf has 40 health.
-    fn apply_taming_side_effects(&self) {
-        let living = &self.mob_entity.living_entity;
-        if self.is_tame() {
-            living.set_attribute_base(&pumpkin_data::attributes::Attributes::MAX_HEALTH, 40.0);
-            living.set_health(40.0);
-        } else {
-            living.set_attribute_base(&pumpkin_data::attributes::Attributes::MAX_HEALTH, 8.0);
-        }
     }
 }
 

@@ -228,129 +228,6 @@ fn parse_block_input_inner(
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct BlockArgumentType;
 
-/// The block's property names in state order, each with every value it takes.
-fn property_values(block: &'static Block) -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut names: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-    for state in block.states {
-        let Some(props) = block.properties(state.id) else {
-            break;
-        };
-        for prop in props.to_props() {
-            let name = prop.key().to_str();
-            let value = prop.value_str();
-            match names.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, values)) => {
-                    if !values.contains(&value) {
-                        values.push(value);
-                    }
-                }
-                None => names.push((name, vec![value])),
-            }
-        }
-    }
-    names
-}
-
-/// The default state of `block` with the `chosen` properties set.
-fn state_with(block: &'static Block, chosen: &[(&'static str, &'static str)]) -> BlockStateId {
-    let default = block.default_state.id;
-    let Some(default_props) = block.properties(default).map(|props| props.to_props()) else {
-        return default;
-    };
-    block
-        .states
-        .iter()
-        .find(|state| {
-            block.properties(state.id).is_some_and(|props| {
-                props
-                    .to_props()
-                    .iter()
-                    .zip(&default_props)
-                    .all(|(prop, default_prop)| {
-                        let name = prop.key().to_str();
-                        chosen
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map_or(prop == default_prop, |(_, value)| {
-                                prop.value_str() == *value
-                            })
-                    })
-            })
-        })
-        .map_or(default, |state| state.id)
-}
-
-/// Reads `[key=value,...]` like vanilla `BlockStateParser.readProperties`.
-pub(crate) fn read_properties(
-    reader: &mut StringReader,
-    block: &'static Block,
-    id: &str,
-) -> Result<Vec<(&'static str, &'static str)>, CommandSyntaxError> {
-    let properties = property_values(block);
-    let mut chosen: Vec<(&'static str, &'static str)> = Vec::new();
-    reader.skip();
-    reader.skip_whitespace();
-    while reader.can_read_char() && reader.peek() != Some(']') {
-        reader.skip_whitespace();
-        let key_start = reader.cursor();
-        let key = reader.read_string()?;
-        let Some((name, values)) = properties.iter().find(|(name, _)| *name == key) else {
-            reader.set_cursor(key_start);
-            return Err(ERROR_UNKNOWN_PROPERTY.create(
-                reader,
-                TextComponent::text(id.to_string()),
-                TextComponent::text(key),
-            ));
-        };
-        if chosen.iter().any(|(n, _)| n == name) {
-            reader.set_cursor(key_start);
-            return Err(ERROR_DUPLICATE_PROPERTY.create(
-                reader,
-                TextComponent::text(key),
-                TextComponent::text(id.to_string()),
-            ));
-        }
-        reader.skip_whitespace();
-        if reader.peek() != Some('=') {
-            return Err(ERROR_EXPECTED_VALUE.create(
-                reader,
-                TextComponent::text(key),
-                TextComponent::text(id.to_string()),
-            ));
-        }
-        reader.skip();
-        reader.skip_whitespace();
-        let value_start = reader.cursor();
-        let raw = reader.read_string()?;
-        let Some(value) = values.iter().find(|value| **value == raw) else {
-            reader.set_cursor(value_start);
-            return Err(ERROR_INVALID_VALUE.create(
-                reader,
-                TextComponent::text(id.to_string()),
-                TextComponent::text(raw),
-                TextComponent::text(key),
-            ));
-        };
-        chosen.push((name, value));
-        reader.skip_whitespace();
-        if reader.can_read_char() {
-            if reader.peek() != Some(',') {
-                if reader.peek() != Some(']') {
-                    return Err(ERROR_EXPECTED_END_OF_PROPERTIES.create(reader));
-                }
-                break;
-            }
-            reader.skip();
-        }
-    }
-    if reader.can_read_char() {
-        reader.skip();
-        Ok(chosen)
-    } else {
-        Err(ERROR_EXPECTED_END_OF_PROPERTIES.create(reader))
-    }
-}
-
 impl<S: crate::source::CommandSource> ArgumentType<S> for BlockArgumentType {
     type Item = BlockInput;
 
@@ -376,7 +253,6 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for BlockArgumentType {
 }
 
 impl BlockArgumentType {
-    /// The parsed block, without the state or block entity data the input gave.
     pub fn get<S: crate::source::CommandSource>(
         context: &CommandContext<S>,
         name: &str,

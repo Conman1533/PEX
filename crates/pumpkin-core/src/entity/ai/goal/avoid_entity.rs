@@ -37,9 +37,6 @@ pub fn not_spectator(_mob: &dyn Mob, candidate: &dyn EntityBase) -> bool {
 /// Threat types, each with the distance it starts the flee at.
 pub type ThreatDistances = &'static [(&'static EntityType, f64)];
 
-/// Vanilla `avoidPredicate`: whether the mob avoids this particular entity.
-pub type AvoidFilter = fn(&dyn EntityBase, &dyn Mob) -> bool;
-
 pub struct AvoidEntityGoal {
     goal_control: Controls,
     flee_from: TargetMatch,

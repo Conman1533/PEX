@@ -1,4 +1,3 @@
-use crate::entity::passive::horse::HORSE_AMBIENT_SOUND_INTERVAL;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicI32, Ordering},
@@ -121,11 +120,6 @@ impl Animal for SkeletonHorseEntity {
     }
 
     fn can_mate(&self, _partner: &dyn EntityBase) -> bool {
-        false
-    }
-
-    /// Vanilla `AbstractHorse.canMate`: only horses, donkeys, llamas and camels override it.
-    fn can_mate(&self, _partner: &dyn Mob) -> bool {
         false
     }
 }

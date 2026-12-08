@@ -104,12 +104,7 @@ impl BlockBehaviour for SeaPickleBlock {
     }
 
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
-        // Vanilla `mayPlaceOn`: anything whose collision shape reaches the top face.
-        let below = args.block_accessor.get_block_state(&args.position.down());
-        below
-            .get_block_collision_shapes()
-            .any(|shape| shape.max.y >= 1.0)
-            || below.is_side_solid(BlockDirection::Up)
+        <Self as PlantBlockBase>::can_place_at(self, args.block_accessor, args.position)
     }
 
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {

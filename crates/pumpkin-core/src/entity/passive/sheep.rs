@@ -1,4 +1,3 @@
-use crate::entity::passive::animal::create_offspring;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU8, Ordering},
@@ -262,9 +261,9 @@ impl Animal for SheepEntity {
                 DyeColor::from(self.get_color()),
                 DyeColor::from(partner.get_color()),
             );
-            lamb.set_color(color.id());
+            baby.set_color(color.id());
         }
-        Some(baby)
+        baby
     }
 }
 

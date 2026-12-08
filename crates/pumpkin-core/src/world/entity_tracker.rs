@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU32,
     Ordering::{self, Relaxed},
@@ -127,7 +126,7 @@ impl TrackedEntity {
             tracking_range: range,
             update_interval,
             track_deltas,
-            seen_by: SeenBy::default(),
+            seen_by: RwLock::default(),
             bedrock_watchers: AtomicU32::new(0),
             last_section_pos: AtomicCell::new(last_section_pos),
             pos_dirty: AtomicBool::new(false),
@@ -147,7 +146,11 @@ impl TrackedEntity {
 
     #[must_use]
     pub fn has_viewers(&self) -> bool {
-        !self.seen_by.read().is_empty()
+        !self
+            .seen_by
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 
     #[must_use]
@@ -158,17 +161,13 @@ impl TrackedEntity {
             .contains_key(uuid)
     }
 
-    /// Vanilla `ServerEntity.sendChanges`. For a player only the Java watchers are served here:
-    /// Bedrock watchers get the player's movement from its own movement packets, and the
-    /// player's velocity goes out through `flush_velocity`, which also reaches its own client.
+    /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
     pub fn send_changes(&self, world: &World) {
         let entity = self.entity.get_entity();
-        let is_player = self.entity.get_player().is_some();
-        if !is_player {
-            self.send_bedrock_move(entity, world);
-        }
+        self.send_bedrock_move(entity, world);
         let tick = self.tick_count.fetch_add(1, Relaxed);
-        let needs_sync = !is_player && entity.velocity_dirty.swap(false, Ordering::SeqCst);
+        let needs_sync = entity.velocity_dirty.swap(false, Ordering::SeqCst);
+        // Head yaw stays live every tick, only position/rotation sync is throttled.
         if tick.is_multiple_of(self.update_interval.max(1))
             || needs_sync
             || entity.synched_data.is_dirty()
@@ -212,6 +211,7 @@ impl TrackedEntity {
                 }
                 self.was_riding.store(false, Relaxed);
             }
+        }
 
         // Vanilla `ServerEntity.sendChanges`: after the needsSync block, `syncVelocity`
         // (`hurtMarked`) sends motion to tracking players (and self, for players).
@@ -320,13 +320,6 @@ impl TrackedEntity {
         let velocity = entity.velocity.load();
         if entity.velocity_changed_since_sent() {
             entity.last_sent_velocity.store(velocity);
-            if self.entity.get_player().is_some() {
-                self.send_to_tracking_players(
-                    &CEntityVelocity::new(VarInt(self.entity_id), velocity),
-                    world,
-                );
-                return;
-            }
             self.send_to_tracking_players_editioned(
                 &CEntityVelocity::new(VarInt(self.entity_id), velocity),
                 &CSetActorMotion {
@@ -1303,16 +1296,7 @@ impl EntityTracker {
         }
     }
 
-    /// Vanilla `ChunkMap.tick`. Checking sections and sending changes only touch the tracked
-    /// entity itself, so those passes run on Rayon; pairing updates stay in map order.
-    pub fn update_all(&self, world: &World, handle: &Handle) {
-        // A snapshot, so no map shard lock is held while packets go out
-        // (`send_dirty_entity_data` looks the entity up in this map again).
-        let tracked: Vec<Arc<TrackedEntity>> = self
-            .entity_map
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
+    pub fn update_all(&self, world: &World) {
         let players = world.players.load();
         let all_snapshots: Vec<PlayerViewSnapshot<'_>> = players
             .iter()

@@ -1,6 +1,6 @@
 use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
-    OnScheduledTickArgs, PathComputationType, push_entities_up,
+    OnScheduledTickArgs, PathComputationType,
 };
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
@@ -17,27 +17,16 @@ pub struct DirtPathBlock;
 
 impl BlockBehaviour for DirtPathBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
-        let state = args.world.get_block_state(args.position);
-        push_entities_up(args.world, state, Block::DIRT.default_state, args.position);
+        // TODO: push up entities
         args.world.set_block_state(
             args.position,
             Block::DIRT.default_state.id,
             BlockFlags::NOTIFY_ALL,
         );
-        args.world.emit_game_event(
-            GameEvent::BlockChange.name(),
-            args.position.to_centered_f64(),
-        );
     }
 
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         if !can_place_at(args.world, args.position) {
-            push_entities_up(
-                args.world,
-                args.block.default_state,
-                Block::DIRT.default_state,
-                args.position,
-            );
             return Block::DIRT.default_state.id;
         }
 

@@ -1,7 +1,4 @@
-use std::sync::{Arc, Weak};
-
-use pumpkin_data::sound::Sound;
-use pumpkin_nbt::compound::NbtCompound;
+use std::sync::Arc;
 
 use super::{
     abstract_fish::{AbstractFish, FishData},
@@ -12,14 +9,11 @@ use pumpkin_data::{item::Item, sound::Sound};
 use pumpkin_nbt::compound::NbtCompound;
 
 use crate::entity::{
-    Entity, EntityBase,
-    bucketable::Bucketable,
-    mob::{Mob, MobEntity, StepSound},
+    Entity,
+    ai::goal::follow_flock_leader::FollowFlockLeaderGoal,
+    mob::{Mob, MobEntity},
 };
 
-/// Represents a Cod, a schooling fish of the oceans.
-///
-/// Wiki: <https://minecraft.wiki/w/Cod>
 pub struct CodEntity {
     pub mob_entity: MobEntity,
     fish_data: FishData,
@@ -30,13 +24,18 @@ impl CodEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
         let mut mob_entity = MobEntity::new(entity);
         super::abstract_fish::initialize_fish_movement(&mut mob_entity);
-        let cod = Arc::new_cyclic(|weak: &Weak<Self>| Self {
+        let mob_arc = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| Self {
             mob_entity,
             fish_data: FishData::default(),
             schooling_data: SchoolingFishData::new(weak.clone()),
         });
-        super::abstract_schooling_fish::register_schooling_fish_goals(&cod.mob_entity);
-        cod
+        super::abstract_fish::register_fish_goals(&mob_arc.mob_entity);
+        mob_arc
+            .mob_entity
+            .goals_selector
+            .add_goal(5, Box::new(FollowFlockLeaderGoal::default()));
+
+        mob_arc
     }
 }
 

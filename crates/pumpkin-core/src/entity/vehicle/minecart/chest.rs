@@ -6,22 +6,21 @@ use pumpkin_util::text::TextComponent;
 
 use crate::entity::player::Player;
 
-use super::container;
-use crate::entity::vehicle::container::VehicleInventory;
+use super::container::{self, MinecartInventory};
 
 #[derive(Clone)]
 pub(super) struct ChestMinecart {
-    inventory: Arc<VehicleInventory>,
+    inventory: Arc<MinecartInventory>,
 }
 
 impl ChestMinecart {
     pub(super) fn new() -> Self {
         Self {
-            inventory: Arc::new(VehicleInventory::new(27)),
+            inventory: Arc::new(MinecartInventory::new(27)),
         }
     }
 
-    pub(super) const fn inventory(&self) -> &Arc<VehicleInventory> {
+    pub(super) const fn inventory(&self) -> &Arc<MinecartInventory> {
         &self.inventory
     }
 

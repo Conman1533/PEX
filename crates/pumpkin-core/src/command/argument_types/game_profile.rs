@@ -11,7 +11,6 @@ use crate::command::errors::error_types::CommandErrorType;
 use crate::command::string_reader::StringReader;
 use crate::command::suggestion::suggestions::{Suggestions, SuggestionsBuilder};
 use crate::net::authentication::lookup_profile_by_name_blocking;
-use crate::net::is_valid_player_name;
 use crate::net::{GameProfile, offline_uuid};
 use crate::server::Server;
 use arc_swap::ArcSwap;
@@ -82,11 +81,6 @@ impl GameProfileResult {
                 }
 
                 if server.advanced_config.networking.java.online_mode {
-                    // Vanilla `CachedUserNameToIdResolver.lookupGameProfile`: no account has a name
-                    // that fails `isValidPlayerName`, so Mojang isn't asked.
-                    if !is_valid_player_name(name) {
-                        return Err(Self::unknown_player_syntax_error());
-                    }
                     match lookup_profile_by_name_blocking(
                         name,
                         &server.advanced_config.networking.java.authentication,

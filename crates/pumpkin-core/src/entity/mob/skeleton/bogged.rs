@@ -91,50 +91,6 @@ impl CustomSound for BoggedSkeletonEntity {
     fn death_sound(&self) -> Option<Sound> {
         Some(Sound::EntityBoggedDeath)
     }
-
-    pub fn is_sheared(&self) -> bool {
-        self.sheared.load(Ordering::Relaxed)
-    }
-
-    fn ready_for_shearing(&self) -> bool {
-        !self.is_sheared() && self.get_entity().is_alive()
-    }
-
-    /// Vanilla `Bogged.shear`: drops the `shearing/bogged` loot.
-    fn shear(&self, category: SoundCategory, tool: &ItemStack) {
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        let pos = entity.pos.load();
-        world.play_sound(Sound::EntityBoggedShear, category, &pos);
-        if let Some(table) = world.get_loot_table("minecraft:shearing/bogged") {
-            let params = LootContextParameters {
-                world: Some(&world),
-                position: Some(pos),
-                this_entity: Some(self),
-                tool: Some(tool.clone()),
-                ..Default::default()
-            };
-            let seed = self.get_random().random();
-            for stack in generate_loot_from_handle(&table, seed, &params) {
-                world.spawn_entity(Arc::new(ItemEntity::new(
-                    Entity::new(world.clone(), pos.add_raw(0.0, 1.0, 0.0), &EntityType::ITEM),
-                    stack,
-                )));
-            }
-        }
-        self.set_sheared(true);
-    }
-
-    pub fn set_sheared(&self, sheared: bool) {
-        let old = self.sheared.swap(sheared, Ordering::Relaxed);
-        if old != sheared {
-            self.entity
-                .mob_entity
-                .living_entity
-                .entity
-                .set_synced_data(pumpkin_data::tracked_data::bogged::DATA_SHEARED, sheared);
-        }
-    }
 }
 
 impl Mob for BoggedSkeletonEntity {

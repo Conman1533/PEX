@@ -25,7 +25,7 @@ use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
         look_at_entity::LookAtEntityGoal, ranged_crossbow_attack::RangedCrossbowAttackGoal,
-        revenge::RevengeGoal, swim::SwimGoal, wander_around::WanderAroundGoal,
+        swim::SwimGoal, wander_around::WanderAroundGoal,
     },
     living::LivingEntity,
     mob::{
@@ -77,10 +77,7 @@ impl PillagerEntity {
 
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
-            let target_selector = &mob_arc.mob_entity.target_selector;
 
-            // Vanilla `Pillager.registerGoals`.
-            register_raider_goals(goal_selector);
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
             goal_selector.add_goal(1, Box::new(ObtainRaidLeaderBannerGoal));
             fleeing::apply(goal_selector, PILLAGER_FLEES);
@@ -284,10 +281,6 @@ impl Mob for PillagerEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
     fn as_patrolling_monster(&self) -> Option<&dyn PatrollingMonster> {
         Some(self)
     }
@@ -298,10 +291,6 @@ impl Mob for PillagerEntity {
 
     fn as_crossbow_attack_mob(&self) -> Option<&dyn CrossbowAttackMob> {
         Some(self)
-    }
-
-    fn can_attack(&self, target: &dyn EntityBase) -> bool {
-        raider_can_attack(self, target)
     }
 
     fn mob_init_data_tracker(&self) {

@@ -305,24 +305,10 @@ impl EntityBase for SplashPotionEntity {
             hit_pos.y.floor() as i32,
             hit_pos.z.floor() as i32,
         ));
-        // Vanilla `PotionContents.getColor` is opaque ARGB.
-        let color = color | i32::from_be_bytes([0xFF, 0, 0, 0]);
-        let chunk_pos = to_chunk_pos(&Vector2::new(block_pos.0.x, block_pos.0.z));
         world.broadcast_to_chunk(
-            chunk_pos,
+            to_chunk_pos(&Vector2::new(block_pos.0.x, block_pos.0.z)),
             &CWorldEvent::new(event_id, block_pos, color, false),
         );
-        if !self
-            .get_entity()
-            .silent
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            let sound_event = if has_instant { 1054 } else { 1053 };
-            world.broadcast_to_chunk(
-                chunk_pos,
-                &CWorldEvent::new(sound_event, block_pos, 0, false),
-            );
-        }
 
         let search_box = self.get_entity().bounding_box.load().expand(4.0, 2.0, 4.0);
         rehydrate_axolotls_around(&world, &stack, &search_box);

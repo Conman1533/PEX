@@ -1,10 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::registry::should_try_block_placement;
-use pumpkin_protocol::bedrock::server::inventory_transaction::{HandSlot, UseItemTransactionData};
-
-/// `ReleaseItem` action for the end of eating or drinking (0 is letting go of a bow).
-const RELEASE_ITEM_CONSUME: i32 = 1;
+use pumpkin_protocol::bedrock::server::inventory_transaction::HandSlot;
 
 impl BedrockClient {
     fn correct_rejected_food_use(&self, player: &Player) {
@@ -88,15 +85,7 @@ impl BedrockClient {
             drop(player_screen_handler);
         }
 
-        // In an item use the actions are the client's prediction of what the use does to its
-        // inventory. The server works the result out itself, as for Java, and sends it back.
-        let predicted = matches!(
-            packet.transaction_data,
-            TransactionData::UseItem(_)
-                | TransactionData::UseItemOnEntity(_)
-                | TransactionData::ReleaseItem(_)
-        );
-        for action in packet.actions.iter().filter(|_| !predicted) {
+        for action in &packet.actions {
             use pumpkin_protocol::bedrock::server::inventory_transaction::InventoryActionSource;
             let source_type = InventoryActionSource::from(action.source_type);
             if source_type == InventoryActionSource::World {
@@ -174,11 +163,21 @@ impl BedrockClient {
                     _ => BlockDirection::Up,
                 };
                 let world = player.world();
+                let block = world.get_block(&data.block_position);
                 let Some(server) = world.server.upgrade() else {
                     return;
                 };
 
-                if player.gamemode.load() == GameMode::Spectator && data.action_type.0 != 0 {
+                if player.gamemode.load() == GameMode::Spectator {
+                    if let Some(factory) = server.block_registry.get_screen_handler_factory(
+                        block,
+                        player,
+                        &data.block_position,
+                        &server,
+                        &world,
+                    ) {
+                        player.open_handled_screen(factory.as_ref(), Some(data.block_position));
+                    }
                     return;
                 }
 
@@ -310,19 +309,19 @@ impl BedrockClient {
                         player.inventory().set_held_item(stack);
                     }
                 } else if data.action_type.0 == 1 {
+                    // Click air / Use item
+                    let client_stack = descriptor_to_stack(&data.item_in_hand);
+
                     let hand = match data.hand {
                         HandSlot::Mainhand => Hand::Right,
                         HandSlot::Offhand => Hand::Left,
                     };
-                    // A click on a block already ran the item's own use when the block passed;
-                    // a click-air right behind it for the same press must not run it again.
-                    let tick = player.tick_counter.load(Ordering::Relaxed);
-                    let just_used = self
-                        .last_block_use_fallthrough_tick
-                        .load()
-                        .is_some_and(|last| tick >= last && tick - last <= 1);
-                    if !just_used {
-                        self.use_item_in_air(player, &server, hand);
+                    let mut held = player.inventory().get_stack_in_hand(hand);
+                    if !client_stack.is_empty()
+                        && (held.is_empty() || held.item.id != client_stack.item.id)
+                    {
+                        held = client_stack;
+                        player.inventory().set_stack_in_hand(hand, held.clone());
                     }
                     if !held.is_empty() {
                         player.increment_stat(
@@ -513,18 +512,9 @@ impl BedrockClient {
                         }
                         player.inventory().set_held_item(stack);
                     }
-                    ActionType::Attack => {
-                        if !Self::attack_allowed(player, &server, &world, &event.target) {
-                            return;
-                        }
-                        player.attack(&event.target);
-                    }
+                    ActionType::Attack => player.attack(&event.target),
                 }
             }
-            // The end of the client's own eating or drinking animation. The server finishes the
-            // use on its own tick, as for a Java client, which sends nothing here; letting this
-            // clear the hand would cancel a meal the server is a tick or two from finishing.
-            TransactionData::ReleaseItem(data) if data.action_type.0 == RELEASE_ITEM_CONSUME => {}
             TransactionData::ReleaseItem(_data) => {
                 let item_in_use = player
                     .living_entity
@@ -586,365 +576,5 @@ impl BedrockClient {
                 }],
             });
         }
-    }
-
-    /// A Bedrock click on a block (`UseItem` action 0), with the steps of the Java
-    /// `handle_use_item_on`. The client's item in hand and its predicted slot changes are not
-    /// trusted: the server uses its own inventory. Afterwards the client gets the server's copy of
-    /// the clicked block, the block beside it and the hand slot, so a refused use or placement
-    /// leaves no ghost block and no wrong count.
-    fn use_item_on_block(
-        &self,
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-        world: &Arc<crate::world::World>,
-        data: &UseItemTransactionData,
-        face: BlockDirection,
-    ) {
-        let hand = match data.hand {
-            HandSlot::Mainhand => Hand::Right,
-            HandSlot::Offhand => Hand::Left,
-        };
-        if !Self::use_item_on_block_inner(player, server, world, data, face, hand) {
-            // A Java client follows a click on a block that passes with a `UseItem`; a Bedrock
-            // client sends one transaction, so the server takes that step itself.
-            self.last_block_use_fallthrough_tick
-                .store(Some(player.tick_counter.load(Ordering::Relaxed)));
-            self.use_item_in_air(player, server, hand);
-        }
-
-        let position = data.block_position;
-        self.resend_block(world, position);
-        self.resend_block(world, position.offset(face.to_offset()));
-        let slot = if hand == Hand::Right {
-            player.inventory().get_selected_slot() as usize
-        } else {
-            PlayerInventory::OFF_HAND_SLOT
-        };
-        player.try_send_slot_set_packet(
-            &pumpkin_protocol::java::client::play::CSetPlayerInventory::new(
-                (slot as i32).into(),
-                &pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer::from(
-                    player.inventory().get_stack_in_hand(hand),
-                ),
-            ),
-        );
-    }
-
-    /// Returns whether the click was used up; when it wasn't, the item's own use comes next.
-    fn use_item_on_block_inner(
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-        world: &Arc<crate::world::World>,
-        data: &UseItemTransactionData,
-        face: BlockDirection,
-        hand: Hand,
-    ) -> bool {
-        let position = data.block_position;
-        if !player.can_interact_with_block_at(&position, 1.0) {
-            return true;
-        }
-        player.update_last_action_time();
-        let inventory = player.inventory();
-        let mut item = inventory.get_stack_in_hand(hand);
-        player.increment_stat(
-            pumpkin_data::statistic::StatisticCategory::Used,
-            item.item.id as i32,
-            1,
-        );
-        let block = world.get_block(&position);
-        let mut event = PlayerInteractEvent::new(
-            player,
-            InteractAction::RightClickBlock,
-            block,
-            Some(position),
-        );
-        server.plugin_manager.fire_blocking(server, &mut event);
-        if event.cancelled {
-            return true;
-        }
-        if player.gamemode.load() == GameMode::Spectator {
-            if let Some(factory) = server
-                .block_registry
-                .get_screen_handler_factory(block, player, &position, server, world)
-            {
-                player.open_handled_screen(factory.as_ref(), Some(position));
-            }
-            return true;
-        }
-
-        let hit = BlockHitResult {
-            face: &face,
-            cursor_pos: &data.click_position,
-        };
-        // Sneaking with something in either hand skips the block's own use, so a sneaking
-        // player places against a chest instead of opening it.
-        let hands_empty = inventory.held_item().is_empty() && inventory.off_hand_item().is_empty();
-        if !player.get_entity().is_sneaking() || hands_empty {
-            let result = server.block_registry.use_with_item(
-                block,
-                player,
-                &position,
-                &hit,
-                &mut item,
-                &EquipmentSlot::from_hand(hand),
-                server,
-                world,
-            );
-            if result.consumes_action() {
-                return true;
-            }
-            if matches!(result, BlockActionResult::PassToDefaultBlockAction)
-                && server
-                    .block_registry
-                    .on_use(block, player, &position, &hit, server, world)
-                    .consumes_action()
-            {
-                return true;
-            }
-        }
-        if item.is_empty() {
-            return true;
-        }
-
-        let before = item.clone();
-        let item_result = server.item_registry.use_on_block(
-            &mut item,
-            player,
-            position,
-            face,
-            data.click_position,
-            block,
-            server,
-        );
-        let placed = should_try_block_placement(&item_result)
-            && pumpkin_data::Block::from_item_id(item.item.id).is_some_and(|placed_block| {
-                Self::place_block(player, server, world, placed_block, data, face, hand)
-            });
-        if placed {
-            // SolidBucketItem.useOn swaps in the empty bucket after placing the block.
-            if item.item.id == pumpkin_data::item::Item::POWDER_SNOW_BUCKET.id {
-                item = crate::item::items::bucket::get_empty_success_item(item, player);
-            } else if player.gamemode.load() != GameMode::Creative {
-                item.decrement(1);
-            }
-        }
-
-        Self::store_hand_item(player, world, hand, &before, item);
-        placed || item_result.consumes_action()
-    }
-
-    /// Puts the used item back in the hand, with the break status and stat when it ran out.
-    fn store_hand_item(
-        player: &Arc<Player>,
-        world: &Arc<crate::world::World>,
-        hand: Hand,
-        before: &ItemStack,
-        item: ItemStack,
-    ) {
-        let inventory = player.inventory();
-        if !before.is_empty() && item.is_empty() {
-            if before.is_damageable() {
-                player.increment_stat(
-                    pumpkin_data::statistic::StatisticCategory::Broken,
-                    before.item.id as i32,
-                    1,
-                );
-            }
-            world.send_entity_status(
-                player.get_entity(),
-                crate::entity::equipment_break_status(&EquipmentSlot::from_hand(hand)),
-                ActorEventID::None,
-            );
-        }
-        if !item.are_equal(before) {
-            inventory.set_stack_in_hand(hand, item.clone());
-            player
-                .living_entity
-                .send_equipment_changes(&[(EquipmentSlot::from_hand(hand), item)]);
-        }
-    }
-
-    /// Places the held block item, as the Java `run_is_block_place`. Returns whether it placed.
-    fn place_block(
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-        world: &Arc<crate::world::World>,
-        block: &'static pumpkin_data::Block,
-        data: &UseItemTransactionData,
-        face: BlockDirection,
-        hand: Hand,
-    ) -> bool {
-        let use_item_on = pumpkin_protocol::java::server::play::SUseItemOn {
-            hand: VarInt(i32::from(hand == Hand::Left)),
-            position: data.block_position,
-            face: VarInt(face.to_index() as i32),
-            cursor_pos: data.click_position,
-            inside_block: false,
-            is_against_world_border: false,
-            sequence: VarInt(0),
-        };
-        let Ok(Some((placed_at, new_state))) = server.block_registry.place_block(
-            player,
-            block,
-            server,
-            &use_item_on,
-            data.block_position,
-            face,
-        ) else {
-            return false;
-        };
-        // BlockItem.place: sculk sensors and wardens hear it.
-        world.game_event(
-            pumpkin_data::game_event::GameEvent::BlockPlace,
-            placed_at.to_centered_f64(),
-            crate::world::vibration::GameEventContext::of(Some(player.clone()), Some(new_state)),
-        );
-        true
-    }
-
-    /// A use of the held item that isn't on a block (`UseItem` action 1), or a click on a block
-    /// that the block and the item's block use passed on: eating, drinking, equipping, throwing,
-    /// buckets. The Java `UseItem` path.
-    fn use_item_in_air(&self, player: &Arc<Player>, server: &Arc<Server>, hand: Hand) {
-        let mut held = player.inventory().get_stack_in_hand(hand);
-        if !held.is_empty() {
-            player.increment_stat(
-                pumpkin_data::statistic::StatisticCategory::Used,
-                held.item.id as i32,
-                1,
-            );
-        }
-
-        let event = PlayerInteractEvent::new(
-            player,
-            InteractAction::RightClickAir,
-            &pumpkin_data::Block::AIR,
-            None,
-        );
-
-        let stack_for_use = held.clone();
-
-        {
-            let mut cooldown_active = false;
-            if let Some(cooldown) = held.get_use_cooldown() {
-                let group = cooldown
-                    .cooldown_group
-                    .clone()
-                    .unwrap_or_else(|| held.item.registry_key.to_string());
-                if player.is_on_cooldown(&group) {
-                    cooldown_active = true;
-                }
-            }
-
-            if !cooldown_active {
-                // Bedrock can repeat click-air while using an item. Do not
-                // restart its server-side use timer on these timed inputs.
-                let already_using = player.living_entity.item_use_time.load(Ordering::Relaxed) > 0
-                    && player
-                        .living_entity
-                        .item_in_use
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_ref()
-                        .is_some_and(|item| item.are_items_and_components_equal(&held));
-                if !already_using && held.get_data_component::<ConsumableImpl>().is_some() {
-                    if held
-                        .get_data_component::<FoodImpl>()
-                        .is_none_or(|food| player.can_eat(food.can_always_eat))
-                    {
-                        player.living_entity.set_active_hand(
-                            hand,
-                            held.clone(),
-                            held.get_max_use_time(),
-                        );
-                    } else {
-                        // Correct predicted eating when the server's food
-                        // level is already full, even if it has not changed.
-                        self.correct_rejected_food_use(player);
-                    }
-                }
-                if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
-                    let should_change = {
-                        let inventory = player.inventory();
-                        let equipment_guard = inventory
-                            .entity_equipment
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let current_equipped = equipment_guard.get(equippable.slot);
-                        !current_equipped.are_items_and_components_equal(&held)
-                    };
-                    if should_change {
-                        player.enqueue_equipment_change(equippable.slot, &held);
-
-                        let inventory = player.inventory();
-                        let mut equipment_guard = inventory
-                            .entity_equipment
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let equip_item = equipment_guard
-                            .equipment
-                            .entry(equippable.slot.clone())
-                            .or_insert_with(|| ItemStack::EMPTY.clone());
-                        if equip_item.is_empty() {
-                            *equip_item = held.clone();
-                            held.decrement_unless_creative(player.gamemode.load(), 1);
-                        } else {
-                            let old_held = held.clone();
-                            held = equip_item.clone();
-                            *equip_item = old_held;
-                        }
-                        drop(equipment_guard);
-                        player.inventory().set_stack_in_hand(hand, held.clone());
-                    }
-                }
-            }
-        }
-
-        send_cancellable_blocking! {{
-            server;
-            event;
-            'after: {
-                server.item_registry.on_use(&stack_for_use, player, hand);
-            }
-        }}
-    }
-
-    /// The rules the Java attack handler checks before `Player::attack`: the `pvp` config, never
-    /// oneself, never a dead player, `protect_creative`, and the held item's minimum attack
-    /// charge.
-    fn attack_allowed(
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-        world: &Arc<crate::world::World>,
-        target: &Arc<dyn EntityBase>,
-    ) -> bool {
-        /// Vanilla `handleAttack` adds 5 ticks of attack strength before checking an item's
-        /// `minimum_attack_charge`, as `ATTACK_CHARGE_TOLERANCE_TICKS` on the Java side.
-        const ATTACK_CHARGE_TOLERANCE_TICKS: u32 = 5;
-        let config = &server.advanced_config.pvp;
-        let target_id = target.get_entity().entity_id;
-        if target_id == player.entity_id() {
-            return false;
-        }
-        if let Some(victim) = world.get_player_by_id(target_id) {
-            if !config.enabled || victim.living_entity.health.load() <= 0.0 {
-                return false;
-            }
-            if config.protect_creative && victim.gamemode.load() == GameMode::Creative {
-                world.play_sound(
-                    pumpkin_data::sound::Sound::EntityPlayerAttackNodamage,
-                    pumpkin_data::sound::SoundCategory::Players,
-                    &victim.position(),
-                );
-                return false;
-            }
-        }
-        // Classic Bedrock combat has no charge, so no item needs one.
-        !server.advanced_config.networking.bedrock.combat_cooldown
-            || !player.cannot_attack_with_item(
-                &player.inventory().held_item(),
-                ATTACK_CHARGE_TOLERANCE_TICKS,
-            )
     }
 }

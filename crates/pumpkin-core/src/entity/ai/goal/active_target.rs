@@ -17,12 +17,10 @@ use rand::RngExt;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
-/// Vanilla `NearestAttackableTargetGoal`'s `DEFAULT_RANDOM_INTERVAL`: one target check every
-/// 10 ticks.
-pub(crate) const DEFAULT_RANDOM_INTERVAL: i32 = 10;
+const DEFAULT_RECIPROCAL_CHANCE: i32 = 10;
 
 /// Extra gate on top of the target predicate, for mobs that pick targets conditionally.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum TargetCondition {
     #[default]
     Always,
@@ -46,6 +44,7 @@ impl TargetCondition {
     /// Checked once per search attempt.
     fn allows_search(self, mob: &dyn Mob) -> bool {
         match self {
+            Self::NoDaylight => !mob.get_mob_entity().is_in_daylight(),
             // A calm mob matches nobody: skip the search. Grudge check first, it is lock-free.
             Self::AngryAt => mob.as_neutral().is_some_and(|neutral| {
                 neutral.get_persistent_anger_target().is_some() || neutral.is_angry()
@@ -109,9 +108,6 @@ impl ActiveTargetGoal {
         target_predicate.base_max_distance = mob
             .living_entity
             .get_attribute_value(&Attributes::FOLLOW_RANGE);
-        if !check_visibility {
-            target_predicate = target_predicate.ignore_visibility();
-        }
 
         if let Some(predicate) = predicate {
             target_predicate.set_predicate(predicate);
@@ -138,13 +134,6 @@ impl ActiveTargetGoal {
     }
 
     /// Extra condition for starting and for continuing, e.g. an angry, unspent bee.
-    /// Vanilla's `mustReach`: only targets the mob can path to.
-    #[must_use]
-    pub fn navigable(mut self: Box<Self>) -> Box<Self> {
-        self.track_target_goal.check_can_navigate = true;
-        self
-    }
-
     #[must_use]
     pub fn gated_by(mut self: Box<Self>, gate: MobFilter) -> Box<Self> {
         self.gate = Some(gate);
@@ -203,9 +192,6 @@ impl ActiveTargetGoal {
         target_predicate.base_max_distance = mob
             .living_entity
             .get_attribute_value(&Attributes::FOLLOW_RANGE);
-        if !check_visibility {
-            target_predicate = target_predicate.ignore_visibility();
-        }
 
         Box::new(Self {
             track_target_goal,

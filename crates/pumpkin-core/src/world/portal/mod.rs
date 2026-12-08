@@ -6,7 +6,6 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::chunk_system::ChunkLoading;
 use pumpkin_world::world::BlockFlags;
 
 use super::World;
@@ -134,34 +133,16 @@ impl PortalType {
                         if let Some(player) =
                             current_level.get_player_by_id(caller.get_entity().entity_id)
                         {
-                            if player.won_game.load(std::sync::atomic::Ordering::Relaxed) {
-                                return None;
-                            }
-                            let seen_credits = player
-                                .seen_credits
-                                .swap(true, std::sync::atomic::Ordering::Relaxed);
                             match player.client.as_ref() {
-                                // Vanilla `ServerPlayer.showEndCredits`: the first exit shows the
-                                // credits, and the client's respawn request brings the player
-                                // back with everything it has. Later exits are plain portals.
-                                crate::net::ClientPlatform::Java(client) if !seen_credits => {
-                                    player
-                                        .won_game
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                crate::net::ClientPlatform::Java(client) => {
                                     if let Ok(data) = client.serialize_packet(&pumpkin_protocol::java::client::play::CGameEvent::new(
                                         pumpkin_protocol::java::client::play::GameEvent::WinGame,
-                                        0.0,
+                                        1.0,
                                     )) {
                                         client.try_enqueue_packet(data);
                                     }
-                                    return None;
                                 }
-                                crate::net::ClientPlatform::Bedrock(client) if !seen_credits => {
-                                    // The player stays in the End until it closes the
-                                    // credits, which `handle_show_credits` answers.
-                                    player
-                                        .won_game
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                crate::net::ClientPlatform::Bedrock(client) => {
                                     if let Ok(data) = client.serialize_packet(
                                         &pumpkin_protocol::bedrock::client::CShowCredits {
                                             player_runtime_id: (caller.get_entity().entity_id
@@ -172,7 +153,6 @@ impl PortalType {
                                     ) {
                                         client.try_enqueue_packet(data);
                                     }
-                                    return None;
                                 }
                                 crate::net::ClientPlatform::SimulatedPlayer(_) => {},
                             }
@@ -278,59 +258,6 @@ impl PortalType {
                 })
             }
         }
-    }
-}
-
-/// Chunk tickets held while an exit portal is looked for or built, released on drop.
-///
-/// `get_or_fetch_chunk` drops its own ticket as soon as the chunk arrives, so the chunk loader
-/// can unload the chunk again before the synchronous reads and writes of the portal search and
-/// build reach it. The search then sees air where a portal or the ground is, and the new
-/// portal's blocks are written into nothing, so the traveller arrives with no portal. Vanilla
-/// holds a `TicketType.PORTAL` ticket around the exit for the same reason.
-pub(super) struct ChunkHold {
-    world: Arc<World>,
-    chunks: Vec<Vector2<i32>>,
-}
-
-impl ChunkHold {
-    pub(super) fn new(world: &Arc<World>, chunks: Vec<Vector2<i32>>) -> Self {
-        let mut loading = world
-            .level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &chunk in &chunks {
-            loading.add_ticket(chunk, ChunkLoading::FULL_CHUNK_LEVEL);
-        }
-        loading.send_change();
-        drop(loading);
-        Self {
-            world: world.clone(),
-            chunks,
-        }
-    }
-
-    /// The chunk and its eight neighbours.
-    pub(super) fn around(center: Vector2<i32>) -> Vec<Vector2<i32>> {
-        (-1..=1)
-            .flat_map(|dx| (-1..=1).map(move |dz| Vector2::new(center.x + dx, center.y + dz)))
-            .collect()
-    }
-}
-
-impl Drop for ChunkHold {
-    fn drop(&mut self) {
-        let mut loading = self
-            .world
-            .level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &chunk in &self.chunks {
-            loading.remove_ticket(chunk, ChunkLoading::FULL_CHUNK_LEVEL);
-        }
-        loading.send_change();
     }
 }
 

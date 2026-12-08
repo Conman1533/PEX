@@ -521,34 +521,31 @@ impl EntitySelectorPredicate {
                     .contains(expected_tag);
                 has_tag ^ invert
             }
-            // Vanilla `EntitySelectorOptions` `team`: the entity's team by its scoreboard name
-            // (a player's name, else its UUID), and `team=` matches entities on no team.
             Self::Team(expected_team, invert) => {
-                let holder = entity.get_scoreboard_name();
+                let actual_name = entity_actual_name(entity);
                 let world = entity.get_entity().world.load();
                 let scoreboard = world
                     .scoreboard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let team_name = scoreboard
-                    .get_entity_team(&holder)
-                    .map_or("", |team| team.name.as_str());
-                (team_name == expected_team) ^ invert
+                let has_team = scoreboard.get_teams().iter().any(|(name, team)| {
+                    name == expected_team && team.players.contains(&actual_name)
+                });
+                has_team ^ invert
             }
             Self::Scores(scores_map) => {
-                let actual_name = entity.get_scoreboard_name();
+                let actual_name = entity_actual_name(entity);
                 let world = entity.get_entity().world.load();
                 let scoreboard = world
                     .scoreboard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Vanilla `EntitySelectorOptions` `scores`: a holder without a score for
-                // the objective never matches.
+                let entity_scores = scoreboard.get_scores().get(&actual_name);
                 for (objective, bounds) in scores_map {
-                    let Some(score) = scoreboard.get_score(&actual_name, objective) else {
-                        return false;
-                    };
-                    if !bounds.matches(score.value.0) {
+                    let score_val = entity_scores
+                        .and_then(|obj_map| obj_map.get(objective))
+                        .map_or(0, |score| score.value.0);
+                    if !bounds.matches(score_val) {
                         return false;
                     }
                 }

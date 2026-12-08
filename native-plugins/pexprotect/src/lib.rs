@@ -24,7 +24,9 @@ use pumpkin::plugin::entity::entity_explode::EntityExplodeEvent;
 use pumpkin::plugin::player::player_bucket::{PlayerBucketEmptyEvent, PlayerBucketFillEvent};
 use pumpkin::plugin::player::player_interact_event::PlayerInteractEvent;
 use pumpkin::plugin::server::server_tick_start::ServerTickStartEvent;
-use pumpkin::plugin::{BoxFuture, Context, EventHandler, EventPriority, Plugin, PluginFuture};
+use pumpkin::plugin::{
+    BoxFuture, Context, EventPriority, EventRoHandler, EventRwHandler, Plugin, PluginFuture,
+};
 use pumpkin::server::Server;
 use pumpkin::world::World;
 use pumpkin_data::{Block, BlockStateId};
@@ -243,10 +245,9 @@ impl Plugin for PexProtect {
 
             macro_rules! observe {
                 ($event:ty, $handler:ident) => {
-                    context.register_event::<$event, _>(
+                    context.register_event_nonblocking::<$event, _>(
                         Arc::new($handler(shared.clone())),
                         EventPriority::Lowest,
-                        false,
                     );
                 };
             }
@@ -257,20 +258,17 @@ impl Plugin for PexProtect {
             observe!(BlockBurnEvent, LogBurn);
             observe!(EntityExplodeEvent, LogExplode);
             observe!(EntityChangeBlockEvent, LogEntityChange);
-            context.register_event::<PlayerInteractEvent, _>(
+            context.register_event_blocking::<PlayerInteractEvent, _>(
                 Arc::new(InspectInteract(shared.clone())),
                 EventPriority::Highest,
-                true,
             );
-            context.register_event::<BlockBreakEvent, _>(
+            context.register_event_blocking::<BlockBreakEvent, _>(
                 Arc::new(InspectBreak(shared.clone())),
                 EventPriority::Highest,
-                true,
             );
-            context.register_event::<ServerTickStartEvent, _>(
+            context.register_event_blocking::<ServerTickStartEvent, _>(
                 Arc::new(Tick(shared)),
                 EventPriority::Normal,
-                true,
             );
             tracing::info!("PEXProtect loaded, logging to {}", path.display());
             Ok(())
@@ -283,7 +281,7 @@ macro_rules! logger {
     ($name:ident, $event:ty, |$shared:ident, $server:ident, $ev:ident| $body:block) => {
         struct $name(Shared);
 
-        impl EventHandler<$event> for $name {
+        impl EventRoHandler<$event> for $name {
             fn handle<'a>(&'a self, server: &'a Arc<Server>, event: &'a $event) -> BoxFuture<'a, ()> {
                 let _runtime = server.runtime.enter();
                 let $shared = &self.0;
@@ -405,8 +403,8 @@ logger!(LogExplode, EntityExplodeEvent, |shared, server, event| {
 
 struct Tick(Shared);
 
-impl EventHandler<ServerTickStartEvent> for Tick {
-    fn handle_blocking<'a>(
+impl EventRwHandler<ServerTickStartEvent> for Tick {
+    fn handle<'a>(
         &'a self,
         server: &'a Arc<Server>,
         _event: &'a mut ServerTickStartEvent,
@@ -503,8 +501,8 @@ fn run_jobs(shared: &Shared, server: &Server) {
 
 struct InspectInteract(Shared);
 
-impl EventHandler<PlayerInteractEvent> for InspectInteract {
-    fn handle_blocking<'a>(
+impl EventRwHandler<PlayerInteractEvent> for InspectInteract {
+    fn handle<'a>(
         &'a self,
         server: &'a Arc<Server>,
         event: &'a mut PlayerInteractEvent,
@@ -547,8 +545,8 @@ impl EventHandler<PlayerInteractEvent> for InspectInteract {
 /// Stops inspectors from breaking the block they're inspecting.
 struct InspectBreak(Shared);
 
-impl EventHandler<BlockBreakEvent> for InspectBreak {
-    fn handle_blocking<'a>(
+impl EventRwHandler<BlockBreakEvent> for InspectBreak {
+    fn handle<'a>(
         &'a self,
         _server: &'a Arc<Server>,
         event: &'a mut BlockBreakEvent,

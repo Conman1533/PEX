@@ -2,11 +2,11 @@ use crate::{
     plugin::server::{
         server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
     },
-    server::{Server, metrics::TickLoopReport},
+    server::Server,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 const NANOSECONDS_PER_MILLISECOND: i64 = 1_000_000;
@@ -59,8 +59,6 @@ impl Ticker {
         'ticker: loop {
             // Doubles as the tick-duration start, so the loop reads the clock twice.
             let tick_start_nanos = elapsed_nanos(base);
-            let mut tick_loop = TickLoopReport::new(SystemTime::now());
-            let t_phase = Instant::now();
             let manager = &server.tick_rate_manager;
             let sprinting = manager.is_sprinting();
             let this_tick_nanos = if sprinting {
@@ -85,30 +83,23 @@ impl Ticker {
             schedule.next_tick_nanos += this_tick_nanos;
 
             manager.tick();
-            tick_loop.rate_manager = t_phase.elapsed();
 
-            let t_phase = Instant::now();
             let tick_number = server.tick_count.load(Ordering::Relaxed);
             if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
                 server
                     .plugin_manager
                     .fire_blocking(server, ServerTickStartEvent::new(tick_number));
             }
-            tick_loop.start_event = t_phase.elapsed();
 
             let should_tick_game_tests = server.game_test_driver.has_work(server);
 
             if sprinting {
-                let t_phase = Instant::now();
                 manager.start_sprint_tick_work();
-                tick_loop.rate_manager += t_phase.elapsed();
                 server.tick();
 
-                let t_phase = Instant::now();
                 if manager.end_sprint_tick_work() {
                     manager.finish_tick_sprint(server);
                 }
-                tick_loop.rate_manager += t_phase.elapsed();
             } else {
                 server.tick();
             }
@@ -121,7 +112,6 @@ impl Ticker {
 
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
 
-            let t_phase = Instant::now();
             let tick_number = server.tick_count.load(Ordering::Relaxed);
             if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
                 server.plugin_manager.fire_blocking(
@@ -129,9 +119,8 @@ impl Ticker {
                     ServerTickEndEvent::new(tick_number, tick_duration_nanos),
                 );
             }
-            tick_loop.end_event = t_phase.elapsed();
 
-            server.update_tick_times(tick_duration_nanos, tick_loop);
+            server.update_tick_times(tick_duration_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;

@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
 use pumpkin_data::BlockState;
@@ -19,7 +18,7 @@ use crate::entity::{
     },
     mob::{
         Mob, MobEntity,
-        patrol::{PatrolData, PatrollingMonster},
+        patrol::{LongDistancePatrolGoal, PatrolData, PatrollingMonster},
         raider::{
             self, HoldGroundAttackGoal, PathfindToRaidGoal, Raider, RaiderCelebrationGoal,
             RaiderData, RaiderMoveThroughVillageGoal,
@@ -40,8 +39,6 @@ fn is_adult(mob: &dyn Mob) -> bool {
 pub struct RavagerEntity {
     pub mob_entity: MobEntity,
     pub raider_data: RaiderData,
-    /// Vanilla `attackTick`: the ravager stands still while its bite plays out.
-    attack_tick: AtomicI32,
 }
 
 impl RavagerEntity {
@@ -51,16 +48,8 @@ impl RavagerEntity {
         let ravager = Self {
             mob_entity,
             raider_data: RaiderData::default(),
-            attack_tick: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(ravager);
-        // Vanilla `Ravager`'s constructor: leaves are no obstacle, it breaks through them.
-        mob_arc
-            .mob_entity
-            .navigator
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_pathfinding_malus(PathType::Leaves, 0.0);
         let mob_weak: Weak<dyn Mob> = {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
             Arc::downgrade(&mob_arc)
@@ -68,17 +57,20 @@ impl RavagerEntity {
 
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
-            let target_selector = &mob_arc.mob_entity.target_selector;
 
-            // Vanilla `Ravager.registerGoals`.
-            register_raider_goals(goal_selector);
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            goal_selector.add_goal(2, Box::new(HoldGroundAttackGoal::new(10.0)));
             goal_selector.add_goal(4, Box::new(MeleeAttackGoal::new(1.0, true)));
-            goal_selector.add_goal(5, Box::new(WanderAroundGoal::water_avoiding(0.4)));
+            goal_selector.add_goal(4, Box::new(LongDistancePatrolGoal::new(0.7, 0.595)));
+            goal_selector.add_goal(4, Box::new(RaiderMoveThroughVillageGoal::new(1.05)));
+            goal_selector.add_goal(4, Box::new(PathfindToRaidGoal::default()));
+            goal_selector.add_goal(5, Box::new(RaiderCelebrationGoal));
+            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(1.0)));
             goal_selector.add_goal(
                 6,
-                LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
+                LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
             );
+            goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
 
             let target_selector = &mob_arc.mob_entity.target_selector;
             target_selector.add_goal(2, raider::revenge_goal());

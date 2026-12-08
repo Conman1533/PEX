@@ -5,8 +5,16 @@
 
 use crate::region::RegionSet;
 use crate::store;
-use pumpkin::data::offline_uuid_migration::MAPPING_FILE;
-use pumpkin::net::{legacy_offline_uuid, offline_uuid};
+use pumpkin::net::offline_uuid;
+use sha2::{Digest, Sha256};
+
+const MAPPING_FILE: &str = "uuid-migration.json";
+
+fn legacy_offline_uuid(username: &str) -> Uuid {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&Sha256::digest(username)[..16]);
+    Uuid::from_bytes(bytes)
+}
 use pumpkin_config::OFFLINE_UUID_VERSION;
 use pumpkin_config::migration::write_backup;
 use serde::Deserialize;

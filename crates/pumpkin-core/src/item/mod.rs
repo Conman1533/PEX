@@ -5,12 +5,10 @@ pub mod registry;
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::block::BlockPlaceContext;
 use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::server::Server;
-use crate::world::World;
 use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
@@ -21,16 +19,6 @@ use pumpkin_util::math::vector3::Vector3;
 
 pub trait ItemMetadata {
     fn ids() -> Box<[u16]>;
-}
-
-/// The hand holding `item`, used when the caller did not report one.
-#[must_use]
-pub fn hand_holding(player: &Player, item: &Item) -> Hand {
-    if player.inventory().held_item().item.id == item.id {
-        Hand::Right
-    } else {
-        Hand::Left
-    }
 }
 
 pub trait ItemBehaviour: Send + Sync {
@@ -103,22 +91,6 @@ pub trait ItemBehaviour: Send + Sync {
     }
 
     fn can_mine(&self, _player: &Player) -> bool {
-        true
-    }
-
-    /// `BlockItem.updatePlacementContext`: where this item places its block. `None` cancels
-    /// the placement.
-    fn update_placement_context(
-        &self,
-        _world: &World,
-        _player: &Player,
-        context: BlockPlaceContext,
-    ) -> Option<BlockPlaceContext> {
-        Some(context)
-    }
-
-    /// `BlockItem.mustSurvive`: whether the placed block has to be able to survive where it goes.
-    fn must_survive(&self) -> bool {
         true
     }
 

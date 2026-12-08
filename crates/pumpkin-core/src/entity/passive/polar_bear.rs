@@ -168,9 +168,7 @@ impl PolarBearEntity {
     }
 
     pub fn set_standing(&self, standing: bool) {
-        if self.standing.swap(standing, Ordering::Relaxed) == standing {
-            return;
-        }
+        self.standing.store(standing, Ordering::Relaxed);
         let entity = self.get_entity();
         entity.set_synced_data(
             pumpkin_data::tracked_data::polar_bear::DATA_STANDING_ID,
@@ -187,38 +185,7 @@ impl PolarBearEntity {
     }
 }
 
-impl PolarBearEntity {
-    /// Vanilla `PolarBear.playWarningSound`: at most every 2 seconds.
-    pub fn play_warning_sound(&self) {
-        if self.warning_sound_ticks.load(Ordering::Relaxed) <= 0 {
-            self.mob_entity
-                .living_entity
-                .make_sound(Sound::EntityPolarBearWarning);
-            self.warning_sound_ticks.store(40, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Stand-up warning of vanilla `PolarBearMeleeAttackGoal`.
-fn polar_bear_warning(mob: &dyn Mob, standing: bool) {
-    let Some(bear) = mob.cast_any().downcast_ref::<PolarBearEntity>() else {
-        return;
-    };
-    bear.set_standing(standing);
-    if standing {
-        bear.play_warning_sound();
-    }
-}
-
 impl AgeableMob for PolarBearEntity {
-    /// Vanilla `PolarBear.finalizeSpawn`: every bear after the first of a group is a cub.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        crate::entity::mob::spawn::ageable_group_or(group_data, true, 1.0)
-    }
-
     fn get_ageable_data(&self) -> &AgeableData {
         &self.ageable_data
     }

@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pumpkin_data::{BlockState, BlockStateId, dye_color::DyeColor, item::Item};
 use pumpkin_data::{item_stack::ItemStack, translation::java};
@@ -13,11 +12,8 @@ use pumpkin_gametest::{
     TestStructureInstance, TestType, clear_placed_test, place_existing_structure, remove_barriers,
 };
 pub use pumpkin_gametest::{GameTestBatchReport, GameTestRetryOptions};
-use pumpkin_nbt::{NbtCompound, tag::NbtTag};
-use pumpkin_util::GameMode;
-use pumpkin_util::math::{
-    boundingbox::BoundingBox, position::BlockPos, vector2::Vector2, vector3::Vector3,
-};
+use pumpkin_nbt::NbtCompound;
+use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::{GameMode, Hand};
 use pumpkin_world::{chunk::ChunkHeightmapType, world::BlockFlags};
@@ -1471,8 +1467,6 @@ impl ServerGameTestWorld {
 
 impl Drop for ServerGameTestWorld {
     fn drop(&mut self) {
-        // A stopped test never reaches the end of its attempt.
-        self.discard_mock_players();
         let chunks: Vec<_> = self
             .forced_chunks
             .get_mut()
@@ -1800,43 +1794,6 @@ impl GameTestWorld for ServerGameTestWorld {
         Ok(self.test_block_entity(position)?.message())
     }
 
-    async fn start_raid_without_waves(&self, center: &BlockPos) -> GameTestResult<i32> {
-        self.ensure_chunk_loaded(center).await;
-        let mut raids = self
-            .world
-            .raids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        raids.next_id += 1;
-        let id = raids.next_id;
-        let mut raid =
-            crate::world::raid::Raid::new(id, *center, self.world.level_info.load().difficulty);
-        raid.num_groups = 0;
-        raids.raid_map.insert(id, raid);
-        Ok(id)
-    }
-
-    async fn stop_raid(&self, raid_id: i32) -> GameTestResult<()> {
-        let mut raids = self
-            .world
-            .raids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let raid = raids
-            .get_mut(raid_id)
-            .ok_or_else(|| GameTestError::World(format!("no raid with id {raid_id}")))?;
-        raid.stop(&self.world);
-        Ok(())
-    }
-
-    async fn light_levels(&self, position: &BlockPos) -> GameTestResult<(u8, u8)> {
-        self.ensure_chunk_loaded(position).await;
-        Ok((
-            self.world.get_block_light_level(position).unwrap_or(0),
-            self.world.get_sky_light_level(position),
-        ))
-    }
-
     async fn surface_height(&self, x: i32, z: i32) -> i32 {
         self.ensure_chunk_loaded(&BlockPos::new(x, 0, z)).await;
         self.world
@@ -1977,103 +1934,27 @@ impl GameTestWorld for ServerGameTestWorld {
         Ok(())
     }
 
-    async fn spawn_mock_player(
-        &self,
-        name: &str,
-        game_mode: GameMode,
-        held_item: &str,
-        position: pumpkin_util::math::vector3::Vector3<f64>,
-    ) -> GameTestResult<()> {
-        let normalized = held_item.strip_prefix("minecraft:").unwrap_or(held_item);
-        let item = pumpkin_data::item::Item::from_registry_key(normalized)
-            .ok_or_else(|| GameTestError::World(format!("Unknown item '{held_item}'")))?;
-        self.ensure_chunk_loaded(&BlockPos::floored_v(position))
-            .await;
-
-        let profile = GameProfile {
-            id: uuid::Uuid::new_v4(),
-            name: name.to_string(),
-            properties: ArcSwap::from_pointee(Vec::new()),
-            profile_actions: None,
-        };
-        let client = JavaClient::new_for_test(profile.clone());
-        // Nobody reads this connection, so every packet sent to the player is dropped.
-        client.close();
-        let player = Arc::new(Player::new(
-            Arc::new(ClientPlatform::Java(client)),
-            profile,
-            PlayerConfig::default(),
-            &self.world,
-            game_mode,
-        ));
-        player.living_entity.entity.set_pos(position);
-        player
-            .inventory
-            .set_held_item(pumpkin_data::item_stack::ItemStack::new(1, item));
-
-        self.world.players.rcu(|players| {
-            let mut next = (**players).clone();
-            next.push(player.clone());
-            next
-        });
-        self.mock_players
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(player);
-        Ok(())
-    }
-
-    async fn mock_player_interact_with_entities(
-        &self,
-        name: &str,
-        entity_name: &str,
-        min: Vector3<f64>,
-        max: Vector3<f64>,
-    ) -> GameTestResult<usize> {
-        let player = self
-            .mock_players
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|player| player.gameprofile.name == name)
-            .cloned()
-            .ok_or_else(|| GameTestError::World(format!("No mock player called '{name}'")))?;
-        let server = self
-            .world
-            .server
-            .upgrade()
-            .ok_or_else(|| GameTestError::World("the server is gone".to_string()))?;
-        let mut interactions = 0;
-        for target in self.living_entities_in_box(entity_name, min, max) {
-            // The main hand path of the Java interact packet handler.
-            let hand = pumpkin_util::Hand::Right;
-            let mut stack = player.inventory().get_stack_in_hand(hand);
-            let interacted = target
-                .interact_with_hand(&player, &mut stack, hand)
-                .unwrap_or_else(|| target.interact(&player, &mut stack));
-            if interacted {
-                interactions += 1;
-            } else {
-                server
-                    .item_registry
-                    .use_on_entity(&mut stack, &player, target.clone());
-            }
-            player.inventory().set_stack_in_hand(hand, stack);
-        }
-        Ok(interactions)
-    }
-
-    async fn remove_mock_players(&self) {
-        self.discard_mock_players();
-    }
-
     async fn entity_count_in_box(
         &self,
         entity_name: &str,
         min: pumpkin_util::math::vector3::Vector3<f64>,
         max: pumpkin_util::math::vector3::Vector3<f64>,
     ) -> GameTestResult<usize> {
-        Ok(self.living_entities_in_box(entity_name, min, max).len())
+        let normalized = entity_name
+            .strip_prefix("minecraft:")
+            .unwrap_or(entity_name);
+        let box_bounds = pumpkin_util::math::boundingbox::BoundingBox::new(min, max);
+        let entities = self.world.entities.load_full();
+        let count = entities
+            .iter()
+            .filter(|entity| {
+                let base = entity.get_entity();
+                !base.is_removed()
+                    && base.entity_type.resource_name == normalized
+                    && base.bounding_box.load().intersects(&box_bounds)
+            })
+            .count();
+        Ok(count)
     }
 
     async fn item_count_in_box(
@@ -2104,73 +1985,6 @@ impl GameTestWorld for ServerGameTestWorld {
             }
         }
         Ok(total)
-    }
-
-    async fn mob_targets_in_box(
-        &self,
-        entity_name: &str,
-        min: Vector3<f64>,
-        max: Vector3<f64>,
-    ) -> GameTestResult<Vec<Option<String>>> {
-        Ok(self
-            .living_entities_in_box(entity_name, min, max)
-            .iter()
-            .map(|entity| {
-                let target = entity.get_mob()?.get_mob_entity().get_target()?;
-                Some(format!(
-                    "minecraft:{}",
-                    target.get_entity().entity_type.resource_name
-                ))
-            })
-            .collect())
-    }
-
-    async fn held_items_in_box(
-        &self,
-        entity_name: &str,
-        min: Vector3<f64>,
-        max: Vector3<f64>,
-    ) -> GameTestResult<Vec<[String; 2]>> {
-        Ok(self
-            .living_entities_in_box(entity_name, min, max)
-            .iter()
-            .filter_map(|entity| {
-                let living = entity.get_living_entity()?;
-                let item_id = |stack: pumpkin_data::item_stack::ItemStack| {
-                    format!("minecraft:{}", stack.get_item().registry_key)
-                };
-                Some([
-                    item_id(living.held_item(entity.as_ref())),
-                    item_id(living.off_hand_item(entity.as_ref())),
-                ])
-            })
-            .collect())
-    }
-
-    async fn entity_nbt_at_path(
-        &self,
-        entity_name: &str,
-        min: Vector3<f64>,
-        max: Vector3<f64>,
-        path: &str,
-    ) -> GameTestResult<Vec<Vec<NbtTag>>> {
-        let mut reader = StringReader::new(path);
-        let parsed = <NbtPathArgumentType as ArgumentType<CommandSource>>::parse(
-            &NbtPathArgumentType,
-            &mut reader,
-        )
-        .ok()
-        .filter(|_| !reader.can_read_char())
-        .ok_or_else(|| GameTestError::World(format!("Invalid NBT path '{path}'")))?;
-        Ok(self
-            .living_entities_in_box(entity_name, min, max)
-            .iter()
-            .map(|entity| {
-                let mut nbt = NbtCompound::new();
-                entity.write_nbt(&mut nbt);
-                parsed.get(&NbtTag::Compound(nbt)).unwrap_or_default()
-            })
-            .collect())
     }
 
     async fn container_item_count(

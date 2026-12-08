@@ -8,10 +8,7 @@ use crate::entity::NBTStorage;
 use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
-use crate::net::bedrock::oidc_keys::OidcKeys;
-use crate::net::{
-    ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig, offline_uuid,
-};
+use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
@@ -35,7 +32,6 @@ use pumpkin_world::level::Level;
 use pumpkin_world::world::WorldPortalExt;
 use tracing::{debug, error, info, warn};
 
-use crate::entity::player::DATA_VERSION;
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
 use pumpkin_protocol::java::client::play::{CChangeDifficulty, CTabList};
 use pumpkin_protocol::{ClientPacket, java::client::config::CPluginMessage};
@@ -56,11 +52,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32};
-use std::{
-    future::Future,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::{future::Future, sync::atomic::Ordering, time::Duration};
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -106,9 +98,8 @@ pub struct Server {
 
     /// Handles cryptographic keys for secure communication.
     key_store: OnceCell<Arc<KeyStore>>,
-    /// Bedrock OIDC provider keys for 1.26.10+ token validation, fetched on startup when Bedrock
-    /// authentication is on.
-    pub bedrock_oidc_keys: Arc<OidcKeys>,
+    /// Bedrock OIDC provider keys, fetched on startup for 1.26.10+ token validation.
+    pub bedrock_oidc_keys: Arc<OnceCell<(String, pumpkin_auth::jwt::Jwks)>>,
     /// Cached Bedrock server private key (process-lifetime). Generated on first Bedrock login and reused.
     /// Manages server status information.
     listing: std::sync::Mutex<CachedStatus>,
@@ -132,6 +123,7 @@ pub struct Server {
     game_test_driver: server_test_manager::GameTestDriver,
     pub enchantment_manager: Arc<enchantment::EnchantmentManager>,
     /// Assigns unique IDs to maps.
+    map_id: AtomicI32,
     /// Mojang's public keys, used for chat session signing
     /// Pulled from Mojang API on startup
     pub mojang_public_keys: ArcSwap<Vec<RsaPublicKey>>,
@@ -158,8 +150,6 @@ pub struct Server {
     pub tick_rate_manager: Arc<ServerTickRateManager>,
     /// Stores the duration of the last 100 ticks for performance analysis
     pub tick_times_nanos: std::sync::Mutex<[i64; 100]>,
-    /// PEX tick metrics written to `metrics/`
-    pub metrics: metrics::Metrics,
     /// Aggregated tick times for efficient rolling average calculation
     pub aggregated_tick_times_nanos: AtomicI64,
     /// Total number of ticks processed by the server
@@ -194,39 +184,7 @@ pub struct Server {
     // world stuff which maybe should be put into a struct
     pub level_info: Arc<ArcSwap<LevelData>>,
     world_info_writer: Arc<dyn WorldInfoWriter>,
-    /// Held from start until `shutdown` has saved the worlds.
-    session_lock: std::sync::Mutex<Option<SessionLock>>,
-    /// Players joined and not yet saved after leaving, by profile id (see [`PlayerSession`]).
-    player_sessions: std::sync::Mutex<rustc_hash::FxHashMap<uuid::Uuid, u32>>,
 }
-
-/// A player's time on the server, from joining until its data is saved after it leaves. A login
-/// with the same profile waits for it to end, like vanilla's `WAITING_FOR_DUPE_DISCONNECT`.
-pub struct PlayerSession {
-    server: Arc<Server>,
-    id: uuid::Uuid,
-}
-
-impl Drop for PlayerSession {
-    fn drop(&mut self) {
-        let mut sessions = self
-            .server
-            .player_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = sessions.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
-                sessions.remove(&self.id);
-            }
-        }
-    }
-}
-
-const CUSTOM_BOSS_EVENTS: &str = "custom_boss_events.dat";
-const RANDOM_SEQUENCES: &str = "random_sequences.dat";
-const STOPWATCHES: &str = "stopwatches.dat";
-const SCHEDULED_EVENTS: &str = "scheduled_events.dat";
 
 impl Server {
     #[expect(clippy::too_many_lines)]
@@ -248,11 +206,7 @@ impl Server {
             advanced_config.commands.broadcast_console_to_ops,
         );
 
-        crate::world::neighbor_updater::set_max_chained_updates(
-            basic_config.max_chained_neighbor_updates,
-        );
         let world_path = basic_config.get_world_path();
-        let session_lock = SessionLock::create(&world_path)?;
 
         let block_registry = super::block::registry::default_registry();
 
@@ -305,7 +259,7 @@ impl Server {
                 error!("Failed to load the world data in {}!", world_path.display());
                 error!("{error}");
                 error!(
-                    "Refusing to continue: a default world would generate different terrain on top of the existing region files. Restore {LEVEL_DAT_FILE_NAME} from a backup, or move the world folder aside to start a new world."
+                    "Refusing to continue: a default world would generate different terrain on top of the existing region files. Restore {LEVEL_DAT_FILE_NAME} from {LEVEL_DAT_BACKUP_FILE_NAME}, which also holds a copy of the world seed, or move the world folder aside to start a new world."
                 );
                 error!("Failed to load the world data! See the logs for more info.");
                 return Err(error);
@@ -405,39 +359,29 @@ impl Server {
             game_test_state: server_test_manager::GameTestServerState::default(),
             game_test_driver: server_test_manager::GameTestDriver::default(),
             enchantment_manager: Arc::new(enchantment::EnchantmentManager::new()),
+            map_id: level_info.load().map_id.into(),
             worlds: ArcSwap::from_pointee(vec![]),
             dimensions,
             command_dispatcher,
             block_registry: block_registry.clone(),
             item_registry: super::item::items::default_registry(),
             key_store: OnceCell::new(),
-            bedrock_oidc_keys,
+            bedrock_oidc_keys: Arc::new(OnceCell::new()),
             listing,
             branding: CachedBranding::new(),
-            bossbars: std::sync::Mutex::new(
-                read_data_file(&world_path, CUSTOM_BOSS_EVENTS)
-                    .map(|data| CustomBossbars::from_nbt(&data))
-                    .unwrap_or_default(),
-            ),
-            map_manager: MapManager::new(world_path.clone(), level_info.load().map_id),
+            bossbars: std::sync::Mutex::new(CustomBossbars::new()),
+            map_manager: MapManager::new(),
             defaultgamemode,
             player_data_storage,
-            command_storage: std::sync::Mutex::new(command_storage::load(&world_path)),
-            stopwatches: std::sync::Mutex::new(
-                read_data_file(&world_path, STOPWATCHES)
-                    .map(|data| crate::world::stopwatches::Stopwatches::from_nbt(&data))
-                    .unwrap_or_default(),
-            ),
+            command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
+            stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
             random_sequences: std::sync::Mutex::new(
-                read_data_file(&world_path, RANDOM_SEQUENCES)
-                    .map(|data| crate::world::random_sequences::RandomSequences::from_nbt(&data))
-                    .unwrap_or_default(),
+                crate::world::random_sequences::RandomSequences::new(),
             ),
             advancement_manager,
             white_list,
             tick_rate_manager,
             tick_times_nanos: std::sync::Mutex::new([0; 100]),
-            metrics,
             aggregated_tick_times_nanos: AtomicI64::new(0),
             tick_count: AtomicI32::new(0),
             debug_profiler: debug_profiler::DebugProfiler::new(),
@@ -453,8 +397,6 @@ impl Server {
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
             world_info_writer: Arc::new(AnvilLevelInfo),
-            session_lock: std::sync::Mutex::new(Some(session_lock)),
-            player_sessions: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
             level_info,
             management_hub,
             available_update: std::sync::OnceLock::new(),
@@ -487,14 +429,36 @@ impl Server {
             });
         }
 
-        let bedrock = &server.advanced_config.networking.bedrock;
-        if bedrock.enabled && bedrock.online_mode && bedrock.authentication.enabled {
-            let keys = server.bedrock_oidc_keys.clone();
+        if server.advanced_config.networking.bedrock.online_mode
+            && server
+                .advanced_config
+                .networking
+                .bedrock
+                .authentication
+                .enabled
+        {
+            let server_clone = server.clone();
             server.spawn_task(async move {
-                tokio::select! {
-                    () = keys.fetch_until_ready() => {}
-                    () = crate::STOP_INTERRUPT.cancelled() => {}
-                }
+                let auth = server_clone
+                    .advanced_config
+                    .networking
+                    .bedrock
+                    .authentication
+                    .clone();
+                let keys = match pumpkin_auth::jwt::fetch_oidc_jwks(
+                    auth.url.as_deref(),
+                    auth.connect_timeout,
+                    auth.read_timeout,
+                )
+                .await
+                {
+                    Ok(keys) => keys,
+                    Err(error) => {
+                        error!("Failed to fetch Bedrock OIDC keys: {error}");
+                        (String::new(), pumpkin_auth::jwt::Jwks { keys: Vec::new() })
+                    }
+                };
+                let _ = server_clone.bedrock_oidc_keys.set(keys);
             });
         }
 
@@ -560,9 +524,6 @@ impl Server {
         }
 
         server.worlds.store(Arc::new(worlds_vec));
-        // Vanilla `DedicatedServer.forceDifficulty`: the configured difficulty wins over the
-        // one in `level.dat` on every start, even when it is locked (hardcore stays Hard).
-        server.set_difficulty(server.basic_config.default_difficulty, true);
 
         info!("All worlds loaded successfully.");
 
@@ -670,42 +631,9 @@ impl Server {
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let level_data = self.sync_level_info();
+        let level_data = self.level_info.load();
         self.world_info_writer
             .write_world_info(&level_data, &self.basic_config.get_world_path())
-    }
-
-    /// Copies the overworld's live time and weather into `level_info` for saving, as vanilla
-    /// keeps them in the level data itself.
-    fn sync_level_info(&self) -> Arc<LevelData> {
-        let mut data = (**self.level_info.load()).clone();
-        data.game_type = self
-            .defaultgamemode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .gamemode as i32;
-        if let Some(overworld) = self
-            .worlds
-            .load()
-            .iter()
-            .find(|world| world.dimension == Dimension::OVERWORLD)
-        {
-            let time = overworld
-                .level_time
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            data.day_time = time.time_of_day;
-            data.game_time = time.world_age;
-            drop(time);
-            overworld
-                .weather
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .save_to(&mut data);
-        }
-        let data = Arc::new(data);
-        self.level_info.store(data.clone());
-        data
     }
 
     pub fn reload_datapacks(&self, server: &Arc<Self>) {
@@ -753,55 +681,6 @@ impl Server {
         DatapackManager::is_feature_enabled(self, feature)
     }
 
-    /// Writes the server-wide saved data files vanilla keeps in the overworld's `data/minecraft/`.
-    fn save_server_saved_data(&self) {
-        let world_path = self.basic_config.get_world_path();
-        let files = [
-            (
-                CUSTOM_BOSS_EVENTS,
-                self.bossbars
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_nbt(),
-            ),
-            (
-                RANDOM_SEQUENCES,
-                self.random_sequences
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_nbt(),
-            ),
-            (
-                STOPWATCHES,
-                self.stopwatches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_nbt(),
-            ),
-            (SCHEDULED_EVENTS, self.scheduled_functions.to_nbt()),
-        ];
-        for (name, data) in files {
-            if let Err(err) = write_data_file(&world_path, name, DATA_VERSION, data) {
-                error!("Failed to save {name}: {err}");
-            }
-        }
-        self.map_manager.save();
-        command_storage::save(
-            &world_path,
-            &self
-                .command_storage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-    }
-
-    /// The overworld's game time (`Time` in `level.dat`), which `/schedule` counts in.
-    #[must_use]
-    pub fn game_time(&self) -> i64 {
-        self.get_world_from_dimension(&Dimension::OVERWORLD)
-            .get_world_age()
-    }
-
     pub async fn save_all(&self) -> Result<(), String> {
         self.management_hub.broadcast_server_saving();
 
@@ -810,10 +689,16 @@ impl Server {
             return Err(format!("Failed to save world info: {err}"));
         }
 
-        let players = self.get_all_players();
-        self.player_data_storage.save_all_players(&players);
+        if let Err(err) = self.player_data_storage.save_all_players(self) {
+            error!("Failed to save player data: {err}");
+            return Err(format!("Failed to save player data: {err}"));
+        }
 
-        if let Err(err) = self.advancement_manager.save_all_players(&players).await {
+        if let Err(err) = self
+            .advancement_manager
+            .save_all_players(&self.get_all_players())
+            .await
+        {
             error!("Failed to save player advancements: {err}");
             return Err(format!("Failed to save player advancements: {err}"));
         }
@@ -821,39 +706,10 @@ impl Server {
         for world in self.worlds.load().iter() {
             world.save().await;
         }
-        self.save_server_saved_data();
 
         self.management_hub.broadcast_server_saved();
 
         Ok(())
-    }
-
-    /// Moves the files PEX 1.x saved under an offline player's old UUID to vanilla's before their
-    /// data is loaded, for players the migration at startup couldn't name (see
-    /// [`migrate_offline_player`]).
-    ///
-    /// Returns false if that failed. The player shouldn't join then: they would start over under
-    /// the new UUID while their data stays under the old one.
-    pub async fn migrate_offline_player(&self, profile: &GameProfile) -> bool {
-        // Offline mode, and BungeeCord without a forwarded UUID, give players vanilla's offline UUID.
-        if profile.id != offline_uuid(&profile.name) {
-            return true;
-        }
-        let world_dir = self.basic_config.get_world_path();
-        let name = profile.name.clone();
-        let error =
-            match tokio::task::spawn_blocking(move || migrate_offline_player(&world_dir, &name))
-                .await
-            {
-                Ok(Ok(_)) => return true,
-                Ok(Err(error)) => error.to_string(),
-                Err(error) => error.to_string(),
-            };
-        error!(
-            "Couldn't move {} from the UUID PEX 1.x gave them to vanilla's: {error}",
-            profile.name
-        );
-        false
     }
 
     /// Adds a new player to the server.
@@ -927,7 +783,6 @@ impl Server {
             // sessions could persist HasPlayedBefore as false and mask a valid Pos.
             player.has_played_before.store(true, Ordering::Relaxed);
         }
-        self.player_data_storage.load_stats(&player);
 
         // Wrap in Arc after data is loaded
         let player = Arc::new(player);
@@ -1215,7 +1070,7 @@ impl Server {
         for world in self.worlds.load().iter() {
             world.shutdown().await;
         }
-        let level_data = self.sync_level_info();
+        let level_data = self.level_info.load();
         // then lets save the world info
 
         if let Err(err) = self
@@ -1224,11 +1079,6 @@ impl Server {
         {
             error!("Failed to save level.dat: {err}");
         }
-        self.save_server_saved_data();
-        self.session_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
         info!("Completed worlds");
     }
 
@@ -1331,7 +1181,7 @@ impl Server {
             return;
         }
 
-        let new_difficulty = if current_info.hardcore {
+        let new_difficulty = if self.basic_config.hardcore {
             Difficulty::Hard
         } else {
             difficulty
@@ -1528,7 +1378,13 @@ impl Server {
 
     /// Generates a new map id.
     pub fn next_map_id(&self) -> i32 {
-        self.map_manager.next_id()
+        let id = self.map_id.fetch_add(1, Ordering::SeqCst);
+        self.level_info.rcu(|level_info| {
+            let mut new_level_info = (**level_info).clone();
+            new_level_info.map_id = self.map_id.load(Ordering::SeqCst);
+            new_level_info
+        });
+        id
     }
 
     pub const fn get_branding(&self) -> CPluginMessage<'_> {
@@ -1634,6 +1490,7 @@ impl Server {
 
         for world in worlds.iter() {
             world.flush_block_updates();
+            world.flush_synced_block_events();
 
             let players = world.players.load();
             players.par_iter().for_each(|player| {
@@ -1646,40 +1503,29 @@ impl Server {
     }
 
     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
-    pub fn tick_worlds(self: &Arc<Self>, report: &mut metrics::ServerTickReport) {
-        let t_phase = Instant::now();
+    pub fn tick_worlds(self: &Arc<Self>) {
         let source = crate::command::CommandSender::Console
             .into_source(self)
             .with_silent();
         let _ = self
             .datapack_manager
             .execute_function(self, &source, "#minecraft:tick");
-        drop(source);
-        report.tick_functions = t_phase.elapsed();
 
-        let t_phase = Instant::now();
         self.plugin_manager.tick_loaders(self);
-        report.plugin_loaders = t_phase.elapsed();
-        let t_phase = Instant::now();
-        // Vanilla runs these from `ServerLevel.tickTime`, after the game time moved on to the
-        // tick being run, so compare against the time the worlds are about to reach.
-        self.scheduled_functions.tick(self, self.game_time() + 1);
-        report.scheduled_functions = t_phase.elapsed();
+        self.scheduled_functions.tick(
+            self,
+            self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
+        );
 
-        let t_phase = Instant::now();
         self.sync_game_time();
-        report.time_sync = t_phase.elapsed();
 
-        let t_phase = Instant::now();
         let worlds = self.worlds.load();
         worlds.par_iter().for_each(|world| {
             world.tick(self);
         });
 
         // Global tasks
-        let t_phase = Instant::now();
         self.player_data_storage.tick(self);
-        report.player_data = t_phase.elapsed();
     }
 
     /// Vanilla `tickChildren` "timeSync": every 20 ticks, also while frozen.
@@ -1696,10 +1542,8 @@ impl Server {
     }
 
     /// Updates the tick time statistics with the duration of the last tick.
-    pub fn update_tick_times(&self, tick_duration_nanos: i64, tick_loop: metrics::TickLoopReport) {
+    pub fn update_tick_times(&self, tick_duration_nanos: i64) {
         let tick_count = self.tick_count.fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .record_tick(tick_count, tick_duration_nanos, tick_loop);
         let index = (tick_count % 100) as usize;
 
         let mut tick_times = self

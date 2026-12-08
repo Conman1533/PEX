@@ -3077,13 +3077,8 @@ static TEMPLATES: [&StaticStructureTemplate; 1513usize] = [
     &TEMPLATE_1510,
     &TEMPLATE_1511,
     &TEMPLATE_1512,
-    &TEMPLATE_1513,
-    &TEMPLATE_1514,
-    &TEMPLATE_1515,
-    &TEMPLATE_1516,
-    &TEMPLATE_1517,
 ];
-static TEMPLATE_INDEX: [(&str, usize); 3029usize] = [
+static TEMPLATE_INDEX: [(&str, usize); 3024usize] = [
     (
         "abandoned_camp/camp/bamboo_jungle/campsite_bamboo_jungle_1",
         0usize,
@@ -8452,12 +8447,7 @@ static TEMPLATE_INDEX: [(&str, usize); 3029usize] = [
     ("pillager_outpost/watchtower", 587usize),
     ("pillager_outpost/watchtower_overgrown", 588usize),
     ("pumpkin:creeper_should_run_from_cat", 1511usize),
-    ("pumpkin:redstone/comparator_subtract_clamps", 1512usize),
-    ("pumpkin:redstone/piston_pushes_redstone_block", 1513usize),
-    ("pumpkin:redstone/repeater_lock_holds_off", 1514usize),
-    ("pumpkin:redstone/torch_double_inverter", 1515usize),
-    ("pumpkin:redstone/wire_attenuation", 1516usize),
-    ("pumpkin:summon_cat", 1517usize),
+    ("pumpkin:summon_cat", 1512usize),
     ("ruined_portal/giant_portal_1", 589usize),
     ("ruined_portal/giant_portal_2", 590usize),
     ("ruined_portal/giant_portal_3", 591usize),
@@ -11183,11 +11173,6 @@ pub const fn all_template_names() -> &'static [&'static str] {
         "minecraft:woodland_mansion/wall_flat",
         "minecraft:woodland_mansion/wall_window",
         "pumpkin:creeper_should_run_from_cat",
-        "pumpkin:redstone/comparator_subtract_clamps",
-        "pumpkin:redstone/piston_pushes_redstone_block",
-        "pumpkin:redstone/repeater_lock_holds_off",
-        "pumpkin:redstone/torch_double_inverter",
-        "pumpkin:redstone/wire_attenuation",
         "pumpkin:summon_cat",
     ]
 }

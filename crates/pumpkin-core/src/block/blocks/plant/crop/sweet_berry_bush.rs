@@ -1,4 +1,3 @@
-use pumpkin_data::game_event::GameEvent;
 use std::sync::Arc;
 
 use crate::{
@@ -220,7 +219,6 @@ impl CropBlockBase for SweetBerryBushBlock {
                 self.state_with_age(block, state, age + 1),
                 BlockFlags::NOTIFY_LISTENERS,
             );
-            world.emit_game_event(GameEvent::BlockChange.name(), pos.to_centered_f64());
         }
     }
 }

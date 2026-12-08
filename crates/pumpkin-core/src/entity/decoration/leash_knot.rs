@@ -193,36 +193,4 @@ impl EntityBase for LeashKnotEntity {
     fn cast_any(&self) -> &dyn std::any::Any {
         self
     }
-
-    fn damage_with_context(
-        &self,
-        _caller: &dyn EntityBase,
-        _amount: f32,
-        damage_type: DamageType,
-        _position: Option<Vector3<f64>>,
-        source: Option<&dyn EntityBase>,
-        cause: Option<&dyn EntityBase>,
-    ) -> bool {
-        // Vanilla `BlockAttachedEntity.hurtServer` checks `isInvulnerableToBase` first; that also
-        // covers a creative attacker, which bypasses invulnerability.
-        if self.entity.is_invulnerable_to(&damage_type, cause) {
-            return false;
-        }
-        // `BlockAttachedEntity.hurtServer`: no damage from a mob while `mob_griefing` is off.
-        let world = self.entity.world.load();
-        if !world.level_info.load().game_rules.mob_griefing
-            && cause.or(source).is_some_and(|atk| atk.get_mob().is_some())
-        {
-            return false;
-        }
-        // Hitting the knot destroys it. The mobs leashed to it drop their lead on their next tick,
-        // once they see the holder is gone.
-        world.play_sound(
-            Sound::ItemLeadUntied,
-            SoundCategory::Neutral,
-            &self.entity.pos.load(),
-        );
-        self.entity.remove();
-        true
-    }
 }

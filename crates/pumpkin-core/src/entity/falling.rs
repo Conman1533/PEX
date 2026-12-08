@@ -65,9 +65,6 @@ pub struct FallingEntity {
 }
 
 impl FallingEntity {
-    /// Vanilla `FallingBlockEntity.tick` drops a block still falling after this many ticks.
-    const MAX_FALL_TICKS: i32 = 600;
-
     pub const fn new(mut entity: Entity, block_state_id: BlockStateId) -> Self {
         entity.blocks_building = true;
         Self {
@@ -183,9 +180,7 @@ impl EntityBase for FallingEntity {
         // `Time` comes from NBT; wraps like vanilla's `time++` instead of overflowing.
         let time = self.time.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let mut velo = entity.velocity.load();
-        if !entity.has_no_gravity() {
-            velo.y -= self.get_gravity();
-        }
+        velo.y -= self.get_gravity();
 
         entity.velocity.store(velo);
 
@@ -320,31 +315,6 @@ impl EntityBase for FallingEntity {
             nbt.get_compound("TileEntityData").cloned();
     }
 
-    /// Vanilla `FallingBlockEntity.addAdditionalSaveData`. The keys PEX doesn't model
-    /// (`DropItem`, `HurtEntities`, `FallHurtAmount`, `FallHurtMax`, `CancelDrop`,
-    /// `TileEntityData`) are kept as they were read.
-    fn write_custom_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
-        nbt.put(
-            "BlockState",
-            pumpkin_world::chunk::format::block_state_tag(self.block_state_id.load()),
-        );
-        nbt.put_int("Time", self.time.load(Ordering::Relaxed));
-    }
-
-    fn read_custom_nbt(&self, nbt: &pumpkin_nbt::compound::NbtCompound) {
-        // Vanilla falls back to sand.
-        let state = nbt
-            .get("BlockState")
-            .and_then(pumpkin_world::chunk::format::block_state_from_tag)
-            .unwrap_or(Block::SAND.default_state.id);
-        self.block_state_id.store(state);
-        self.entity
-            .data
-            .store(i32::from(state.as_u16()), Ordering::Relaxed);
-        self.time
-            .store(nbt.get_int("Time").unwrap_or(0), Ordering::Relaxed);
-    }
-
     fn init_data_tracker(&self) {
         self.entity.set_synced_data(
             pumpkin_data::tracked_data::falling_block::START_POS,
@@ -384,11 +354,6 @@ impl EntityBase for FallingEntity {
 
     fn bedrock_y_offset(&self) -> f64 {
         0.49
-    }
-
-    /// Vanilla `FallingBlockEntity.isPickable`.
-    fn can_hit(&self) -> bool {
-        !self.entity.is_removed()
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {

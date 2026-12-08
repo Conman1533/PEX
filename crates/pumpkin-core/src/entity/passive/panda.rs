@@ -12,7 +12,7 @@ use pumpkin_data::entity::EntityType;
 use pumpkin_data::entity_variant::PandaGene;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -274,13 +274,6 @@ impl PandaEntity {
                 .add_goal(1, Box::new(hurt_by_target_goal()));
         };
 
-        // Vanilla `PandaHurtByTargetGoal`. Its alerting only reaches aggressive pandas, which is
-        // not modelled, so no others are alerted.
-        mob_arc.mob_entity.target_selector.add_goal(
-            1,
-            Box::new(RevengeGoal::new(true).continuing_while(panda_keeps_grudge)),
-        );
-
         mob_arc
     }
 
@@ -296,12 +289,6 @@ impl PandaEntity {
             pumpkin_data::tracked_data::panda::MAIN_GENE_ID,
             gene.id() as i8,
         );
-    }
-
-    /// Vanilla `Panda.getVariant`: the gene the panda shows.
-    #[must_use]
-    pub fn get_variant(&self) -> PandaGene {
-        PandaGene::get_variant_from_genes(self.get_main_gene(), self.get_hidden_gene())
     }
 
     #[must_use]
@@ -661,14 +648,6 @@ fn can_pick_up_and_eat(item: &ItemEntity) -> bool {
 }
 
 impl AgeableMob for PandaEntity {
-    /// Vanilla `Panda.finalizeSpawn`: a new group has a 20% baby chance.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        crate::entity::mob::spawn::ageable_group_or(group_data, true, 0.2)
-    }
-
     fn get_ageable_data(&self) -> &AgeableData {
         &self.ageable_data
     }

@@ -28,8 +28,6 @@ use super::{
     },
 };
 
-use crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood;
-
 pub mod rule;
 pub mod terrain;
 
@@ -213,40 +211,6 @@ impl<'a> MaterialRuleContext<'a> {
         } else {
             Some(rule.filler_block)
         }
-    }
-
-    /// Resolves the biome lazily from `surface_biomes` for the current block position.
-    pub const fn set_surface_biomes(&mut self, surface_biomes: &'a SurfaceBiomeNeighborhood) {
-        self.surface_biomes = Some(surface_biomes);
-    }
-
-    pub const fn set_biome(&mut self, biome: Option<&'static Biome>) {
-        self.biome = biome;
-    }
-
-    #[expect(
-        clippy::panic,
-        reason = "surface scheduling guarantees a complete 3x3 biome neighborhood"
-    )]
-    fn biome(&mut self, chunk: &ProtoChunk) -> &'static Biome {
-        if let Some(biome) = self.biome {
-            return biome;
-        }
-        let biome = self
-            .surface_biomes
-            .map_or(&Biome::PLAINS, |surface_biomes| {
-                let Some(biome_id) = chunk.get_terrain_gen_biome_id_from_neighborhood(
-                    surface_biomes,
-                    self.block_pos_x,
-                    self.block_pos_y,
-                    self.block_pos_z,
-                ) else {
-                    panic!("surface biome neighborhood must cover fuzzy biome lookup");
-                };
-                Biome::from_id(biome_id).unwrap_or(&Biome::PLAINS)
-            });
-        self.biome = Some(biome);
-        biome
     }
 
     fn sample_run_depth(&self) -> i32 {

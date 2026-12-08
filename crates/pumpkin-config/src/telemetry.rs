@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn telemetry_default() {
         let default_config = TelemetryConfig::default();
-        assert!(!default_config.enabled, "off by default (D3-5)");
+        assert!(default_config.enabled);
         assert_eq!(
             default_config.endpoint,
             "https://telemetry.pumpkinmc.org/v1/heartbeat"

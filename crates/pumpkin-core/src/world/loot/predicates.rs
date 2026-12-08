@@ -15,7 +15,6 @@ use pumpkin_util::loot_table::LootNumberProvider;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::random::RandomImpl;
 use serde_json::Value;
-use std::sync::atomic::Ordering::Relaxed;
 
 use super::{EntityBase, LootContextParameters, LootEntityTarget, Taggable, World, Xoroshiro};
 

@@ -48,8 +48,7 @@ impl Default for ServerLinksConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            // Vanilla sends no server links by default (D3-5).
-            bug_report: String::new(),
+            bug_report: "https://github.com/Pumpkin-MC/Pumpkin/issues".to_string(),
             support: String::new(),
             status: String::new(),
             feedback: String::new(),

@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
@@ -11,12 +11,15 @@ use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::{
     Entity, EntityBase,
-    ai::brain::{Brain, memory::PackedMemories},
+    ai::goal::{
+        active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, revenge::RevengeGoal,
+        swim::SwimGoal, wander_around::WanderAroundGoal,
+    },
+    living::LivingEntity,
     mob::{Mob, MobEntity, MobMetadata, hoglin::throw_target},
 };
 use crate::world::World;
-
-mod ai;
 
 pub struct ZoglinEntity {
     pub mob_entity: MobEntity,
@@ -58,10 +61,47 @@ impl ZoglinEntity {
         }
         mob_entity.living_entity.health.store(40.0);
 
-        Arc::new(Self {
+        let zoglin = Self {
             mob_entity,
             is_baby: AtomicBool::new(false),
-        })
+        };
+        let mob_arc = Arc::new(zoglin);
+        let mob_weak: Weak<dyn Mob> = {
+            let mob_arc: Arc<dyn Mob> = mob_arc.clone();
+            Arc::downgrade(&mob_arc)
+        };
+
+        {
+            let goal_selector = &mob_arc.mob_entity.goals_selector;
+
+            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            goal_selector.add_goal(4, Box::new(MeleeAttackGoal::new(1.0, true)));
+            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(1.0)));
+            goal_selector.add_goal(
+                6,
+                LookAtEntityGoal::with_default(mob_weak.clone(), &EntityType::PLAYER, 8.0),
+            );
+            goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
+
+            let target_selector = &mob_arc.mob_entity.target_selector;
+            target_selector.add_goal(1, Box::new(RevengeGoal::new(true)));
+            target_selector.add_goal(
+                2,
+                Box::new(ActiveTargetGoal::new(
+                    &mob_arc.mob_entity,
+                    &EntityType::PLAYER,
+                    10,
+                    true,
+                    false,
+                    Some(|target: &LivingEntity, _world: &World| {
+                        target.entity.entity_type != &EntityType::ZOGLIN
+                            && target.entity.entity_type != &EntityType::CREEPER
+                    }),
+                )),
+            );
+        };
+
+        mob_arc
     }
 
     #[must_use]
@@ -98,10 +138,6 @@ impl Mob for ZoglinEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
     fn finalize_spawn(
         &self,
         _world: &Arc<World>,
@@ -128,38 +164,11 @@ impl Mob for ZoglinEntity {
         self.set_baby(nbt.get_bool("IsBaby").unwrap_or(false));
     }
 
-    fn make_brain(&self, packed: &PackedMemories) -> Brain {
-        ai::make_brain(self, packed)
-    }
-
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        self.mob_entity.tick_brain(self);
-        ai::update_activity(self);
-    }
-
-    fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {
-        if let Some(attacker) = source {
-            ai::react_to_hurt(self, attacker);
-        }
-    }
-
-    fn before_melee_attack(&self, _target: &dyn EntityBase) {
-        let entity = &self.mob_entity.living_entity.entity;
-        entity.world.load().send_entity_status(
-            entity,
-            EntityStatus::StartAttacking,
-            ActorEventID::StartAttacking,
-        );
-        self.mob_entity
-            .living_entity
-            .make_sound(Sound::EntityZoglinAttack);
-    }
-
     fn on_attack(&self, target: &dyn EntityBase) {
         // Vanilla HoglinBase.hurtAndThrowTarget: babies don't throw.
         if self.is_baby() {
             return;
         }
-        throw_target(&self.mob_entity.living_entity, target);
+        throw_target(&self.mob_entity.living_entity.entity, target);
     }
 }

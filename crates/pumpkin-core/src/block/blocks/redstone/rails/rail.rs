@@ -19,7 +19,6 @@ use crate::world::World;
 use super::super::block_receives_redstone_power;
 use super::StraightRailShapeExt;
 use super::common::{can_place_rail_at, rail_placement_is_valid, update_flanking_rails_shape};
-use super::rail_state::RailState;
 use super::{HorizontalFacingRailExt, Rail, RailElevation, RailProperties};
 
 #[pumpkin_block("minecraft:rail")]

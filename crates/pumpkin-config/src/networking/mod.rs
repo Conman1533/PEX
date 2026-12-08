@@ -1,9 +1,7 @@
 use management::ManagementServerConfig;
 use proxy::ProxyConfig;
 use query::QueryConfig;
-use serde::de::{Error, Unexpected};
-use serde::{Deserialize, Deserializer, Serialize};
-use std::num::NonZero;
+use serde::{Deserialize, Serialize};
 
 use crate::LANBroadcastConfig;
 use bedrock::BedrockConfig;

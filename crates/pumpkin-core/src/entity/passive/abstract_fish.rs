@@ -16,7 +16,6 @@ use rand::RngExt;
 
 use super::water_animal::WaterAnimal;
 
-/// What every fish keeps beyond the mob: whether it came out of a bucket.
 #[derive(Default)]
 pub struct FishData {
     pub from_bucket: AtomicBool,
@@ -28,8 +27,6 @@ const SINK_SPEED: f64 = 0.005;
 const FLOP_HORIZONTAL: f32 = 0.05;
 const FLOP_VERTICAL: f32 = 0.4;
 
-/// Vanilla `AbstractFish`'s navigation and move control, in place of the walking
-/// ones every mob starts with.
 pub fn initialize_fish_movement(mob: &mut MobEntity) {
     let navigator = mob
         .navigator
@@ -46,8 +43,6 @@ const PANIC_SPEED: f64 = 1.25;
 const RANDOM_SWIM_SPEED: f64 = 1.0;
 const RANDOM_SWIM_INTERVAL: i32 = 40;
 
-/// Vanilla `AbstractFish.registerGoals`: panic when hurt, keep clear of players and
-/// swim to random spots. Schooling fish add `FollowFlockLeaderGoal` at 5.
 pub fn register_fish_goals(mob: &MobEntity) {
     use crate::entity::ai::{
         behavior::fleeing::{self, FISH_FLEES},
@@ -160,7 +155,6 @@ pub trait AbstractFish: WaterAnimal + crate::entity::bucketable::Bucketable {
         entity.set_default_dimensions(dimensions);
     }
 
-    /// Vanilla `WaterAnimal.baseTick`: out of water a fish runs out of air.
     fn fish_base_tick(&self, caller: &dyn crate::entity::EntityBase) {
         self.handle_air_supply(self.get_entity().air_supply.load(Relaxed), caller);
     }

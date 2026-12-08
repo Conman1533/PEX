@@ -365,29 +365,6 @@ impl Bucketable for AxolotlEntity {
 }
 
 impl AgeableMob for AxolotlEntity {
-    /// Vanilla `Axolotl.finalizeSpawn`: `AxolotlGroupData` never rolls a baby, but every axolotl
-    /// from the third of a group on is one.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        use crate::entity::mob::spawn::{
-            AgeableGroupData, DEFAULT_BABY_SPAWN_CHANCE, SpawnGroupData,
-        };
-        match group_data {
-            Some(SpawnGroupData::Ageable(group)) => {
-                if group.group_size >= 2 {
-                    self.set_baby(true);
-                }
-                Some(SpawnGroupData::Ageable(group))
-            }
-            _ => Some(SpawnGroupData::Ageable(AgeableGroupData::new(
-                false,
-                DEFAULT_BABY_SPAWN_CHANCE,
-            ))),
-        }
-    }
-
     fn get_ageable_data(&self) -> &AgeableData {
         &self.ageable_data
     }
@@ -435,31 +412,6 @@ impl Animal for AxolotlEntity {
 }
 
 impl Mob for AxolotlEntity {
-    fn swim_splash_sound(&self) -> pumpkin_data::sound::Sound {
-        pumpkin_data::sound::Sound::EntityAxolotlSplash
-    }
-
-    fn swim_sound(&self) -> pumpkin_data::sound::Sound {
-        pumpkin_data::sound::Sound::EntityAxolotlSwim
-    }
-
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        // Vanilla `Axolotl.playAmbientSound`: silent while playing dead.
-        if self.playing_dead.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        Some(if self.get_entity().is_in_water() {
-            pumpkin_data::sound::Sound::EntityAxolotlIdleWater
-        } else {
-            pumpkin_data::sound::Sound::EntityAxolotlIdleAir
-        })
-    }
-
-    /// Vanilla `Axolotl.removeWhenFarAway`; named axolotls are already persistent.
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
-        !self.is_from_bucket()
-    }
-
     fn as_ageable(&self) -> Option<&dyn AgeableMob> {
         Some(self)
     }

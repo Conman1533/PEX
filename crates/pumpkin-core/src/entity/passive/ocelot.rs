@@ -23,7 +23,7 @@ use crate::entity::{
     ai::goal::{Controls, Goal, GoalReach, swim::SwimGoal, tempt::TemptGoal},
     ai::target_match::TargetMatch,
     mob::{Mob, MobEntity},
-    passive::{animal::Animal, turtle::baby_on_land_selector},
+    passive::animal::Animal,
     player::Player,
 };
 
@@ -113,45 +113,6 @@ impl crate::entity::ageable::AgeableMob for OcelotEntity {
     fn default_baby_spawn_chance(&self) -> f32 {
         crate::entity::ageable::OCELOT_BABY_SPAWN_CHANCE
     }
-}
-
-impl AgeableMob for OcelotEntity {
-    /// Vanilla `Ocelot.finalizeSpawn`: every ocelot after the first of a group is a kitten.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        crate::entity::mob::spawn::ageable_group_or(group_data, true, 1.0)
-    }
-
-    fn get_ageable_data(&self) -> &AgeableData {
-        &self.ageable_data
-    }
-}
-
-/// Vanilla `Ocelot.customServerAiStep` and its copy in `Cat`: a feline creeps at the tempt
-/// speed and sprints at the flee speed. The crouch is cosmetic, so the hitbox stays put.
-pub(crate) fn feline_server_ai_step(mob_entity: &MobEntity) {
-    const CROUCH_SPEED: f64 = 0.6;
-    const SPRINT_SPEED: f64 = 1.33;
-    let (moving, speed) = {
-        let navigator = mob_entity
-            .navigator
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (!navigator.is_idle(), navigator.get_speed_modifier())
-    };
-    let living = &mob_entity.living_entity;
-    // The speeds are the goals' own constants, so exact comparison is intended.
-    let (pose, sprinting) = if moving && speed == CROUCH_SPEED {
-        (EntityPose::Crouching, false)
-    } else if moving && speed == SPRINT_SPEED {
-        (EntityPose::Standing, true)
-    } else {
-        (EntityPose::Standing, false)
-    };
-    living.entity.set_pose_keep_dimensions(pose);
-    living.set_sprinting(sprinting);
 }
 
 impl Mob for OcelotEntity {

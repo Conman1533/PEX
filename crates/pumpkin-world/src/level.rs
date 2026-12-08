@@ -8,15 +8,11 @@ use crate::{
         io::{
             Dirtiable, FileIO, LoadedData,
             file_manager::{ChunkFileManager, LevelFileIO},
-            log_save_failure,
         },
         palette::has_random_ticking_fluid,
     },
     generation::get_world_gen_with_all_settings,
-    tick::{
-        OrderedTick, ScheduledTick, TickPriority, order, scheduler::ChunkTickScheduler,
-        sort_and_cap,
-    },
+    tick::{OrderedTick, ScheduledTick, TickPriority, order},
     world::WorldPortalExt,
 };
 use arc_swap::ArcSwap;
@@ -264,20 +260,14 @@ impl Level {
         let target_format =
             crate::chunk::io::converter::RegionFormat::from_config(&level_config.chunk);
         for folder in [&level_folder.region_folder, &level_folder.entities_folder] {
-            match crate::chunk::io::converter::convert_folder(folder, &level_config.chunk) {
+            match crate::chunk::io::converter::convert_folder(folder, &level_config.chunk, true) {
                 Ok(stats) if stats.regions_converted > 0 => {
                     info!(
-                        "Converted {} region(s) ({} chunk(s)) in {} to {} format; the old files are in {}",
+                        "Converted {} region(s) ({} chunk(s)) in {} to {} format",
                         stats.regions_converted,
                         stats.chunks_converted,
                         folder.display(),
-                        target_format.name(),
-                        stats
-                            .backup_folders
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        target_format.name()
                     );
                 }
                 Ok(_) => {}
@@ -684,13 +674,6 @@ impl Level {
         for pos in scheduled_chunk_pos {
             if let Some(chunk) = self.loaded_chunks.get(&pos) {
                 let chunk = chunk.value();
-                // Vanilla only runs ticks in chunks it simulates (`LevelTicks.tickCheck`), but
-                // their trigger tick keeps counting, so a skipped tick is overdue, not paused.
-                if !active_chunks.contains(&pos) {
-                    chunk.block_ticks.skip_tick();
-                    chunk.fluid_ticks.skip_tick();
-                    continue;
-                }
                 ticks.block_ticks.append(&mut chunk.block_ticks.step_tick());
                 ticks.fluid_ticks.append(&mut chunk.fluid_ticks.step_tick());
 
@@ -703,27 +686,10 @@ impl Level {
             }
         }
 
-        for tick in sort_and_cap(&mut ticks.block_ticks) {
-            self.carry_over_tick(tick, |chunk| &chunk.block_ticks);
-        }
-        for tick in sort_and_cap(&mut ticks.fluid_ticks) {
-            self.carry_over_tick(tick, |chunk| &chunk.fluid_ticks);
-        }
+        ticks.block_ticks.sort_unstable();
+        ticks.fluid_ticks.sort_unstable();
 
         ticks
-    }
-
-    /// Puts back a tick over `MAX_TICKS_PER_GAME_TICK`, so it runs in the next game tick.
-    fn carry_over_tick<T: std::hash::Hash + Eq>(
-        &self,
-        tick: OrderedTick<&'static T>,
-        scheduler: impl Fn(&ChunkData) -> &ChunkTickScheduler<&'static T>,
-    ) {
-        let pos = tick.position.chunk_position();
-        if let Some(chunk) = self.loaded_chunks.get(&pos) {
-            scheduler(chunk.value()).carry_over([tick]);
-            self.chunks_with_scheduled_ticks.insert(pos);
-        }
     }
 
     pub fn clean_entity_chunk(self: &Arc<Self>, chunk: &Vector2<i32>) {
@@ -1026,7 +992,7 @@ impl Level {
             .save_chunks(&level_folder, chunks_to_write)
             .await
         {
-            log_save_failure(format_args!("Failed writing Chunk to disk {error}"));
+            error!("Failed writing Chunk to disk {error}");
         }
     }
 
@@ -1043,7 +1009,7 @@ impl Level {
             .save_chunks(&level_folder, chunks_to_write)
             .await
         {
-            log_save_failure(format_args!("Failed writing Chunk to disk {error}"));
+            error!("Failed writing Chunk to disk {error}");
         }
     }
 
@@ -1067,39 +1033,6 @@ impl Level {
         self.loaded_entity_chunks
             .get(coordinates)
             .map(|x| f(x.value()))
-    }
-
-    /// Vanilla `StructureManager.getStructureWithPieceAt(pos, structure).isValid()`, as the
-    /// `minecraft:location` predicate's `structures` uses it: whether a piece of a `structure`
-    /// start referenced by the chunk at `position` contains it. Only loaded chunks are read.
-    #[must_use]
-    pub fn is_inside_structure(&self, position: &BlockPos, structure: &str) -> bool {
-        let (chunk, _) = position.chunk_and_chunk_relative_position();
-        let Some(mut starts) = self.read_chunk_sync(&chunk, |chunk| {
-            chunk
-                .passthrough
-                .get_compound("structures")
-                .and_then(|structures| structures.get_compound("References"))
-                .and_then(|references| references.get_long_array(structure))
-                .map(<[i64]>::to_vec)
-                .unwrap_or_default()
-        }) else {
-            return false;
-        };
-        let own = crate::generation::structure::save::pack_chunk_pos(chunk.x, chunk.y);
-        if !starts.contains(&own) {
-            starts.push(own);
-        }
-        starts.into_iter().any(|packed| {
-            let start_chunk = Vector2::new(packed as i32, (packed >> 32) as i32);
-            self.read_chunk_sync(&start_chunk, |chunk| {
-                chunk
-                    .passthrough
-                    .get_compound("structures")
-                    .is_some_and(|structures| start_has_piece_at(structures, structure, position))
-            })
-            .unwrap_or(false)
-        })
     }
 
     pub fn get_rough_biome(&self, position: &BlockPos) -> &'static Biome {
@@ -1195,12 +1128,11 @@ impl Level {
         &self,
         block: &Block,
         block_pos: BlockPos,
-        delay: i32,
+        delay: u8,
         priority: TickPriority,
     ) {
         let tick_order = order::next_entity_order()
-            .unwrap_or_else(|| self.schedule_tick_counts.fetch_add(1, Ordering::Relaxed))
-            .cast_signed();
+            .unwrap_or_else(|| self.schedule_tick_counts.fetch_add(1, Ordering::Relaxed));
         let scheduled_tick = ScheduledTick {
             delay,
             position: block_pos,
@@ -1224,12 +1156,11 @@ impl Level {
         &self,
         fluid: &'static Fluid,
         block_pos: BlockPos,
-        delay: i32,
+        delay: u8,
         priority: TickPriority,
     ) {
         let tick_order = order::next_entity_order()
-            .unwrap_or_else(|| self.schedule_tick_counts.fetch_add(1, Ordering::Relaxed))
-            .cast_signed();
+            .unwrap_or_else(|| self.schedule_tick_counts.fetch_add(1, Ordering::Relaxed));
         let scheduled_tick = ScheduledTick {
             delay,
             position: block_pos,
@@ -1246,23 +1177,6 @@ impl Level {
         {
             self.chunks_with_scheduled_ticks.insert(chunk_pos);
         }
-    }
-
-    /// Vanilla `LevelTicks.willTickThisTick` for block ticks.
-    pub fn will_block_tick_this_tick(&self, block_pos: &BlockPos, block: &Block) -> bool {
-        let block = Block::from_id(block.id);
-        self.read_chunk_sync(&block_pos.chunk_position(), |chunk| {
-            chunk.block_ticks.will_tick_this_tick(*block_pos, block)
-        })
-        .unwrap_or(false)
-    }
-
-    /// Marks a block tick collected for this game tick as run.
-    pub fn mark_block_tick_run(&self, block_pos: &BlockPos, block: &Block) {
-        let block = Block::from_id(block.id);
-        self.read_chunk_sync(&block_pos.chunk_position(), |chunk| {
-            chunk.block_ticks.mark_run(*block_pos, block);
-        });
     }
 
     pub fn is_block_tick_scheduled(&self, block_pos: &BlockPos, block: &Block) -> bool {
@@ -1393,137 +1307,5 @@ mod tests {
 
         let end_level = Level::from_root_folder(&config, root.clone(), 0, Dimension::THE_END);
         assert_eq!(end_level.level_folder.dim_folder, root.join("DIM1"));
-    }
-
-    #[tokio::test]
-    async fn scheduled_ticks_wait_for_inactive_chunks() {
-        let temp_dir = TempDir::new().unwrap();
-        let level = Level::from_root_folder(
-            &LevelConfig::default(),
-            temp_dir.path().to_path_buf(),
-            0,
-            Dimension::OVERWORLD,
-        );
-        let chunk_pos = Vector2::new(2, 3);
-        let block_pos = BlockPos::new(32, 64, 48);
-        let fluid_pos = BlockPos::new(33, 64, 48);
-        level
-            .loaded_chunks
-            .insert(chunk_pos, ChunkData::empty_sync(chunk_pos.x, chunk_pos.y));
-        level.schedule_block_tick(&Block::STONE, block_pos, 0, TickPriority::Normal);
-        level.schedule_fluid_tick(&Fluid::WATER, fluid_pos, 0, TickPriority::Normal);
-
-        let inactive = FxHashSet::default();
-        assert!(level.get_tick_data(&inactive, 0).block_ticks.is_empty());
-        assert!(level.get_tick_data(&inactive, 0).fluid_ticks.is_empty());
-
-        let active = FxHashSet::from_iter([chunk_pos]);
-        let ticks = level.get_tick_data(&active, 0);
-        assert_eq!(ticks.block_ticks.len(), 1);
-        assert_eq!(ticks.fluid_ticks.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn scheduled_ticks_wait_for_active_chunk() {
-        let temp_dir = TempDir::new().unwrap();
-        let level = Level::from_root_folder(
-            &LevelConfig::default(),
-            temp_dir.path().to_path_buf(),
-            0,
-            Dimension::OVERWORLD,
-        );
-        let pos = Vector2::new(0, 0);
-        level
-            .loaded_chunks
-            .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
-        level.schedule_block_tick(
-            &Block::STONE,
-            BlockPos::new(0, 64, 0),
-            1,
-            TickPriority::Normal,
-        );
-
-        let inactive = FxHashSet::default();
-        assert!(level.get_tick_data(&inactive, 0).block_ticks.is_empty());
-        assert!(level.chunks_with_scheduled_ticks.contains(&pos));
-
-        let active = FxHashSet::from_iter([pos]);
-        assert_eq!(level.get_tick_data(&active, 0).block_ticks.len(), 1);
-
-        // An unloaded chunk is dropped even when inactive; it re-registers when it loads.
-        level.schedule_block_tick(
-            &Block::STONE,
-            BlockPos::new(0, 64, 0),
-            1,
-            TickPriority::Normal,
-        );
-        level.loaded_chunks.remove(&pos);
-        level.get_tick_data(&inactive, 0);
-        assert!(!level.chunks_with_scheduled_ticks.contains(&pos));
-    }
-}
-
-/// Whether the `structure` start in a chunk's `structures` compound has a piece whose `BB`
-/// (`[min_x, min_y, min_z, max_x, max_y, max_z]`, inclusive) contains `position`
-/// (vanilla `StructureManager.structureHasPieceAt`).
-fn start_has_piece_at(
-    structures: &pumpkin_nbt::compound::NbtCompound,
-    structure: &str,
-    position: &BlockPos,
-) -> bool {
-    let p = position.0;
-    structures
-        .get_compound("starts")
-        .and_then(|starts| starts.get_compound(structure))
-        .and_then(|start| start.get_list("Children"))
-        .is_some_and(|children| {
-            children.iter().any(|child| {
-                let pumpkin_nbt::tag::NbtTag::Compound(piece) = child else {
-                    return false;
-                };
-                piece.get_int_array("BB").is_some_and(|bb| {
-                    bb.len() == 6
-                        && (bb[0]..=bb[3]).contains(&p.x)
-                        && (bb[1]..=bb[4]).contains(&p.y)
-                        && (bb[2]..=bb[5]).contains(&p.z)
-                })
-            })
-        })
-}
-
-#[cfg(test)]
-mod structure_piece_tests {
-    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-    use pumpkin_util::math::position::BlockPos;
-
-    use super::start_has_piece_at;
-
-    #[test]
-    fn a_position_is_inside_a_structure_only_within_a_piece() {
-        let mut piece = NbtCompound::new();
-        piece.put("BB", NbtTag::IntArray(vec![0, 60, 0, 9, 70, 9]));
-        let mut start = NbtCompound::new();
-        start.put_list("Children", vec![NbtTag::Compound(piece)]);
-        let mut starts = NbtCompound::new();
-        starts.put_compound("minecraft:end_city", start);
-        let mut structures = NbtCompound::new();
-        structures.put_compound("starts", starts);
-
-        let inside = BlockPos::new(9, 70, 0);
-        assert!(start_has_piece_at(
-            &structures,
-            "minecraft:end_city",
-            &inside
-        ));
-        assert!(!start_has_piece_at(
-            &structures,
-            "minecraft:fortress",
-            &inside
-        ));
-        assert!(!start_has_piece_at(
-            &structures,
-            "minecraft:end_city",
-            &BlockPos::new(10, 70, 0)
-        ));
     }
 }

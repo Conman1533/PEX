@@ -1,14 +1,13 @@
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use futures::future::join_all;
-use pumpkin_util::background_event;
 use pumpkin_util::math::vector2::Vector2;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -32,31 +31,6 @@ use super::{FileIO, LoadedData, RegionFile, region_chunk_index, region_of, run_b
 
 /// A region nobody touched for this long is closed, once its staged chunks are written.
 const REGION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Logs one region read batch: waiting for the region's save lock, reading from disk,
-/// decoding on Rayon, and the whole batch.
-fn emit_region_read(at: SystemTime, path: &Path, chunks: usize, phases: [Duration; 4]) {
-    background_event::emit("region_read", at, || {
-        let [lock, read, decode, total] = phases.map(|d| d.as_secs_f64() * 1000.0);
-        format!(
-            "file={} chunks={chunks} lock_ms={lock:.2} read_ms={read:.2} decode_ms={decode:.2} ms={total:.2}",
-            path.display()
-        )
-    });
-}
-
-/// Logs a chunk that couldn't be read; the caller then generates it again, like vanilla's
-/// `ChunkMap.reportChunkLoadFailure`.
-fn report_load_failure<T: Send>(path: &Path, loaded: &LoadedData<T, ChunkReadingError>) {
-    if let LoadedData::Error((pos, err)) = loaded {
-        error!(
-            "Failed to load chunk {},{} from {}: {err}",
-            pos.x,
-            pos.y,
-            path.display()
-        );
-    }
-}
 
 pub(crate) trait PathFromLevelFolder {
     fn file_path(folder: &LevelFolder, file_name: &str) -> PathBuf;
@@ -177,23 +151,21 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         }
         let positions: Vec<_> = pending_chunks.iter().map(|(pos, _)| *pos).collect();
         run_blocking(move || {
-            crate::background_pool().install(|| {
-                pending_chunks
-                    .into_par_iter()
-                    .map(|(pos, chunk)| {
-                        // Loading consumes entity and block-entity NBT; keep the retry source intact.
-                        let loaded = R::serialize_chunk(&*chunk)
-                            .map_err(|err| {
-                                ChunkReadingError::IoError(std::io::Error::other(err.to_string()))
-                            })
-                            .and_then(|nbt| D::from_bytes(&nbt, pos));
-                        match loaded {
-                            Ok(chunk) => LoadedData::Loaded(Arc::new(chunk)),
-                            Err(err) => LoadedData::Error((pos, err)),
-                        }
-                    })
-                    .collect()
-            })
+            pending_chunks
+                .into_par_iter()
+                .map(|(pos, chunk)| {
+                    // Loading consumes entity and block-entity NBT; keep the retry source intact.
+                    let loaded = R::serialize_chunk(&*chunk)
+                        .map_err(|err| {
+                            ChunkReadingError::IoError(std::io::Error::other(err.to_string()))
+                        })
+                        .and_then(|nbt| D::from_bytes(&nbt, pos));
+                    match loaded {
+                        Ok(chunk) => LoadedData::Loaded(Arc::new(chunk)),
+                        Err(err) => LoadedData::Error((pos, err)),
+                    }
+                })
+                .collect()
         })
         .await
         .unwrap_or_else(|err| {
@@ -232,23 +204,20 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         let retry = chunks.clone();
         let entry = self.clone();
         let result = run_blocking(move || {
-            let encoded: Vec<_> = crate::background_pool().install(|| {
-                chunks
-                    .into_par_iter()
-                    .map(|(index, chunk)| {
-                        // A mutation during serialization must mark the chunk dirty again.
-                        chunk.mark_dirty(false);
-                        let nbt = R::serialize_chunk(&*chunk).map_err(|err| {
-                            ChunkWritingError::ChunkSerializingError(err.to_string())
-                        })?;
-                        let hash = xxh64(&nbt, 0);
-                        if entry.hashes[index].load(Ordering::Relaxed) == hash {
-                            return Ok(None);
-                        }
-                        R::encode_chunk(nbt, &config).map(|chunk| Some((index, hash, chunk)))
-                    })
-                    .collect()
-            });
+            let encoded: Vec<_> = chunks
+                .into_par_iter()
+                .map(|(index, chunk)| {
+                    // A mutation during serialization must mark the chunk dirty again.
+                    chunk.mark_dirty(false);
+                    let nbt = R::serialize_chunk(&*chunk)
+                        .map_err(|err| ChunkWritingError::ChunkSerializingError(err.to_string()))?;
+                    let hash = xxh64(&nbt, 0);
+                    if entry.hashes[index].load(Ordering::Relaxed) == hash {
+                        return Ok(None);
+                    }
+                    R::encode_chunk(nbt, &config).map(|chunk| Some((index, hash, chunk)))
+                })
+                .collect();
             let Some(state) = entry.state() else {
                 return Ok(());
             };
@@ -411,7 +380,6 @@ where
 {
     type Data = Arc<D>;
 
-    #[expect(clippy::too_many_lines)]
     async fn fetch_chunks<'a>(
         &'a self,
         folder: &'a LevelFolder,
@@ -426,15 +394,11 @@ where
         let region_tasks = regions_chunks.into_iter().map(|(region, chunks)| {
             let stream = stream.clone();
             async move {
-                let at = SystemTime::now();
-                let start = Instant::now();
                 let path = D::file_path(folder, &R::file_name(region));
                 let entry = self.entry(region, path.clone());
                 let save = entry.save_lock.lock().await;
-                let lock_elapsed = start.elapsed();
                 let mut disk_chunks = chunks;
                 for loaded in entry.read_pending(&mut disk_chunks).await {
-                    report_load_failure(&path, &loaded);
                     if stream.send(loaded).await.is_err() {
                         return;
                     }
@@ -456,7 +420,6 @@ where
                 }
 
                 let read_entry = entry.clone();
-                let t_read = Instant::now();
                 let Ok(raw_chunks) = run_blocking(move || {
                     let Some(state) = read_entry.state() else {
                         return Vec::new();
@@ -475,13 +438,9 @@ where
                     return;
                 };
                 drop(save);
-                let read_elapsed = t_read.elapsed();
-                let disk_count = raw_chunks.len();
 
-                let t_decode = Instant::now();
                 let (tx, mut rx) = mpsc::channel(raw_chunks.len().max(1));
-                let dimension = crate::datafix::dimension_of_folder(folder);
-                crate::background_pool().spawn(move || {
+                rayon::spawn(move || {
                     raw_chunks.into_par_iter().for_each(|(pos, nbt)| {
                         let loaded = match nbt {
                             Ok(None) => LoadedData::Missing(pos),
@@ -495,7 +454,7 @@ where
                                         Ordering::Relaxed,
                                         Ordering::Relaxed,
                                     );
-                                    match D::from_bytes_in(&nbt, pos, &dimension) {
+                                    match D::from_bytes(&nbt, pos) {
                                         Ok(chunk) => LoadedData::Loaded(Arc::new(chunk)),
                                         Err(err) => LoadedData::Error((pos, err)),
                                     }
@@ -508,18 +467,10 @@ where
                 });
 
                 while let Some(item) = rx.recv().await {
-                    report_load_failure(&path, &item);
                     if stream.send(item).await.is_err() {
                         return;
                     }
                 }
-                let phases = [
-                    lock_elapsed,
-                    read_elapsed,
-                    t_decode.elapsed(),
-                    start.elapsed(),
-                ];
-                emit_region_read(at, &path, disk_count, phases);
             }
         });
 
@@ -865,72 +816,6 @@ mod tests {
         let reopened = AnvilRegion::open(&entities.join("r.0.0.mca"), Vector2::new(0, 0)).unwrap();
         let nbt = AnvilRegion::decode_chunk(reopened.read_chunk(0).unwrap().unwrap()).unwrap();
         let chunk = ChunkEntityData::from_bytes(&nbt, Vector2::new(0, 0)).unwrap();
-        assert_eq!(*chunk.data.lock().unwrap(), vec![entity]);
-    }
-
-    /// Holds every worker of the global Rayon pool, the tick's pool, until dropped.
-    struct BusyTickPool(Arc<(Mutex<bool>, std::sync::Condvar)>);
-
-    impl BusyTickPool {
-        fn occupy() -> Self {
-            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let workers = rayon::current_num_threads();
-            for _ in 0..workers {
-                let gate = gate.clone();
-                let started = started.clone();
-                rayon::spawn(move || {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    let (open, wake) = &*gate;
-                    let mut open = open.lock().unwrap();
-                    while !*open {
-                        open = wake.wait(open).unwrap();
-                    }
-                });
-            }
-            while started.load(Ordering::SeqCst) < workers {
-                std::thread::yield_now();
-            }
-            Self(gate)
-        }
-    }
-
-    impl Drop for BusyTickPool {
-        fn drop(&mut self) {
-            *self.0.0.lock().unwrap() = true;
-            self.0.1.notify_all();
-        }
-    }
-
-    #[tokio::test]
-    async fn region_io_does_not_queue_behind_the_tick_pool() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let folder = folder(dir.path());
-        let manager =
-            ChunkFileManager::<AnvilRegion, ChunkEntityData>::new(AnvilChunkConfig::default());
-        let chunk = Arc::new(entity_chunk(0));
-        let mut entity = pumpkin_nbt::compound::NbtCompound::new();
-        entity.put_string("id", "minecraft:item".into());
-        chunk.data.lock().unwrap().push(entity.clone());
-
-        let busy = BusyTickPool::occupy();
-        let loaded = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            manager
-                .save_chunks(&folder, vec![(Vector2::new(0, 0), chunk)])
-                .await
-                .unwrap();
-            let (tx, mut rx) = mpsc::channel(1);
-            manager
-                .fetch_chunks(&folder, &[Vector2::new(0, 0)], tx)
-                .await;
-            rx.recv().await
-        })
-        .await;
-        drop(busy);
-
-        let Ok(Some(LoadedData::Loaded(chunk))) = loaded else {
-            panic!("region write and read waited for the tick's pool");
-        };
         assert_eq!(*chunk.data.lock().unwrap(), vec![entity]);
     }
 

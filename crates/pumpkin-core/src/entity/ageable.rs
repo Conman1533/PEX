@@ -1,6 +1,4 @@
-use pumpkin_data::particle::Particle;
 use pumpkin_data::tracked_data;
-use pumpkin_util::math::vector3::Vector3;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::entity::mob::Mob;
@@ -88,20 +86,6 @@ pub fn set_age_locked(
 
 pub trait AgeableMob: Mob {
     fn get_ageable_data(&self) -> &AgeableData;
-
-    /// The `AgeableMobGroupData` this mob's vanilla `finalizeSpawn` hands to
-    /// `AgeableMob.finalizeSpawn`. By default a new group with a 5% baby chance when there is
-    /// none.
-    fn ageable_spawn_group(
-        &self,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        crate::entity::mob::spawn::ageable_group_or(
-            group_data,
-            true,
-            crate::entity::mob::spawn::DEFAULT_BABY_SPAWN_CHANCE,
-        )
-    }
 
     fn get_baby_start_age(&self) -> i32 {
         BABY_START_AGE
@@ -251,8 +235,7 @@ pub trait AgeableMob: Mob {
         if forced {
             data.forced_age.fetch_add(delta, Relaxed);
             if data.forced_age_timer.load(Relaxed) == 0 {
-                data.forced_age_timer
-                    .store(FORCED_AGE_PARTICLE_TICKS, Relaxed);
+                data.forced_age_timer.store(40, Relaxed);
             }
         }
 
@@ -286,7 +269,6 @@ pub trait AgeableMob: Mob {
         true
     }
 
-    /// Vanilla `AgeableMob.aiStep`.
     fn ageable_ai_step(&self) {
         self.tick_age_lock_particle_timer();
         if self.can_age_up() {
@@ -297,10 +279,4 @@ pub trait AgeableMob: Mob {
             self.set_age(age);
         }
     }
-}
-
-/// Vanilla `AgeableMob.getSpeedUpSecondsWhenFeeding`.
-#[must_use]
-pub fn get_speed_up_seconds_when_feeding(ticks_until_adult: i32) -> i32 {
-    (ticks_until_adult as f32 / 20.0 * 0.1) as i32
 }

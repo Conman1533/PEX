@@ -25,24 +25,21 @@ use crate::{
 
 const MIN_TADPOLES_SPAWN: u8 = 2;
 const MAX_TADPOLES_SPAWN: u8 = 5;
-/// Vanilla `FrogspawnBlock.MIN_HATCH_TICK_DELAY` and `MAX_HATCH_TICK_DELAY`.
-const HATCH_DELAY: std::ops::Range<i32> = 3600..12000;
+/// Clamped to `u8::MAX` due to Pumpkin's block tick delay representation.
+const HATCH_DELAY: u8 = u8::MAX;
 
 #[pumpkin_block("minecraft:frogspawn")]
 pub struct FrogspawnBlock;
 
 impl FrogspawnBlock {
-    /// Vanilla `FrogspawnBlock.mayPlaceOn`. The fluid tag lists only still `water`, so the
-    /// fluid below must be read as `FluidState.getType()` (still for a source), not as the
-    /// flowing family `World::get_fluid` returns.
     #[must_use]
     pub fn may_place_on_world(world: &World, pos: &BlockPos) -> bool {
         let below_pos = pos.down();
-        let below_state = world.get_block_state_id(&below_pos);
-        let below_fluid = World::get_fluid_type_from_state_id(below_state);
-        let below_block = below_state.to_block();
+        let (below_fluid, below_fluid_state) = world.get_fluid_and_fluid_state(&below_pos);
+        let below_block = world.get_block(&below_pos);
         let above_fluid = world.get_fluid(pos);
-        (below_fluid.has_tag(&tag::Fluid::MINECRAFT_SUPPORTS_FROGSPAWN)
+        ((below_fluid.has_tag(&tag::Fluid::MINECRAFT_SUPPORTS_FROGSPAWN)
+            && below_fluid_state.is_source)
             || below_block.has_tag(&tag::Block::MINECRAFT_SUPPORTS_FROGSPAWN))
             && *above_fluid == Fluid::EMPTY
     }
@@ -72,7 +69,7 @@ impl BlockBehaviour for FrogspawnBlock {
         args.world.schedule_block_tick(
             args.block,
             *args.position,
-            rand::rng().random_range(HATCH_DELAY),
+            HATCH_DELAY,
             TickPriority::Normal,
         );
     }

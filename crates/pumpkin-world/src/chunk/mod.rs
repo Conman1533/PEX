@@ -152,9 +152,6 @@ pub struct ChunkData {
     pub status: ChunkStatus,
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
     pub dirty: AtomicBool,
-    /// Counts edits to what the chunk packet carries (blocks, biomes, heightmaps, block
-    /// entities, light), so an encoded packet is reused only while it is current.
-    pub change_count: AtomicU64,
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// Root tags this server does not model, kept verbatim so a save does not
@@ -234,15 +231,6 @@ impl ChunkSections {
 pub struct ChunkLight {
     pub sky_light: Box<[LightContainer]>,
     pub block_light: Box<[LightContainer]>,
-}
-
-impl ChunkLight {
-    /// Drops the arrays of sections that hold one light level everywhere.
-    pub fn compact(&mut self) {
-        for section in self.sky_light.iter_mut().chain(self.block_light.iter_mut()) {
-            section.compact();
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -733,7 +721,6 @@ impl ChunkData {
             status: ChunkStatus::Full,
             blending_data: None,
             dirty: std::sync::atomic::AtomicBool::new(false),
-            change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
@@ -785,7 +772,6 @@ impl ChunkData {
         if old != block_state_id {
             let state = BlockState::from_id(block_state_id);
             self.update_heightmap(relative_x, relative_y, relative_z, state);
-            self.mark_changed();
         }
         Some(old)
     }
@@ -896,9 +882,6 @@ impl ChunkData {
             for (x, z) in changed_columns {
                 self.populate_heightmaps(&mut heightmap, highest_non_empty_subchunk, x, z);
             }
-        }
-        if modified {
-            self.mark_changed();
         }
 
         results

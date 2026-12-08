@@ -1,9 +1,9 @@
 use pumpkin_data::{
     Block,
     block_properties::{
-        ComparatorLikeProperties, CopperBulbLikeProperties, EastRedstone, Facing, HorizontalFacing,
-        ModeComparator, NorthRedstone, ObserverLikeProperties, RedstoneOreLikeProperties,
-        RedstoneWireLikeProperties, SouthRedstone, WestRedstone,
+        ComparatorLikeProperties, CopperBulbLikeProperties, EastRedstone, HorizontalFacing,
+        ModeComparator, NorthRedstone, RedstoneOreLikeProperties, RedstoneWireLikeProperties,
+        SouthRedstone, WestRedstone,
     },
 };
 use pumpkin_gametest::{GameTestContext, GameTestResult};

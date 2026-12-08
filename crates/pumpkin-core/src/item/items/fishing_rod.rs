@@ -8,7 +8,6 @@ use crate::entity::projectile::fishing_bobber::FishingBobberEntity;
 use crate::item::{ItemBehaviour, ItemMetadata};
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
@@ -23,26 +22,16 @@ impl ItemMetadata for FishingRodItem {
     }
 }
 
-/// Vanilla `FishingRodItem.use` randomises the bobber sound pitch as
-/// `0.4 / (random * 0.4 + 0.8)`, so the throw and retrieve sounds vary around 0.4.
-fn bobber_sound_pitch(random: f32) -> f32 {
-    0.4 / (random * 0.4 + 0.8)
-}
-
 impl ItemBehaviour for FishingRodItem {
     fn normal_use(&self, item: &Item, player: &Player) {
         let (yaw, pitch) = player.rotation();
-        let hand = hand_holding(player, item);
-        self.normal_use_with_hand(item, player, yaw, pitch, hand);
+        self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
     fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
         let world = player.world();
-        let inventory = player.inventory();
-        let used_item = inventory.get_stack_in_hand(hand);
-        let equipment_slot = EquipmentSlot::from_hand(hand);
-
         let bobber_id = player.fishing_bobber.load(Ordering::Relaxed);
+        let rod = player.inventory().get_stack_in_hand(hand);
 
         if bobber_id == -1 {
             // Cast
@@ -98,12 +87,10 @@ impl ItemBehaviour for FishingRodItem {
             player.increment_stat(StatisticCategory::Used, i32::from(item.id), 1);
         } else {
             // Reel in
+            let mut dmg = 0;
             if let Some(bobber_base) = world.get_entity_by_id(bobber_id) {
                 if let Some(bobber) = bobber_base.cast_any().downcast_ref::<FishingBobberEntity>() {
-                    let damage = bobber.reel_in(player, &used_item, hand);
-                    if damage > 0 {
-                        player.damage_item_in_slot(&equipment_slot, damage);
-                    }
+                    dmg = bobber.reel_in(player, &rod);
                 }
                 bobber_base.get_entity().remove();
             }

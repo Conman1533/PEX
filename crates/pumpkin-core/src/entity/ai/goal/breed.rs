@@ -57,10 +57,6 @@ impl BreedGoal {
             return None;
         }
 
-    /// Vanilla `BreedGoal.getFreePartner`: the closest animal this one can mate with that is not
-    /// panicking.
-    fn get_free_partner(mob: &dyn Mob) -> Option<Arc<dyn EntityBase>> {
-        let animal = mob.as_animal()?;
         let entity = mob.get_entity();
         let world = entity.world.load();
         // Vanilla `PARTNER_TARGETING`: 8 blocks, seen or not, an invisible partner counts less.
@@ -207,7 +203,7 @@ impl Goal for BreedGoal {
                 }
             }
         }
-        let searching = !running && mob_entity.is_in_love();
+        let searching = !running && mob_entity.is_breeding_ready() && mob_entity.is_in_love();
         Some(GoalReach {
             entities: if searching { PARTNER_RANGE } else { 0.0 },
             speed: if running || searching {
@@ -221,7 +217,8 @@ impl Goal for BreedGoal {
     }
 
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        if !mob.get_mob_entity().is_in_love() {
+        let mob_entity = mob.get_mob_entity();
+        if !mob_entity.is_breeding_ready() || !mob_entity.is_in_love() {
             return false;
         }
 
@@ -233,12 +230,12 @@ impl Goal for BreedGoal {
         let Some(mate) = self.mate.as_ref().and_then(Weak::upgrade) else {
             return false;
         };
-        partner.get_entity().is_alive()
-            && partner
-                .get_mob()
-                .is_some_and(|partner| partner.get_mob_entity().is_in_love())
-            && self.love_time < LOVE_TIME
-            && !partner.is_panicking()
+
+        if !mate.get_entity().is_alive() || mate.is_panicking() {
+            return false;
+        }
+
+        mate.is_in_love() && self.timer < 60
     }
 
     fn start(&mut self, _mob: &dyn Mob) {
@@ -254,25 +251,10 @@ impl Goal for BreedGoal {
         let Some(mate) = self.mate.as_ref().and_then(Weak::upgrade) else {
             return;
         };
+
         let mob_entity = mob.get_mob_entity();
-        mob_entity
-            .look_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .look_at_entity_with_range(&partner, 10.0, mob.get_max_look_pitch_change());
+        let mate_pos = mate.get_entity().pos.load();
 
-        let pos = mob.get_entity().pos.load();
-        let partner_pos = partner.get_entity().pos.load();
-        mob_entity
-            .steered()
-            .navigator()
-            .set_progress(NavigatorGoal::new(pos, partner_pos, self.speed));
-
-        self.love_time += 1;
-        if self.love_time >= self.get_tick_count(LOVE_TIME)
-            && pos.squared_distance_to_vec(&partner_pos) < BREED_DISTANCE_SQ
-            && let Some(animal) = mob.as_animal()
-            && let Some(partner) = partner.get_mob()
         {
             let mut look_control = mob_entity
                 .look_control

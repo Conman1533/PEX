@@ -16,7 +16,7 @@ use commands::Shared;
 use config::{Config, PERMISSION_NODES};
 use engine::EditQueue;
 use pumpkin::plugin::server::server_tick_start::ServerTickStartEvent;
-use pumpkin::plugin::{BoxFuture, Context, EventHandler, EventPriority, Plugin, PluginFuture};
+use pumpkin::plugin::{BoxFuture, Context, EventPriority, EventRwHandler, Plugin, PluginFuture};
 use pumpkin::server::Server;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault};
@@ -60,10 +60,9 @@ impl Plugin for WorldPumpkin {
                 ))?;
             }
             commands::register(&context, &shared);
-            context.register_event::<ServerTickStartEvent, _>(
+            context.register_event_blocking::<ServerTickStartEvent, _>(
                 Arc::new(TickHandler(shared)),
                 EventPriority::Normal,
-                true,
             );
             tracing::info!("WorldPumpkin {} loaded", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -74,8 +73,8 @@ impl Plugin for WorldPumpkin {
 /// Spends the per-tick block budget on the front of the edit queue.
 struct TickHandler(Shared);
 
-impl EventHandler<ServerTickStartEvent> for TickHandler {
-    fn handle_blocking<'a>(
+impl EventRwHandler<ServerTickStartEvent> for TickHandler {
+    fn handle<'a>(
         &'a self,
         server: &'a Arc<Server>,
         _event: &'a mut ServerTickStartEvent,

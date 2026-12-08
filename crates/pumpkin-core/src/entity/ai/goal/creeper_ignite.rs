@@ -1,6 +1,5 @@
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 
 use super::{Controls, Goal};
 
@@ -19,7 +18,7 @@ impl CreeperIgniteGoal {
     pub const fn new(creeper: Weak<CreeperEntity>) -> Self {
         Self {
             goal_control: Controls::MOVE,
-            creeper: Arc::downgrade(creeper),
+            creeper,
             target: None,
         }
     }

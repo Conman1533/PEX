@@ -200,8 +200,6 @@ impl TurtleEntity {
         self.lay_egg_counter
             .store(i32::from(laying_egg), Ordering::Relaxed);
         self.laying_egg.store(laying_egg, Ordering::Relaxed);
-        self.lay_egg_counter
-            .store(i32::from(laying_egg), Ordering::Relaxed);
         let entity = self.get_entity();
         entity.set_synced_data(pumpkin_data::tracked_data::turtle::LAYING_EGG, laying_egg);
     }
@@ -246,44 +244,6 @@ impl AgeableMob for TurtleEntity {
     }
 }
 
-impl TurtleEntity {
-    fn of(mob: &dyn Mob) -> Option<&Self> {
-        mob.cast_any().downcast_ref::<Self>()
-    }
-
-    pub fn home_pos(&self) -> BlockPos {
-        *self
-            .home_pos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert_with(|| self.get_entity().block_pos.load())
-    }
-
-    pub fn set_home_pos(&self, pos: BlockPos) {
-        *self
-            .home_pos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pos);
-    }
-
-    /// Vanilla `level.getFluidState(pos).is(FluidTags.WATER)`.
-    fn is_water_at(world: &World, pos: &BlockPos) -> bool {
-        let (fluid, _) = world.get_fluid_and_fluid_state(pos);
-        fluid.has_tag(&tag::Fluid::MINECRAFT_WATER)
-    }
-
-    /// Vanilla `homePos.closerToCenterThan(position(), distance)`.
-    fn is_near_home(&self, distance: f64) -> bool {
-        let home = self.home_pos();
-        let center = Vector3::new(
-            f64::from(home.0.x) + 0.5,
-            f64::from(home.0.y) + 0.5,
-            f64::from(home.0.z) + 0.5,
-        );
-        center.squared_distance_to_vec(&self.get_entity().pos.load()) < distance * distance
-    }
-}
-
 impl Animal for TurtleEntity {
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         item_stack.item.has_tag(&tag::Item::MINECRAFT_TURTLE_FOOD)
@@ -321,50 +281,6 @@ impl CustomSound for TurtleEntity {
         } else {
             Sound::EntityTurtleHurt
         })
-    }
-
-    /// Vanilla `TurtleBreedGoal.canUse`: a turtle already carrying an egg doesn't breed.
-    fn can_mate(&self, partner: &dyn Mob) -> bool {
-        !self.has_egg() && animal_can_mate(&self.mob_entity, partner)
-    }
-
-    /// Vanilla `TurtleBreedGoal.breed`: the turtle gets an egg to lay instead of a baby, with
-    /// the breeding stats, the parents' cooldown and the experience, but no hearts.
-    fn spawn_child_from_breeding(&self, world: &Arc<World>, partner: &dyn Mob) {
-        let cause = self
-            .get_love_cause()
-            .or_else(|| partner.as_animal().and_then(Animal::get_love_cause));
-        if let Some(player) = cause {
-            player.increment_stat(
-                pumpkin_data::statistic::StatisticCategory::Custom,
-                pumpkin_data::statistic::CustomStatistic::AnimalsBred as i32,
-                1,
-            );
-            player.trigger_advancement_criterion(
-                pumpkin_data::advancement::Advancement::HUSBANDRY_BREED_AN_ANIMAL,
-                "bred",
-            );
-            player.trigger_advancement_criterion(
-                pumpkin_data::advancement::Advancement::HUSBANDRY_BRED_ALL_ANIMALS,
-                "minecraft:turtle",
-            );
-        }
-        self.set_has_egg(true);
-        self.set_age(PARENT_AGE_AFTER_BREEDING);
-        if let Some(ageable) = partner.as_ageable() {
-            ageable.set_age(PARENT_AGE_AFTER_BREEDING);
-        }
-        self.reset_love();
-        if let Some(animal) = partner.as_animal() {
-            animal.reset_love();
-        }
-        if world.level_info.load().game_rules.mob_drops {
-            ExperienceOrbEntity::spawn(
-                world,
-                self.get_entity().pos.load(),
-                self.get_random().random_range(1..=7),
-            );
-        }
     }
 }
 

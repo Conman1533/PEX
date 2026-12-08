@@ -113,8 +113,4 @@ impl Mob for WitherSkeletonEntity {
         arrow.set_flame(true);
         arrow
     }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityWitherSkeletonAmbient)
-    }
 }

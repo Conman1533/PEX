@@ -209,43 +209,6 @@ impl BlockEntity for DecoratedPotBlockEntity {
     }
 }
 
-/// The sides of vanilla `PotDecorations`, in the order of its item component's list.
-const POT_SIDES: [&str; 4] = ["back", "left", "right", "front"];
-
-/// The pot's sherds as item ids in `POT_SIDES` order, from vanilla's `sherds` compound (each side an
-/// item stack template) or the list PEX saved before.
-fn read_sherds(nbt: &NbtCompound) -> Option<Vec<NbtTag>> {
-    if let Some(list) = nbt.get_list("sherds") {
-        return Some(list.to_vec());
-    }
-    let sides = nbt.get_compound("sherds")?;
-    let mut any = false;
-    let sherds = POT_SIDES
-        .iter()
-        .map(|side| {
-            let id = sides
-                .get_compound(side)
-                .and_then(|template| template.get_string("id"));
-            any |= id.is_some();
-            NbtTag::String(id.unwrap_or("minecraft:brick").into())
-        })
-        .collect();
-    any.then_some(sherds)
-}
-
-/// Vanilla `PotDecorations.CODEC`: each side as an item stack template.
-fn sherds_compound(sherds: &[NbtTag]) -> NbtCompound {
-    let mut sides = NbtCompound::new();
-    for (side, sherd) in POT_SIDES.iter().zip(sherds) {
-        if let Some(id) = sherd.extract_string() {
-            let mut template = NbtCompound::new();
-            template.put_string("id", id.to_string());
-            sides.put_compound(side, template);
-        }
-    }
-    sides
-}
-
 impl DecoratedPotBlockEntity {
     pub const ID: &'static str = "minecraft:decorated_pot";
 

@@ -26,7 +26,7 @@ use crate::entity::{
     },
     mob::{
         Mob, MobEntity,
-        patrol::{PatrolData, PatrollingMonster},
+        patrol::{LongDistancePatrolGoal, PatrolData, PatrollingMonster},
         raider::{
             self, HoldGroundAttackGoal, ObtainRaidLeaderBannerGoal, PathfindToRaidGoal, Raider,
             RaiderCelebrationGoal, RaiderData, RaiderMoveThroughVillageGoal,
@@ -277,98 +277,9 @@ impl Goal for JohnnyAttackGoal {
     }
 }
 
-impl VindicatorEntity {
-    #[must_use]
-    pub fn is_johnny(&self) -> bool {
-        self.is_johnny.load(Ordering::Relaxed)
-    }
-
-    /// Vanilla `Vindicator.setCustomName`: the name Johnny turns the vindicator into Johnny, and
-    /// renaming it later doesn't turn it back.
-    fn check_johnny_name(&self) {
-        if self.is_johnny() {
-            return;
-        }
-        let name = self.mob_entity.living_entity.entity.custom_name.load();
-        if name
-            .as_ref()
-            .as_ref()
-            .is_some_and(|name| name.clone().get_text() == "Johnny")
-        {
-            self.is_johnny.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Vanilla `Vindicator.DOOR_BREAKING_PREDICATE`.
-fn door_breaking_difficulty(difficulty: Difficulty) -> bool {
-    difficulty == Difficulty::Normal || difficulty == Difficulty::Hard
-}
-
-/// Vanilla `Vindicator.VindicatorBreakDoorGoal`: during a raid, a vindicator breaks wooden doors
-/// on Normal and Hard.
-struct VindicatorBreakDoorGoal(BreakDoorGoal);
-
-impl VindicatorBreakDoorGoal {
-    fn new() -> Self {
-        Self(BreakDoorGoal::with_door_break_time(
-            6,
-            Arc::new(door_breaking_difficulty),
-        ))
-    }
-
-    fn has_active_raid(mob: &dyn Mob) -> bool {
-        mob.as_raider().is_some_and(Raider::has_active_raid)
-    }
-}
-
-impl Goal for VindicatorBreakDoorGoal {
-    fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        Self::has_active_raid(mob)
-            && mob.get_random().random_range(0..to_goal_ticks(10)) == 0
-            && self.0.can_start(mob)
-    }
-
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        Self::has_active_raid(mob) && self.0.should_continue(mob)
-    }
-
-    fn start(&mut self, mob: &dyn Mob) {
-        self.0.start(mob);
-        mob.get_mob_entity()
-            .living_entity
-            .no_action_time
-            .store(0, Ordering::Relaxed);
-    }
-
-    fn stop(&mut self, mob: &dyn Mob) {
-        self.0.stop(mob);
-    }
-
-    fn tick(&mut self, mob: &dyn Mob) {
-        self.0.tick(mob);
-    }
-
-    fn should_run_every_tick(&self) -> bool {
-        self.0.should_run_every_tick()
-    }
-
-    fn controls(&self) -> Controls {
-        Controls::MOVE
-    }
-}
-
 impl Mob for VindicatorEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityVindicatorAmbient)
-    }
-
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
-    }
-
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
     }
 
     fn as_patrolling_monster(&self) -> Option<&dyn PatrollingMonster> {

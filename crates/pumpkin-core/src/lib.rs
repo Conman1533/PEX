@@ -430,7 +430,7 @@ impl PumpkinServer {
         })
     }
 
-    pub async fn bind_nethernet(
+    async fn bind_nethernet(
         server: &Arc<Server>,
         ice_socket: Option<IceSocket>,
     ) -> Option<NetherNetListener> {
@@ -601,22 +601,21 @@ impl PumpkinServer {
     pub async fn shutdown(&self, tasks: &TaskTracker) {
         self.server.close_admission();
 
-        let players = self.server.get_all_players();
-        self.server.player_data_storage.save_all_players(&players);
+        if let Err(e) = self
+            .server
+            .player_data_storage
+            .save_all_players(&self.server)
+        {
+            error!("Error saving all players during shutdown: {e}");
+        }
 
         if let Err(e) = self
             .server
             .advancement_manager
-            .save_all_players(&players)
+            .save_all_players(&self.server.get_all_players())
             .await
         {
             error!("Error saving all players advancements during shutdown: {e}");
-        }
-
-        // Kicking the players lets the chunk system unload their chunks before
-        // `World::shutdown` runs, and a block entity written after its chunk is gone is lost.
-        for world in self.server.worlds.load().iter() {
-            world.save_all_block_entities();
         }
 
         let kick_message = TextComponent::text("Server stopped");
@@ -741,45 +740,8 @@ impl PumpkinServer {
         true
     }
 
-    /// Serves a Bedrock client whose `NetherNet` session just opened: reads its packets, runs the
-    /// login sequence and plays it until it disconnects.
-    pub async fn accept_nethernet_session(
-        server: &Arc<Server>,
-        session: Arc<NetherNetSession>,
-        client_addr: SocketAddr,
-        bedrock_clients: &Arc<Mutex<HashMap<SocketAddr, Arc<BedrockClient>>>>,
-        tasks: &TaskTracker,
-    ) {
-        let packet_limiter = PacketRateLimiter::from_config(
-            &server.advanced_config.networking.bedrock.packet_limiter,
-        );
-        let client = Arc::new(BedrockClient::new(
-            session.clone(),
-            client_addr,
-            bedrock_clients.clone(),
-            packet_limiter,
-        ));
-        client.start_outgoing_packet_task();
-        bedrock_clients
-            .lock()
-            .await
-            .insert(client_addr, client.clone());
-
-        let packet_client = client.clone();
-        let packet_server = server.clone();
-        tasks.spawn(async move {
-            while let Some(packet) = session.recv().await {
-                packet_client
-                    .process_nethernet_packet(&packet_server, packet)
-                    .await;
-                if packet_client.is_closed() {
-                    break;
-                }
-            }
-            packet_client.close().await;
-        });
-
-        let server = server.clone();
+    fn spawn_bedrock_client_task(&self, client: Arc<BedrockClient>, tasks: &Arc<TaskTracker>) {
+        let server = self.server.clone();
         tasks.spawn(async move {
             let login_result = client.handle_login_sequence(&server).await;
             match login_result {
@@ -788,7 +750,6 @@ impl PumpkinServer {
                     client.await_tasks().await;
                 }
                 PacketHandlerResult::ReadyToPlay(profile, config) => {
-                    let _session = server.begin_player_session(profile.id);
                     if let Some((player, _world)) = server.add_player(
                         Arc::new(ClientPlatform::Bedrock(client.clone())),
                         profile,

@@ -16,7 +16,6 @@ use crate::chunk::{
     ChunkData, ChunkParsingError, ChunkReadingError, ChunkWritingError,
     format::{
         anvil::{AnvilRegion, CHUNK_COUNT},
-        has_named_root,
         linear::LinearV2File,
         pump::{PUMP_CHUNK_MAGIC, PumpFile},
     },
@@ -80,6 +79,10 @@ pub fn edit_region(
 
 /// Whether a read failed because the file is damaged, which reading it again won't change. The
 /// formats report truncated records and missing external chunk files as I/O errors.
+fn has_named_root(chunk_data: &[u8]) -> bool {
+    chunk_data.starts_with(&[pumpkin_nbt::COMPOUND_ID, 0, 0])
+}
+
 fn is_damaged(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -269,10 +272,10 @@ mod tests {
             status: ChunkStatus::Full,
             dirty: AtomicBool::new(false),
             blending_data: None,
-            change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(owned_by("old")),
-            passthrough: NbtCompound::new(),
+            preserved_tags: Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         };
         chunk.internal_to_pump_bytes()
     }

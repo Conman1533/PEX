@@ -226,39 +226,6 @@ pub trait GameTestWorld: Send + Sync {
         ))
     }
 
-    /// Adds a player called `name` in `game_mode` holding `held_item` in its main hand at
-    /// `position`, like vanilla `GameTestHelper.makeMockServerPlayerInLevel`. It stays until
-    /// [`Self::remove_mock_players`].
-    async fn spawn_mock_player(
-        &self,
-        _name: &str,
-        _game_mode: GameMode,
-        _held_item: &str,
-        _position: Vector3<f64>,
-    ) -> GameTestResult<()> {
-        Err(GameTestError::World(
-            "mock players are not supported by this GameTestWorld".to_string(),
-        ))
-    }
-
-    /// The mock player called `name` right-clicks each living `entity_name` touching the box
-    /// with its main hand item, the way the server handles a player's interact packet. Returns
-    /// how many of them took the interaction.
-    async fn mock_player_interact_with_entities(
-        &self,
-        _name: &str,
-        _entity_name: &str,
-        _min: Vector3<f64>,
-        _max: Vector3<f64>,
-    ) -> GameTestResult<usize> {
-        Err(GameTestError::World(
-            "mock players are not supported by this GameTestWorld".to_string(),
-        ))
-    }
-
-    /// Removes the players added by [`Self::spawn_mock_player`]. Called when an attempt finishes.
-    async fn remove_mock_players(&self) {}
-
     async fn entity_count_in_box(
         &self,
         _entity_name: &str,
@@ -275,40 +242,6 @@ pub trait GameTestWorld: Send + Sync {
         _max: Vector3<f64>,
     ) -> GameTestResult<u32> {
         Ok(0)
-    }
-
-    /// The target type (such as `minecraft:player`) of each living `entity_name` touching the
-    /// box, `None` for one without a target.
-    async fn mob_targets_in_box(
-        &self,
-        _entity_name: &str,
-        _min: Vector3<f64>,
-        _max: Vector3<f64>,
-    ) -> GameTestResult<Vec<Option<String>>> {
-        Ok(Vec::new())
-    }
-
-    /// The main hand and off hand items (such as `minecraft:air`) of each living `entity_name`
-    /// touching the box.
-    async fn held_items_in_box(
-        &self,
-        _entity_name: &str,
-        _min: Vector3<f64>,
-        _max: Vector3<f64>,
-    ) -> GameTestResult<Vec<[String; 2]>> {
-        Ok(Vec::new())
-    }
-
-    /// The tags at the NBT path `path` (`/data get entity` syntax) in the saved data of each
-    /// living `entity_name` touching the box, empty for an entity where nothing matches.
-    async fn entity_nbt_at_path(
-        &self,
-        _entity_name: &str,
-        _min: Vector3<f64>,
-        _max: Vector3<f64>,
-        _path: &str,
-    ) -> GameTestResult<Vec<Vec<NbtTag>>> {
-        Ok(Vec::new())
     }
 
     async fn container_item_count(
@@ -350,13 +283,6 @@ pub trait GameTestWorld: Send + Sync {
     async fn use_block(&self, _position: &BlockPos) -> GameTestResult<()> {
         Err(GameTestError::World(
             "use_block is not supported by this GameTestWorld".to_string(),
-        ))
-    }
-
-    /// Block light and sky light at a position.
-    async fn light_levels(&self, _position: &BlockPos) -> GameTestResult<(u8, u8)> {
-        Err(GameTestError::World(
-            "light_levels is not supported by this GameTestWorld".to_string(),
         ))
     }
 

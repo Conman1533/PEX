@@ -21,7 +21,6 @@ use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::server::Server;
 use pumpkin_data::BlockDirection;
-use pumpkin_data::block_properties::WaterLikeProperties;
 use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item_stack::ItemStack;
@@ -135,11 +134,6 @@ pub trait BlockBehaviour: Send + Sync {
     /// onBlockAdded in source code
     fn placed(&self, _args: PlacedArgs<'_>) {}
 
-    /// Vanilla `onPlace` when only the state changed and the block stayed the same. Most vanilla
-    /// blocks return there at once (`oldState.is(this)`); the ones that don't, diodes and redstone
-    /// torches among them, do their work here.
-    fn state_changed(&self, _args: PlacedArgs<'_>) {}
-
     fn player_placed(&self, _args: PlayerPlacedArgs<'_>) {}
 
     fn on_landed_upon(&self, args: OnLandedUponArgs<'_>) {
@@ -201,14 +195,6 @@ pub trait BlockBehaviour: Send + Sync {
 
     fn get_inside_collision_shape(&self, _args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
         BoundingBox::full_block()
-    }
-
-    /// Whether entities in the way stop this block from being placed.
-    ///
-    /// Vanilla checks placement against `getCollisionShape`
-    /// I had to add this just for scaffolding idk where else its used
-    fn has_placement_collision(&self) -> bool {
-        true
     }
 
     fn mirror(&self, block: &Block, state_id: BlockStateId, mirror: Mirror) -> &'static BlockState {
@@ -510,12 +496,9 @@ pub struct GetInsideCollisionShapeArgs<'a> {
     pub position: &'a BlockPos,
 }
 
-/// Vanilla `BlockEventData`: an event for the block at `pos`, which runs only while that block
-/// is still there.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone)]
 pub struct BlockEvent {
     pub pos: BlockPos,
-    pub block: &'static Block,
     pub r#type: u8,
     pub data: u8,
 }

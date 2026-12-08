@@ -96,9 +96,6 @@ use pumpkin_util::version::BedrockMinecraftVersion;
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, level::SyncChunk};
 pub use versions::BedrockVersions;
 
-/// How long a kick waits for its `Disconnect` to be acknowledged before closing the peer.
-const KICK_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
 pub struct OutgoingPacket {
     pub data: Bytes,
     pub target_sub_client: SubClient,
@@ -225,18 +222,6 @@ pub struct BedrockClient {
     pub teleport_sent_pos: AtomicCell<pumpkin_util::math::vector3::Vector3<f32>>,
     /// Separate from normal vitals caching so the first rejected use always gets corrected.
     last_food_rejection_tick: AtomicCell<Option<i32>>,
-    /// The tick of the last click on a block that fell through to the item's own use.
-    last_block_use_fallthrough_tick: AtomicCell<Option<i32>>,
-    /// Whether the attack charge bar should be drawn: set by a hit, cleared once charged.
-    attack_cooldown_shown: AtomicBool,
-    /// Whether the charge bar is on screen, so the title times need putting back.
-    attack_cooldown_drawn: AtomicBool,
-    /// Ticks the jump key has been held past the first while steering a mount that jumps, or
-    /// -1 when it isn't held.
-    pub(crate) riding_jump_ticks: std::sync::atomic::AtomicI32,
-    /// The title times last set for this player (fade in, stay, fade out), put back after the
-    /// charge bar. Vanilla's defaults until a plugin or command sets others.
-    pub title_times: AtomicCell<(i32, i32, i32)>,
     pub client_cache_supported: AtomicBool,
     pub blob_cache: std::sync::Mutex<blob_cache::BlobCache>,
     pub streaming_packs: std::sync::Mutex<HashMap<String, BedrockStreamingPack>>,
@@ -247,9 +232,6 @@ pub struct BedrockClient {
     incoming_game_packet_recv: Mutex<Option<Receiver<RawPacket>>>,
     /// Packet rate limiter for incoming client packets.
     pub packet_limiter: PacketRateLimiter,
-    /// Unknown packet ids already logged for this client, so a client can't flood the log by
-    /// repeating one. Ids are 10 bits, so this stays small.
-    unknown_packet_ids: std::sync::Mutex<HashSet<i32>>,
 }
 
 impl BedrockClient {
@@ -300,11 +282,6 @@ impl BedrockClient {
             teleport_unconfirmed_inputs: AtomicU32::new(0),
             teleport_sent_pos: AtomicCell::new(pumpkin_util::math::vector3::Vector3::default()),
             last_food_rejection_tick: AtomicCell::new(None),
-            last_block_use_fallthrough_tick: AtomicCell::new(None),
-            attack_cooldown_shown: AtomicBool::new(false),
-            attack_cooldown_drawn: AtomicBool::new(false),
-            riding_jump_ticks: std::sync::atomic::AtomicI32::new(-1),
-            title_times: AtomicCell::new((10, 70, 20)),
             client_cache_supported: AtomicBool::new(false),
             blob_cache: std::sync::Mutex::new(blob_cache::BlobCache::new()),
             streaming_packs: std::sync::Mutex::new(HashMap::new()),
@@ -313,7 +290,6 @@ impl BedrockClient {
             incoming_game_packet_send: incoming_send,
             incoming_game_packet_recv: Mutex::new(Some(incoming_recv)),
             packet_limiter,
-            unknown_packet_ids: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -586,14 +562,6 @@ impl BedrockClient {
             .flush_reliable(std::time::Duration::from_secs(1))
             .await;
         self.close().await;
-    }
-
-    /// Waits a moment for the reliable channel to deliver what was sent: closing the peer drops
-    /// queued messages, which would lose a kick's `Disconnect` and its reason.
-    async fn flush_before_close(&self) {
-        if let Err(error) = self.session.flush_reliable(KICK_FLUSH_TIMEOUT).await {
-            debug!(address = %self.address, %error, "Failed to flush before closing");
-        }
     }
 
     pub async fn kick_explicit(
@@ -1178,13 +1146,7 @@ impl BedrockClient {
             return;
         }
         self.session.close().await;
-        let mut clients = self.be_clients.lock().await;
-        if clients
-            .get(&self.address)
-            .is_some_and(|client| std::ptr::eq(Arc::as_ptr(client), self))
-        {
-            clients.remove(&self.address);
-        }
+        self.be_clients.lock().await.remove(&self.address);
     }
 
     pub async fn await_tasks(&self) {
@@ -1647,7 +1609,7 @@ impl BedrockClient {
             }
             SClientCacheBlobStatus::PACKET_ID => {
                 let packet = SClientCacheBlobStatus::read(reader)?;
-                self.handle_client_cache_blob_status(&packet);
+                self.handle_client_cache_blob_status(packet);
             }
             SResourcePackClientResponse::PACKET_ID => {
                 let packet = SResourcePackClientResponse::read(reader)?;
@@ -1745,10 +1707,6 @@ impl BedrockClient {
                 let packet = SRespawn::read(reader)?;
                 self.handle_respawn(player, &packet);
             }
-            SShowCredits::PACKET_ID => {
-                let packet = SShowCredits::read(reader)?;
-                self.handle_show_credits(player, &packet);
-            }
             SAnimate::PACKET_ID => {
                 self.handle_animate(player, &SAnimate::read(reader)?);
             }
@@ -1804,17 +1762,7 @@ impl BedrockClient {
                 );
             }
             _ => {
-                if self
-                    .unknown_packet_ids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(packet.id)
-                {
-                    warn!(
-                        "Bedrock client {} sent unknown packet {}; later ones with this id are not logged",
-                        self.address, packet.id
-                    );
-                }
+                warn!("Bedrock: Received Unknown Game packet: {}", packet.id);
             }
         }
         Ok(())

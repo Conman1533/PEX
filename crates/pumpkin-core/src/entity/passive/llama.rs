@@ -1,6 +1,3 @@
-use crate::entity::passive::horse::HORSE_AMBIENT_SOUND_INTERVAL;
-use crate::entity::passive::horse::{can_parent, handle_horse_eating};
-use crate::entity::passive::trader_llama::TraderLlamaEntity;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, AtomicI32, Ordering::Relaxed},
@@ -306,44 +303,7 @@ impl AgeableMob for LlamaEntity {
     }
 }
 
-/// Vanilla `LlamaHurtByTargetGoal.canContinueToUse`: a llama gives up on its attacker once it
-/// has spat at it.
-#[must_use]
-pub fn llama_keeps_grudge(mob: &dyn Mob) -> bool {
-    let did_spit = mob
-        .cast_any()
-        .downcast_ref::<LlamaEntity>()
-        .map(|llama| &llama.did_spit)
-        .or_else(|| {
-            mob.cast_any()
-                .downcast_ref::<TraderLlamaEntity>()
-                .map(|llama| &llama.did_spit)
-        });
-    !did_spit.is_some_and(|flag| flag.swap(false, Ordering::Relaxed))
-}
-
-/// Whether `mob` is a tamed llama or trader llama, `None` when it is neither.
-#[must_use]
-pub fn llama_tamed(mob: &dyn Mob) -> Option<bool> {
-    mob.cast_any()
-        .downcast_ref::<LlamaEntity>()
-        .map(LlamaEntity::is_tame)
-        .or_else(|| {
-            mob.cast_any()
-                .downcast_ref::<TraderLlamaEntity>()
-                .map(TraderLlamaEntity::is_tame)
-        })
-}
-
 impl Animal for LlamaEntity {
-    fn play_eating_sound(&self) {
-        crate::entity::passive::animal::play_eating_sound(
-            self,
-            pumpkin_data::sound::Sound::EntityLlamaEat,
-            1.0 + (rand::random::<f32>() - rand::random::<f32>()) * 0.2,
-        );
-    }
-
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         item_stack.item.has_tag(&tag::Item::MINECRAFT_LLAMA_FOOD)
     }

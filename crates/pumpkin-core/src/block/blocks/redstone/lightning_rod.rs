@@ -54,7 +54,7 @@ impl LightningRodBlock {
             props.powered = true;
             world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
 
-            Self::update_neighbors(world, pos, block, props);
+            Self::update_neighbors(world, pos, props);
 
             // In vanilla, it stays powered for 8 ticks (4 redstone ticks) before scheduled tick turns it off.
             world.schedule_block_tick(block, *pos, 8, TickPriority::Normal);
@@ -71,7 +71,7 @@ impl LightningRodBlock {
     fn update_neighbors(world: &Arc<World>, pos: &BlockPos, props: LightningRodLikeProperties) {
         // The block it is attached to is in the opposite of the facing direction
         let attached_pos = pos.offset(props.facing.opposite().to_block_direction().to_offset());
-        world.update_neighbors_at(&attached_pos, rod, None);
+        world.update_neighbors(&attached_pos, None);
     }
 }
 
@@ -146,7 +146,7 @@ impl BlockBehaviour for LightningRodBlock {
                 props.to_state_id(args.block),
                 BlockFlags::NOTIFY_ALL,
             );
-            Self::update_neighbors(args.world, args.position, args.block, props);
+            Self::update_neighbors(args.world, args.position, props);
         }
     }
 

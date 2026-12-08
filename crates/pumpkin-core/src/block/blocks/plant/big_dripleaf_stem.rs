@@ -15,8 +15,6 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
 
-type BigDripleafStemProperties = LadderLikeProperties;
-
 #[pumpkin_block("minecraft:big_dripleaf_stem")]
 pub struct BigDripleafStemBlock;
 
@@ -118,39 +116,4 @@ impl BlockBehaviour for BigDripleafStemBlock {
             BigDripleafBlock::place(args.world, &place_head_pos, above_waterlogged, props.facing);
         }
     }
-}
-
-/// Vanilla `BigDripleafStemBlock.place`.
-pub fn place_stem(world: &Arc<World>, pos: &BlockPos, facing: HorizontalFacing) {
-    let mut props = BigDripleafStemProperties::default(&Block::BIG_DRIPLEAF_STEM);
-    props.facing = facing;
-    props.waterlogged = is_water_source(world, pos);
-    world.set_block_state(
-        pos,
-        props.to_state_id(&Block::BIG_DRIPLEAF_STEM),
-        BlockFlags::NOTIFY_ALL,
-    );
-}
-
-/// Vanilla `BlockUtil.getTopConnectedBlock(level, pos, BIG_DRIPLEAF_STEM, UP, BIG_DRIPLEAF)`.
-fn top_leaf(world: &World, pos: &BlockPos) -> Option<BlockPos> {
-    let mut current = *pos;
-    loop {
-        current = current.up();
-        let block = world.get_block(&current);
-        if block == &Block::BIG_DRIPLEAF {
-            return Some(current);
-        }
-        if block != &Block::BIG_DRIPLEAF_STEM {
-            return None;
-        }
-    }
-}
-
-fn can_survive(block_accessor: &dyn BlockAccessor, pos: &BlockPos) -> bool {
-    let below = block_accessor.get_block(&pos.down());
-    let above = block_accessor.get_block(&pos.up());
-    (below == &Block::BIG_DRIPLEAF_STEM
-        || below.has_tag(&tag::Block::MINECRAFT_SUPPORTS_BIG_DRIPLEAF))
-        && (above == &Block::BIG_DRIPLEAF_STEM || above == &Block::BIG_DRIPLEAF)
 }

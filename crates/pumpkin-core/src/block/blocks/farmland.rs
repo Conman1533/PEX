@@ -4,12 +4,8 @@ use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnLandedUponArgs, OnPlaceArgs,
     OnScheduledTickArgs, PathComputationType, RandomTickArgs,
 };
-use crate::entity::EntityBase;
-use crate::plugin::api::events::block::moisture_change::MoistureChangeEvent;
-use crate::plugin::api::events::entity::entity_change_block::EntityChangeBlockEvent;
 use crate::world::World;
 use pumpkin_data::block_properties::FarmlandLikeProperties;
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
@@ -22,11 +18,6 @@ use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 
 type FarmlandProperties = FarmlandLikeProperties;
-
-const MAX_MOISTURE: u8 = 7;
-
-/// Vanilla `FarmlandBlock.fallOn`: entities smaller than this volume never trample.
-const TRAMPLE_MIN_VOLUME: f32 = 0.512;
 
 #[pumpkin_block("minecraft:farmland")]
 pub struct FarmlandBlock;
@@ -118,7 +109,12 @@ impl BlockBehaviour for FarmlandBlock {
                     }
                     new_moisture = event.new_moisture;
                 }
-                return;
+                props.moisture = new_moisture.clamp(0, 7) as u8;
+                args.world.set_block_state(
+                    args.position,
+                    props.to_state_id(args.block),
+                    BlockFlags::NOTIFY_LISTENERS,
+                );
             }
         } else if props.moisture == 0 {
             if !args
@@ -171,38 +167,7 @@ fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
             .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
 }
 
-/// Returns the moisture a plugin settled on, or `None` if it cancelled the change.
-fn fire_moisture_change(world: &Arc<World>, pos: &BlockPos, new_moisture: u8) -> Option<u8> {
-    let Some(server) = world.server.upgrade() else {
-        return Some(new_moisture);
-    };
-    let mut event = MoistureChangeEvent::new(*pos, world.clone(), i32::from(new_moisture));
-    server.plugin_manager.fire_blocking(&server, &mut event);
-    if event.cancelled {
-        return None;
-    }
-    Some(event.new_moisture.clamp(0, i32::from(MAX_MOISTURE)) as u8)
-}
-
-/// Vanilla `FarmlandBlock.turnToBaseBlock`.
-fn turn_to_base_block(world: &Arc<World>, pos: &BlockPos) {
-    let state = world.get_block_state(pos);
-    push_entities_up(world, state, Block::DIRT.default_state, pos);
-    world.set_block_state(pos, Block::DIRT.default_state.id, BlockFlags::NOTIFY_ALL);
-    world.emit_game_event(GameEvent::BlockChange.name(), pos.to_centered_f64());
-}
-
-fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
-    !world.get_block_state(&block_pos.up()).is_solid() || should_maintain_farmland(world, block_pos)
-}
-
-fn should_maintain_farmland(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
-    world
-        .get_block(&block_pos.up())
-        .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
-}
-
-fn is_near_water(world: &Arc<World>, block_pos: &BlockPos) -> bool {
+fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
     for dx in -4..=4 {
         for dy in 0..=1 {
             for dz in -4..=4 {

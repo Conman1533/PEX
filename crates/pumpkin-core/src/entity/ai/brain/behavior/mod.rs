@@ -17,7 +17,6 @@ pub mod erase_memory_if;
 pub mod follow_temptation;
 pub mod gate;
 pub mod go_and_give_items_to_target;
-pub mod go_to_target_location;
 pub mod go_to_wanted_item;
 pub mod interact;
 pub mod job_site;

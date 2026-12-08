@@ -1,8 +1,7 @@
 use pumpkin_data::block_properties::ScaffoldingLikeProperties;
 use pumpkin_data::fluid::Fluid;
-use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
+use pumpkin_data::{Block, BlockDirection, BlockStateId};
 use pumpkin_macros::pumpkin_block;
-use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
@@ -21,13 +20,13 @@ impl ScaffoldingBlock {
     pub fn get_distance(world: &dyn BlockAccessor, pos: &BlockPos) -> u8 {
         let below_pos = pos.down();
         let (below_block, below_state) = world.get_block_and_state(&below_pos);
-        let mut min_dist = 7u8;
         if below_block == &Block::SCAFFOLDING {
             return ScaffoldingLikeProperties::from_state_id(below_state.id).distance;
         } else if below_state.is_side_solid(BlockDirection::Up) {
             return 0;
         }
 
+        let mut min_dist = 7u8;
         for dir in BlockDirection::horizontal() {
             let neighbor_pos = pos.offset(dir.to_offset());
             let (neighbor_block, neighbor_state) = world.get_block_and_state(&neighbor_pos);
@@ -53,17 +52,12 @@ impl BlockBehaviour for ScaffoldingBlock {
         Self::get_distance(args.block_accessor, args.position) < 7
     }
 
-    // `canBeReplaced`: true while holding scaffolding, the only time this is called.
-    fn can_update_at(&self, _args: CanUpdateAtArgs<'_>) -> bool {
-        true
-    }
-
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let distance = Self::get_distance(args.world, args.position);
         let mut props = ScaffoldingLikeProperties::default(args.block);
         props.distance = distance;
         props.bottom = Self::is_bottom(args.world, args.position, distance);
-        props.waterlogged = args.world.is_water_source(args.position);
+        props.waterlogged = args.replacing.water_source();
         props.to_state_id(args.block)
     }
 

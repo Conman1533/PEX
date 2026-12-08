@@ -593,33 +593,6 @@ pub enum SpamType {
 /// Center chunk and levels of the view and simulation tickets a player holds.
 pub type HeldChunkTickets = (Vector2<i32>, Option<i8>, Option<i8>);
 
-/// Vanilla `ServerGamePacketListenerImpl`'s teleport bookkeeping for a Java client.
-#[derive(Default)]
-pub struct AwaitingTeleport {
-    /// `awaitingTeleport`: the id of the last teleport sent to the client.
-    pub id: i32,
-    /// `awaitingPositionFromClient`: where the last teleport put the player, until the client
-    /// confirms it.
-    pub position: Option<Vector3<f64>>,
-    /// `awaitingTeleportTime`: the player tick the last teleport was sent on, or of the last
-    /// movement packet while none was awaited.
-    pub time: i32,
-}
-
-impl AwaitingTeleport {
-    /// Waits for the client to confirm a teleport to `position` sent on `tick`, and returns the
-    /// new teleport id.
-    pub const fn start(&mut self, position: Vector3<f64>, tick: i32) -> i32 {
-        self.time = tick;
-        self.id += 1;
-        if self.id == i32::MAX {
-            self.id = 0;
-        }
-        self.position = Some(position);
-        self.id
-    }
-}
-
 #[repr(C)]
 pub struct Player {
     /// The underlying living entity object that represents the player.
@@ -695,8 +668,10 @@ pub struct Player {
     /// Start tick of the delayed destroy.
     pub delayed_tick_start: AtomicI32,
     pub last_input: AtomicI8,
-    /// The last teleport sent to a Java client and whether it still has to confirm it.
-    pub awaiting_teleport: Mutex<AwaitingTeleport>,
+    /// A counter for teleport IDs used to track pending teleports.
+    pub teleport_id_count: AtomicI32,
+    /// The pending teleport information, including the teleport ID and target location.
+    pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
@@ -732,8 +707,6 @@ pub struct Player {
     pub experience_progress: AtomicCell<f32>,
     /// The player's total experience points.
     pub experience_points: AtomicI32,
-    /// Vanilla `Player.totalExperience`: every point ever gained, saved as `XpTotal`.
-    pub total_experience: AtomicI32,
     pub item_cooldowns: std::sync::Mutex<HashMap<String, ItemCooldown>>,
     pub experience_pick_up_delay: Mutex<u32>,
     pub chunk_sender: Mutex<crate::net::ChunkSender>,
@@ -742,12 +715,6 @@ pub struct Player {
     pub chunk_send_epoch: AtomicU32,
     pub has_played_before: AtomicBool,
     root_vehicle_uuid: AtomicCell<Option<Uuid>>,
-    /// Vanilla `Player.lastDeathLocation`.
-    last_death_location: std::sync::Mutex<Option<saved_keys::DeathLocation>>,
-    /// Loaded player file keys PEX doesn't model, written back unchanged (D7-1).
-    kept_nbt: std::sync::Mutex<NbtCompound>,
-    /// Pearls from the player file, spawned once the player is in its world.
-    saved_ender_pearls: std::sync::Mutex<Vec<NbtCompound>>,
     pub chat_session: Arc<Mutex<ChatSession>>,
     pub signature_cache: Mutex<MessageCache>,
     pub player_screen_handler: Arc<std::sync::Mutex<PlayerScreenHandler>>,
@@ -776,8 +743,6 @@ pub struct Player {
     pub fishing_bobber: AtomicI32,
     pub bedrock_skin: arc_swap::ArcSwap<pumpkin_protocol::bedrock::client::Skin>,
     pub seen_credits: AtomicBool,
-    /// On the credits after leaving the End, until the client asks to respawn (vanilla `wonGame`).
-    pub won_game: AtomicBool,
     pub warden_spawn_tracker: std::sync::Mutex<WardenSpawnTracker>,
     pub score: AtomicI32,
     pub spawn_extra_particles_on_fall: AtomicBool,
@@ -878,60 +843,14 @@ impl Player {
         let decoded = BASE64_STANDARD
             .decode(textures_prop.value.as_bytes())
             .ok()?;
-    if width != 64 || (height != 32 && height != 64) {
-        return None;
-    }
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-
-    let mut rgba = img.into_rgba8().into_raw();
-
-    let opaque_mask = BASE64_STANDARD
-        .decode(if height == 32 {
-            LEGACY_SKIN_OPAQUE_MASK
-        } else {
-            SKIN_OPAQUE_MASK
-        })
-        .ok()?;
-    for pixel_index in 0..(width * height) as usize {
-        if opaque_mask[pixel_index >> 3] & (1 << (pixel_index & 7)) != 0 {
-            rgba[pixel_index * 4 + 3] = u8::MAX;
-        }
-    }
-
-    let mut skin = pumpkin_protocol::bedrock::client::Skin::steve();
-    skin.set_slim(is_slim);
-    skin.image_width = width;
-    skin.image_height = height;
-    skin.skin_data = rgba;
-    skin.skin_id.clone_from(&url);
-    skin.full_id = url;
-    Some(skin)
-}
-
-/// The skin Bedrock viewers see until, or instead of, the player's own. `Standard_Custom` is a
-/// shared placeholder, so it gets a per-player id: Bedrock must never see duplicate skin ids.
-fn fallback_skin(player_uuid: uuid::Uuid) -> pumpkin_protocol::bedrock::client::Skin {
-    let mut skin = pumpkin_protocol::bedrock::client::Skin::steve();
-    let skin_id = format!("pumpkin:{player_uuid}");
-    skin.skin_id.clone_from(&skin_id);
-    skin.full_id = skin_id;
-    skin
-}
-
-impl Player {
-    /// Downloads and converts the Java skin named in `properties`, for Bedrock viewers.
-    pub async fn fetch_skin(
-        properties: &[Property],
-    ) -> Option<pumpkin_protocol::bedrock::client::Skin> {
-        let texture = skin_texture(properties)?;
-        let is_slim = texture
+        let textures: TexturesProperty = serde_json::from_slice(&decoded).ok()?;
+        let skin_texture = textures.textures.skin?;
+        let url = skin_texture.url;
+        let is_slim = skin_texture
             .metadata
             .as_ref()
             .and_then(|m| m.model.as_deref())
             .is_some_and(|model| model == "slim");
-        let bytes = download_skin(&texture.url, SKIN_FETCH_TIMEOUT).await?;
-        skin_from_png(&bytes, texture.url, is_slim)
-    }
 
         let client = pumpkin_auth::client();
         let bytes = client.get(&url).send().await.ok()?.bytes().await.ok()?;
@@ -983,7 +902,10 @@ impl Player {
             }
         }
 
-        let server = world.server.upgrade();
+        let server = world.server.upgrade().unwrap_or_else(|| {
+            tracing::error!("server inactive");
+            std::process::exit(1);
+        });
 
         let player_uuid = gameprofile.id;
 
@@ -1019,7 +941,7 @@ impl Player {
             &inventory,
             None,
             0,
-            server.as_ref().map(|s| s.recipe_manager.clone() as _),
+            Some(server.recipe_manager.clone()),
         )));
 
         // Initialize abilities based on gamemode (like vanilla's GameMode.setAbilities())
@@ -1049,21 +971,13 @@ impl Player {
             config: ArcSwap::new(Arc::new(config)),
             advancements: Arc::new(Mutex::new(
                 server
-                    .as_ref()
-                    .map_or_else(
-                        || {
-                            Arc::new(crate::data::advancement_data::AdvancementManager::new(
-                                std::env::temp_dir(),
-                                false,
-                            ))
-                        },
-                        |s| s.advancement_manager.clone(),
-                    )
+                    .advancement_manager
+                    .clone()
                     .new_player_advancement(gameprofile.id),
             )),
             gameprofile,
             client,
-            awaiting_teleport: Mutex::new(AwaitingTeleport::default()),
+            awaiting_teleport: Mutex::new(None),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -1082,6 +996,7 @@ impl Player {
             last_input: AtomicI8::new(0),
             carried_item: Mutex::new(None),
             experience_pick_up_delay: Mutex::new(0),
+            teleport_id_count: AtomicI32::new(0),
             mining: AtomicBool::new(false),
             mining_pos: Mutex::new(BlockPos::ZERO),
             mining_face: AtomicU8::new(0),
@@ -1121,27 +1036,21 @@ impl Player {
             using_hand: AtomicCell::new(None),
             // Minecraft has no way to change the default permission level of new players.
             // Minecraft's default permission level is 0.
-            permission_lvl: server.as_ref().map_or_else(
-                || AtomicCell::new(pumpkin_util::permission::PermissionLvl::Zero),
-                |server| {
-                    server
-                        .data
-                        .operator_config
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_entry(&player_uuid)
-                        .map_or(
-                            AtomicCell::new(server.advanced_config.commands.default_op_level),
-                            |op| AtomicCell::new(op.level),
-                        )
-                },
-            ),
+            permission_lvl: server
+                .data
+                .operator_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_entry(&player_uuid)
+                .map_or(
+                    AtomicCell::new(server.advanced_config.commands.default_op_level),
+                    |op| AtomicCell::new(op.level),
+                ),
             inventory,
             ender_chest_inventory,
             experience_level: AtomicI32::new(0),
             experience_progress: AtomicCell::new(0.0),
             experience_points: AtomicI32::new(0),
-            total_experience: AtomicI32::new(0),
             item_cooldowns: std::sync::Mutex::new(HashMap::new()),
             chunk_sender: Mutex::new(crate::net::ChunkSender::new()),
             chunk_listener: Mutex::new(world.level.chunk_listener.add_global_chunk_listener()),
@@ -1154,9 +1063,6 @@ impl Player {
             subscribed_debug_sample: AtomicBool::new(false),
             has_played_before: AtomicBool::new(false),
             root_vehicle_uuid: AtomicCell::new(None),
-            last_death_location: std::sync::Mutex::new(None),
-            kept_nbt: std::sync::Mutex::new(NbtCompound::new()),
-            saved_ender_pearls: std::sync::Mutex::new(Vec::new()),
             chat_session: Arc::new(Mutex::new(ChatSession::default())), // Placeholder value until the player actually sets their session id
             signature_cache: Mutex::new(MessageCache::default()),
             player_screen_handler: player_screen_handler.clone(),
@@ -1181,7 +1087,6 @@ impl Player {
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
-            won_game: AtomicBool::new(false),
             warden_spawn_tracker: std::sync::Mutex::new(WardenSpawnTracker::default()),
             score: AtomicI32::new(0),
             spawn_extra_particles_on_fall: AtomicBool::new(false),
@@ -1448,93 +1353,6 @@ impl Player {
         } else {
             self.client.spawn_task(task)
         }
-    }
-
-    /// Sends the next chunk batch whose packets are ready, then pairs the entities in it.
-    ///
-    /// Java chunk packets come from the world's shared cache; chunks without a current packet
-    /// stay pending and are encoded on the background pool for a later tick. Returns how many
-    /// chunks the client holds.
-    fn tick_chunk_sending(&self) -> usize {
-        let world = self.world();
-        let player_chunk = self.get_entity().chunk_pos.load();
-        let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
-        let version = match self.client.as_ref() {
-            ClientPlatform::Java(java_client) => java_client.version.load(),
-            ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
-        };
-
-        let view_distance = self.watched_section.load().view_distance;
-        let prepared_batch = self.chunk_sender.try_lock().ok().and_then(|mut sender| {
-            sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
-        });
-
-        let total_sent_chunks = prepared_batch.map_or_else(
-            || {
-                self.chunk_sender
-                    .try_lock()
-                    .map_or(0, |s| s.sent_chunks_count())
-            },
-            |batch| match self.client.as_ref() {
-                ClientPlatform::Java(_) => {
-                    let encoded = world.chunk_packets.ready(&batch.chunks);
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
-                    let (sent, total_sent_chunks) = self.chunk_sender.try_lock().map_or_else(
-                        |_| (Vec::new(), 0),
-                        |mut sender| {
-                            let sent =
-                                sender.commit_batch(&batch, &encoded, &self.client, current_epoch);
-                            (sent, sender.sent_chunks_count())
-                        },
-                    );
-                    self.pair_entities_in_chunks(&world, &sent);
-                    total_sent_chunks
-                }
-                ClientPlatform::Bedrock(_) => {
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
-                    let (chunks, total_sent_chunks) = self.chunk_sender.try_lock().map_or_else(
-                        |_| (Vec::new(), 0),
-                        |mut sender| {
-                            let chunks = sender.commit_bedrock_batch(&batch, current_epoch);
-                            let total_sent_chunks = sender.sent_chunks_count();
-                            (chunks, total_sent_chunks)
-                        },
-                    );
-                    if !chunks.is_empty() {
-                        let client = self.client.clone();
-                        let world = world.clone();
-                        let uuid = self.gameprofile.id;
-                        self.spawn_task(async move {
-                            let (deliveries, chunks): (Vec<_>, Vec<_>) = chunks
-                                .into_iter()
-                                .map(|c| ((c.position, c.delivery_token), c.chunk))
-                                .unzip();
-                            client.send_chunks(&chunks).await;
-                            if let Some(player) = world.get_player_by_uuid(uuid) {
-                                // dispatcher sets a reset or a re-enqueue since then holds a newer token.
-                                let delivered = player
-                                    .chunk_sender
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .mark_delivered(&deliveries);
-                                player.pair_entities_in_chunks(&world, &delivered);
-                            }
-                        });
-                    }
-                    total_sent_chunks
-                }
-            },
-        );
-
-        if let ClientPlatform::Java(_) = self.client.as_ref() {
-            let upcoming = self.chunk_sender.try_lock().map_or_else(
-                |_| Vec::new(),
-                |sender| sender.upcoming_chunks(&world.level, player_chunk, view_distance),
-            );
-            world.chunk_packets.request(upcoming);
-        }
-
-        total_sent_chunks
     }
 
     /// Pairs tracked entities in chunks that were just queued for a player.
@@ -1862,11 +1680,27 @@ impl Player {
         let base_attack_speed = 4.0;
 
         let mut damage_multiplier = 1.0;
+        let mut add_speed = 0.0;
         let mut extra_ench_damage = 0.0;
         let mut knockback_level = 0u32;
 
         {
             let stack = &item_stack;
+            if stack.is_empty() {
+                // Vanilla fist: base_attack_speed = -2.4
+                add_speed = -2.4;
+            } else if let Some(modifiers) = stack.get_data_component::<AttributeModifiersImpl>() {
+                // Only attack speed is read from the item here.
+                // Attack damage is already  part of `base_damage` via the held item's live
+                // ATTACK_DAMAGE modifier, re-adding it here would double it.
+                for item_mod in modifiers.attribute_modifiers.iter() {
+                    if item_mod.operation == Operation::AddValue
+                        && item_mod.id == "minecraft:base_attack_speed"
+                    {
+                        add_speed = item_mod.amount;
+                    }
+                }
+            }
             if let Some(enchantments) = stack.get_data_component::<EnchantmentsImpl>() {
                 for (enchantment, level) in enchantments.enchantment.iter() {
                     enchantment.modify_damage_against(
@@ -1881,28 +1715,28 @@ impl Player {
             }
         }
 
-        // Vanilla `getCurrentItemAttackStrengthDelay` reads the attribute, which holds the
-        // item's `base_attack_speed` modifier and the Haste and Mining Fatigue ones.
-        let attack_speed = self
-            .living_entity
-            .get_attribute_value(&Attributes::ATTACK_SPEED);
+        let attack_speed = base_attack_speed + add_speed;
 
-        // Bedrock players follow the Java cooldown and get a charge bar, unless the server
-        // gives them classic Bedrock combat.
-        let classic_bedrock = match self.client.as_ref() {
-            ClientPlatform::Bedrock(client) => {
-                let cooldown = server.advanced_config.networking.bedrock.combat_cooldown;
-                if cooldown {
-                    client.show_attack_cooldown();
-                }
-                !cooldown
+        let is_bedrock = matches!(self.client.as_ref(), ClientPlatform::Bedrock(_));
+        if !is_bedrock
+            && let Some(min_charge) = item_stack
+                .get_data_component::<pumpkin_data::data_component_impl::MinimumAttackChargeImpl>(
+            )
+            && min_charge.charge > 0.0
+        {
+            let charge_progress = self.get_attack_cooldown_progress(
+                f64::from(server.basic_config.tps),
+                5.0,
+                attack_speed,
+            );
+            if (charge_progress as f32) < min_charge.charge {
+                return;
             }
-            ClientPlatform::Java(_) => false,
-        };
-        let attack_cooldown_progress = if classic_bedrock {
+        }
+        let attack_cooldown_progress = if is_bedrock {
             1.0
         } else {
-            self.get_attack_cooldown_progress(0.5, attack_speed)
+            self.get_attack_cooldown_progress(f64::from(server.basic_config.tps), 0.5, attack_speed)
         };
         self.last_attacked_ticks.store(0, Ordering::Relaxed);
 
@@ -2137,6 +1971,8 @@ impl Player {
         // `causeFoodExhaustion(0.1F)`. Only landed hits exhaust; the miss/no-damage
         // case returned early above.
         self.add_exhaustion(0.1);
+
+        if config.swing {}
     }
 
     /// Returns the durability cost for using the held item as a weapon in combat.
@@ -2835,85 +2671,6 @@ impl Player {
         self.living_entity.set_sprinting(is_sprinting);
     }
 
-    /// A Bedrock client's start or stop sneaking, with the `PlayerToggleSneakEvent` the Java
-    /// input path fires, so plugins see and can cancel it on both editions.
-    pub fn set_sneaking_from_bedrock(self: &Arc<Self>, server: &Arc<Server>, sneaking: bool) {
-        if self.get_entity().is_sneaking() == sneaking {
-            return;
-        }
-        let mut event =
-            crate::plugin::player::player_toggle_sneak_event::PlayerToggleSneakEvent::new(
-                self.clone(),
-                sneaking,
-            );
-        server.plugin_manager.fire_blocking(server, &mut event);
-        if event.cancelled {
-            return;
-        }
-        self.get_entity().set_sneaking(event.is_sneaking);
-        self.update_bedrock_shield_sneaking();
-        // Sneaking gets off a vehicle, as in the Java input path.
-        if event.is_sneaking {
-            self.dismount();
-        }
-    }
-
-    /// A Bedrock client's start or stop sprinting, with the `PlayerToggleSprintEvent` the Java
-    /// player command path fires.
-    pub fn set_sprinting_from_bedrock(self: &Arc<Self>, server: &Arc<Server>, sprinting: bool) {
-        if self.get_entity().is_sprinting() == sprinting {
-            return;
-        }
-        let mut event =
-            crate::plugin::player::player_toggle_sprint_event::PlayerToggleSprintEvent::new(
-                self.clone(),
-                sprinting,
-            );
-        server.plugin_manager.fire_blocking(server, &mut event);
-        if event.cancelled {
-            return;
-        }
-        self.set_sprinting(event.is_sprinting);
-        self.update_player_pose();
-    }
-
-    pub fn try_start_fall_flying(&self, server: &Arc<Server>) {
-        let entity = self.get_entity();
-        let has_glider = self
-            .living_entity
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .equipment
-            .values()
-            .any(|stack| {
-                stack.get_data_component::<GliderImpl>().is_some()
-                    && !stack.next_damage_will_break()
-            });
-        let fall_flying = entity.check_fall_flying() && has_glider;
-        if fall_flying && !entity.is_fall_flying() {
-            let mut event = EntityToggleGlideEvent::new(entity.entity_id, true);
-            server.plugin_manager.fire_blocking(server, &mut event);
-            if !event.cancelled && event.is_gliding {
-                entity.set_fall_flying(true);
-                self.living_entity.fall_distance.store(0.0);
-                self.update_player_pose();
-            }
-        }
-    }
-
-    pub fn stop_fall_flying(&self, server: &Arc<Server>) {
-        let entity = self.get_entity();
-        if entity.is_fall_flying() {
-            let mut event = EntityToggleGlideEvent::new(entity.entity_id, false);
-            server.plugin_manager.fire_blocking(server, &mut event);
-            if !event.cancelled && !event.is_gliding {
-                entity.set_fall_flying(false);
-                self.update_player_pose();
-            }
-        }
-    }
-
     #[must_use]
     pub fn get_block_speed_factor(&self) -> f32 {
         self.living_entity.get_block_speed_factor()
@@ -3116,9 +2873,6 @@ impl Player {
     }
 
     pub fn send_title_animation(&self, fade_in: i32, stay: i32, fade_out: i32) {
-        if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
-            client.title_times.store((fade_in, stay, fade_out));
-        }
         self.try_enqueue_packet_editioned(
             &CTitleAnimation::new(fade_in, stay, fade_out),
             &pumpkin_protocol::bedrock::client::set_title::CSetTitle::new(
@@ -3593,17 +3347,7 @@ impl Player {
                         && let Err(err) =
                             client.handle_play_packet(&player_arc, &server_arc, &packet)
                     {
-                        // As on Java: a packet the server can't read ends the connection, rather
-                        // than leaving the client and server out of step.
-                        tracing::warn!(
-                            "Failed to handle Bedrock play packet id {} (payload {} bytes): {err}",
-                            packet.id,
-                            packet.payload.len()
-                        );
-                        client.try_kick(
-                            DisconnectReason::BadPacket,
-                            format!("Error while handling incoming packet {}: {err}", packet.id),
-                        );
+                        tracing::error!("Failed to handle Bedrock play packet: {err}");
                     }
                 }
 
@@ -3967,11 +3711,7 @@ impl Player {
             }
         }
         self.last_attacked_ticks.fetch_add(1, Ordering::Relaxed);
-        if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
-            client.tick_attack_cooldown(self);
-        }
 
-        self.detect_equipment_updates();
         self.living_entity.tick(self, server);
 
         self.breath_manager.tick(self);
@@ -4048,39 +3788,6 @@ impl Player {
                     ),
                 );
             }
-        }
-    }
-
-    /// Breaks the block a Bedrock player finished digging, with its drops, tool damage,
-    /// exhaustion and stats.
-    fn break_bedrock_dug_block(
-        self: &Arc<Self>,
-        world: &Arc<World>,
-        server: Option<&Server>,
-        pos: BlockPos,
-        state: &BlockState,
-    ) {
-        let block = Block::from_state_id(state.id);
-        let can_harvest = self.can_harvest(state, block);
-        let flags = if can_harvest {
-            pumpkin_world::world::BlockFlags::NOTIFY_ALL
-        } else {
-            pumpkin_world::world::BlockFlags::SKIP_DROPS
-                | pumpkin_world::world::BlockFlags::NOTIFY_ALL
-        };
-        if world.break_block(&pos, Some(self), flags).is_some() {
-            if let Some(server) = server {
-                server
-                    .block_registry
-                    .broken(world, block, self, &pos, server, state);
-            }
-            self.apply_tool_damage_for_block_break(state);
-            if can_harvest {
-                self.add_exhaustion(MINE_BLOCK_EXHAUSTION);
-            }
-            let item_id = self.inventory().held_item().item.id;
-            self.increment_stat(StatisticCategory::Used, item_id as i32, 1);
-            self.increment_stat(StatisticCategory::Mined, block.id.as_u16() as i32, 1);
         }
     }
 
@@ -4207,108 +3914,6 @@ impl Player {
                 BlockBreakingProgress::Stop,
             );
         }
-    }
-
-    /// Handles a finished dig (`STOP_DESTROY_BLOCK`) and returns true when the block may break
-    /// now. A finish that comes before the server's own progress reaches
-    /// `STOP_DESTROY_MIN_PROGRESS` leaves a delayed destroy instead, which `tick` completes once
-    /// the server's progress reaches 1. Vanilla `ServerPlayerGameMode#handleBlockBreakAction`.
-    pub(crate) fn stop_destroy_block(&self, world: &World, position: BlockPos) -> bool {
-        let mining_pos = *self
-            .mining_pos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if position != mining_pos {
-            return false;
-        }
-        let (block, state) = world.get_block_and_state(&position);
-        if state.is_air() {
-            return false;
-        }
-        let start = self.start_mining_time.load(Ordering::Relaxed);
-        let ticks = self.tick_counter.load(Ordering::Relaxed) - start;
-        let progress = block::calc_block_breaking(self, state, block) * (ticks + 1) as f32;
-        if progress >= STOP_DESTROY_MIN_PROGRESS {
-            self.mining.store(false, Ordering::Relaxed);
-            return true;
-        }
-        if self.delayed_destroy.load().is_none() {
-            self.mining.store(false, Ordering::Relaxed);
-            self.delayed_destroy.store(Some((position, start)));
-        }
-        false
-    }
-
-    /// The delayed destroy part of vanilla `ServerPlayerGameMode#tick`. Returns the block to break
-    /// once the server's progress since the dig started reaches 1.
-    fn tick_delayed_destroy(&self, world: &World) -> Option<BlockPos> {
-        let (pos, tick_start) = self.delayed_destroy.load()?;
-        let state = world.get_block_state(&pos);
-        if state.is_air() {
-            self.delayed_destroy.store(None);
-            return None;
-        }
-        // Vanilla 26.3 passes `delayedTickStart`, the tick the dig started, as the number of ticks
-        // dug, so for a player who has been online a while the block breaks on the next tick.
-        // Count the ticks since the dig started instead, as Paper 26.3 does.
-        if !self.continue_mining(pos, world, state, tick_start) {
-            return None;
-        }
-        self.delayed_destroy.store(None);
-        Some(pos)
-    }
-
-    /// Whether the held item or the game mode keeps the player from breaking `block`. Vanilla
-    /// `Item#canDestroyBlock` and `Player#blockActionRestricted`.
-    pub(crate) fn cannot_mine(&self, server: &Server, block: &Block) -> bool {
-        let held = self.inventory().held_item();
-        let gamemode = self.gamemode.load();
-        !server.item_registry.can_mine(held.item, self)
-            || gamemode == GameMode::Spectator
-            || (gamemode == GameMode::Creative
-                && held
-                    .get_data_component::<ToolImpl>()
-                    .is_some_and(|t| !t.can_destroy_blocks_in_creative))
-            || (gamemode == GameMode::Adventure
-                && !held
-                    .get_data_component::<CanBreakImpl>()
-                    .is_some_and(|c| c.matches_block(block)))
-    }
-
-    /// Breaks a block the player dug, with its drops, tool damage, exhaustion and stats. Returns
-    /// false when nothing broke. Vanilla `ServerPlayerGameMode#destroyBlock`.
-    pub(crate) fn destroy_block(
-        self: &Arc<Self>,
-        world: &Arc<World>,
-        server: &Server,
-        position: BlockPos,
-    ) -> bool {
-        let (block, state) = world.get_block_and_state(&position);
-        if self.cannot_mine(server, block) {
-            return false;
-        }
-        let block_drop =
-            self.gamemode.load() != GameMode::Creative && self.can_harvest(state, block);
-        let flags = if block_drop {
-            pumpkin_world::world::BlockFlags::NOTIFY_ALL
-        } else {
-            pumpkin_world::world::BlockFlags::SKIP_DROPS
-                | pumpkin_world::world::BlockFlags::NOTIFY_ALL
-        };
-        if world.break_block(&position, Some(self), flags).is_none() {
-            return false;
-        }
-        server
-            .block_registry
-            .broken(world, block, self, &position, server, state);
-        self.apply_tool_damage_for_block_break(state);
-        if block_drop {
-            self.add_exhaustion(MINE_BLOCK_EXHAUSTION);
-        }
-        let item_id = self.inventory().held_item().item.id;
-        self.increment_stat(StatisticCategory::Used, item_id as i32, 1);
-        self.increment_stat(StatisticCategory::Mined, block.id.as_u16() as i32, 1);
-        true
     }
 
     pub fn jump(&self) {
@@ -4587,33 +4192,10 @@ impl Player {
 
     pub fn get_attack_cooldown_progress(&self, tps: f64, base_time: f64, attack_speed: f64) -> f64 {
         let x = f64::from(self.last_attacked_ticks.load(Ordering::Acquire)) + base_time;
-        let progress = x / Self::attack_strength_delay(attack_speed);
+
+        let progress_per_tick = tps / attack_speed;
+        let progress = x / progress_per_tick;
         progress.clamp(0.0, 1.0)
-    }
-
-    /// Vanilla `getCurrentItemAttackStrengthDelay`, in ticks.
-    #[must_use]
-    pub fn attack_strength_delay(attack_speed: f64) -> f64 {
-        20.0 / attack_speed
-    }
-
-    /// Vanilla `Player.cannotAttackWithItem`: `stack` has a `minimum_attack_charge` that the attack
-    /// strength won't reach even `tolerance` ticks from now.
-    pub fn cannot_attack_with_item(&self, stack: &ItemStack, tolerance: u32) -> bool {
-        let required_strength = stack
-            .get_data_component::<MinimumAttackChargeImpl>()
-            .map_or(0.0, |charge| charge.charge);
-        // Vanilla `Player.getCurrentItemAttackStrengthDelay`.
-        let strength_delay = Self::attack_strength_delay(
-            self.living_entity
-                .get_attribute_value(&Attributes::ATTACK_SPEED),
-        ) as f32;
-        let optimistic_strength = self
-            .last_attacked_ticks
-            .load(Ordering::Acquire)
-            .saturating_add(tolerance) as f32
-            / strength_delay;
-        required_strength > 0.0 && optimistic_strength < required_strength
     }
 
     pub async fn fire_packet_sent<P: Send + Sync + std::any::Any>(
@@ -5264,21 +4846,6 @@ impl Player {
         }
     }
 
-    /// Runs `f` on the custom Java scoreboard this client sees, if a plugin set one.
-    pub fn with_java_scoreboard<R>(
-        &self,
-        f: impl FnOnce(&crate::world::scoreboard::Scoreboard) -> R,
-    ) -> Option<R> {
-        let guard = self
-            .custom_scoreboard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.as_ref() {
-            Some(CustomScoreboard::Java(scoreboard)) => Some(f(scoreboard)),
-            _ => None,
-        }
-    }
-
     pub fn get_team(&self) -> Option<crate::world::scoreboard::Team> {
         let guard = self
             .custom_scoreboard
@@ -5701,6 +5268,9 @@ impl Player {
     /// Rarly used, for example when waking up the player from a bed or their first time spawn. Otherwise, the `teleport` method should be used.
     /// The player should respond with the `SConfirmTeleport` packet.
     pub fn request_teleport(&self, position: Vector3<f64>, yaw: f32, pitch: f32) {
+        // This is the ultra special magic code used to create the teleport id
+        // This returns the old value
+        // This operation wraps around on overflow.
         let Some(server) = self.world().server.upgrade() else {
             return;
         };
@@ -5717,7 +5287,9 @@ impl Player {
             }
         }
 
+        let i = self.teleport_id_count.fetch_add(1, Ordering::Relaxed);
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
+        let teleport_id = i + 1;
         self.living_entity.entity.set_pos(position);
         let entity = &self.living_entity.entity;
         entity.set_rotation(yaw, pitch);
@@ -5888,90 +5460,6 @@ impl Player {
         }) < d * d
     }
 
-    /// Vanilla `Player.entityInteractionRange`: the `entity_interaction_range` attribute, plus the
-    /// modifier vanilla `ServerPlayer.updatePlayerAttributes` adds in creative.
-    pub fn entity_interaction_range(&self) -> f64 {
-        let range = self
-            .living_entity
-            .get_attribute_value(&Attributes::ENTITY_INTERACTION_RANGE);
-        if self.gamemode.load() == GameMode::Creative {
-            range + CREATIVE_ENTITY_INTERACTION_RANGE_MODIFIER
-        } else {
-            range
-        }
-    }
-
-    /// Vanilla `Player.isWithinEntityInteractionRange(AABB, double)`.
-    pub fn is_within_entity_interaction_range(&self, bounds: &BoundingBox, buffer: f64) -> bool {
-        let max_range = self.entity_interaction_range() + buffer;
-        bounds.squared_magnitude(self.eye_position()) < max_range * max_range
-    }
-
-    /// Vanilla `Player.isWithinAttackRange`: the weapon's `attack_range` component, or
-    /// `AttackRange.defaultFor`, which is the entity interaction range with no hitbox margin.
-    pub fn is_within_attack_range(
-        &self,
-        weapon: &ItemStack,
-        bounds: &BoundingBox,
-        buffer: f64,
-    ) -> bool {
-        let creative = self.gamemode.load() == GameMode::Creative;
-        let (min_reach, max_reach, hitbox_margin) =
-            match weapon.get_data_component::<AttackRangeImpl>() {
-                Some(range) if creative => (
-                    range.min_creative_reach,
-                    range.max_creative_reach,
-                    range.hitbox_margin,
-                ),
-                Some(range) => (range.min_reach, range.max_reach, range.hitbox_margin),
-                None => (0.0, self.entity_interaction_range() as f32, 0.0),
-            };
-        let distance = bounds.squared_magnitude(self.eye_position()).sqrt();
-        distance >= f64::from(min_reach - hitbox_margin) - buffer
-            && distance <= f64::from(max_reach + hitbox_margin) + buffer
-    }
-
-    /// Vanilla `ServerGamePacketListenerImpl.handleInteract` and `handleSpectatorAction` act on
-    /// `target` only when its block is inside the world border and it is within entity interaction
-    /// range.
-    pub fn can_interact_with_entity(&self, target: &Entity) -> bool {
-        self.is_within_world_border(target)
-            && self.is_within_entity_interaction_range(
-                &target.bounding_box.load(),
-                ENTITY_PACKET_RANGE_BUFFER,
-            )
-    }
-
-    /// Vanilla `ServerGamePacketListenerImpl.handleAttack` attacks `target` only when its block is
-    /// inside the world border and it is within the main hand weapon's attack range.
-    pub fn can_attack_entity(&self, target: &Entity) -> bool {
-        self.is_within_world_border(target)
-            && self.is_within_attack_range(
-                &self.inventory().held_item(),
-                &target.bounding_box.load(),
-                ENTITY_PACKET_RANGE_BUFFER,
-            )
-    }
-
-    /// Vanilla `ServerGamePacketListenerImpl.handlePickItemFromEntity` picks from `target` only
-    /// when it is within entity interaction range. It doesn't check the world border, and
-    /// `Player.isWithinEntityInteractionRange(Entity, double)` refuses a removed entity.
-    pub fn can_pick_item_from_entity(&self, target: &Entity) -> bool {
-        !target.is_removed()
-            && self.is_within_entity_interaction_range(
-                &target.bounding_box.load(),
-                ENTITY_PACKET_RANGE_BUFFER,
-            )
-    }
-
-    fn is_within_world_border(&self, target: &Entity) -> bool {
-        self.world()
-            .worldborder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_within_bounds(&target.block_pos.load())
-    }
-
     #[must_use]
     pub fn may_build(&self) -> bool {
         self.abilities.lock().is_ok_and(|a| a.allow_modify_world)
@@ -6095,35 +5583,6 @@ impl Player {
         health > 0.0 && health < max_health
     }
 
-    /// Vanilla `LivingEntity.detectEquipmentUpdates`: a slot whose stack changed without going
-    /// through `send_equipment_changes` (a `/give` into the held slot, a stack used up) gets its
-    /// attribute modifiers applied and is broadcast this tick, not at the next hand sync.
-    pub fn detect_equipment_updates(&self) {
-        let living = &self.living_entity;
-        // `last_equipment` is the innermost lock: taken inside the inventory and equipment locks,
-        // never held while taking another.
-        let mut changed = Vec::new();
-        self.inventory().with_held_item(|held| {
-            if living.equipment_changed(&EquipmentSlot::MAIN_HAND, held) {
-                changed.push((EquipmentSlot::MAIN_HAND, held.clone()));
-            }
-        });
-        {
-            let equipment = living
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (slot, stack) in &equipment.equipment {
-                if *slot != EquipmentSlot::MAIN_HAND && living.equipment_changed(slot, stack) {
-                    changed.push((slot.clone(), stack.clone()));
-                }
-            }
-        }
-        if !changed.is_empty() {
-            living.send_equipment_changes(&changed);
-        }
-    }
-
     pub fn add_exhaustion(&self, exhaustion: f32) {
         if self
             .abilities
@@ -6225,7 +5684,7 @@ impl Player {
         self.reset_mining();
         let health = self.living_entity.health.load();
         self.living_entity
-            .damage(self, f32::MAX, DamageType::GENERIC_KILL);
+            .damage(self, health + 10.0, DamageType::OUT_OF_WORLD);
     }
 
     pub fn send_health(&self) {
@@ -6941,18 +6400,17 @@ impl Player {
         {
             speed *= ((self.get_haste_amplifier() + 1) as f32).mul_add(0.2, 1.0);
         }
+        // Fatigue
         if let Some(fatigue) = self.living_entity.get_effect(&StatusEffect::MINING_FATIGUE) {
-            speed *= 0.3f64.powi(i32::from(fatigue.amplifier) + 1) as f32;
+            let fatigue_speed = match fatigue.amplifier {
+                0 => 0.3,
+                1 => 0.09,
+                2 => 0.0027,
+                _ => 8.1E-4,
+            };
+            speed *= fatigue_speed;
         }
-        speed *= self
-            .living_entity
-            .get_attribute_value(&Attributes::BLOCK_BREAK_SPEED) as f32;
-        if self.living_entity.entity.is_submerged_in_water() {
-            speed *= self
-                .living_entity
-                .get_attribute_value(&Attributes::SUBMERGED_MINING_SPEED)
-                as f32;
-        }
+        // TODO: Handle when in water
         if !self.living_entity.entity.on_ground.load(Ordering::Relaxed) {
             speed /= 5.0;
         }
@@ -7020,7 +6478,6 @@ impl Player {
         let item_entity = Arc::new(ItemEntity::new_with_velocity(
             entity, item_stack, velocity, 40,
         ));
-        item_entity.set_thrower(self.gameprofile.id);
         self.world().spawn_entity(item_entity);
     }
 
@@ -7086,7 +6543,7 @@ impl Player {
             (EquipmentSlot::OFF_HAND, off_hand_item),
         ];
         self.living_entity.send_equipment_changes(equipment);
-        self.stop_using_item();
+        // todo this.player.stopUsingItem();
     }
 
     #[must_use]
@@ -7128,19 +6585,6 @@ impl Player {
             _ => SText::system_message(text.0.to_bedrock_legacy(locale)),
         };
         self.try_enqueue_packet_editioned(&je_packet, &be_packet);
-    }
-
-    /// Vanilla `ServerPlayer.sendBuildLimitMessage(true, maxY)`.
-    pub fn send_build_too_high_message(&self, max_y: i32) {
-        self.send_system_message_raw(
-            &TextComponent::translate_cross(
-                translation::java::BUILD_TOOHIGH,
-                translation::bedrock::BUILD_TOOHIGH,
-                vec![TextComponent::text(max_y.to_string())],
-            )
-            .color_named(pumpkin_util::text::color::NamedColor::Red),
-            true,
-        );
     }
 
     pub fn tick_experience(&self) {
@@ -7303,20 +6747,13 @@ impl Player {
                             &pumpkin_data::map_decoration::MapDecorationType::PLAYER
                         };
 
-                        // Vanilla `MapItemSavedData.tickCarriedBy` only shows the holder in
-                        // the map's own dimension.
-                        let same_dimension = map_data.dimension.minecraft_name
-                            == self.world().dimension.minecraft_name;
-                        let mut icons = Vec::with_capacity(map_data.decorations.len() + 1);
-                        if same_dimension {
-                            icons.push(MapIcon {
-                                icon_type: VarInt(decoration_type.id as i32),
-                                x: icon_x,
-                                z: icon_z,
-                                direction: icon_direction,
-                                display_name: None,
-                            });
-                        }
+                        let mut icons = vec![MapIcon {
+                            icon_type: VarInt(decoration_type.id as i32),
+                            x: icon_x,
+                            z: icon_z,
+                            direction: icon_direction,
+                            display_name: None,
+                        }];
                         icons.extend(map_data.decorations.iter().map(|decoration| {
                             MapIcon {
                                 icon_type: VarInt(decoration.icon_type),
@@ -7546,13 +6983,6 @@ impl Player {
 
         let current_level = self.experience_level.load(Ordering::Relaxed);
         let current_points = self.experience_points.load(Ordering::Relaxed);
-
-        // Vanilla `Player.giveExperiencePoints`.
-        let _ = self
-            .total_experience
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                Some(total.saturating_add(added_points).max(0))
-            });
 
         let total_exp = experience::points_to_level(current_level) as i64 + current_points as i64;
         let new_total_exp = total_exp + added_points as i64;
@@ -8456,7 +7886,6 @@ impl Player {
     pub fn stop_using_item(&self) {
         self.using_item.store(false, Ordering::Relaxed);
         self.using_hand.store(None);
-        self.living_entity.clear_active_hand();
     }
 
     /// Get the number of ticks the item has been in use
@@ -9152,9 +8581,11 @@ impl EntityBase for Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .write_nbt(nbt);
 
+        let total_exp = experience::points_to_level(self.experience_level.load(Ordering::Relaxed))
+            + self.experience_points.load(Ordering::Relaxed);
         nbt.put_float("XpP", self.experience_progress.load());
         nbt.put_int("XpLevel", self.experience_level.load(Ordering::Relaxed));
-        nbt.put_int("XpTotal", self.total_experience.load(Ordering::Relaxed));
+        nbt.put_int("XpTotal", total_exp);
         nbt.put_int("XpSeed", self.enchantment_seed.load(Ordering::Relaxed));
         nbt.put_int("Score", self.score.load(Ordering::Relaxed));
         nbt.put_short("SleepTimer", self.sleeping_since.load().unwrap_or(0) as i16);
@@ -9193,6 +8624,14 @@ impl EntityBase for Player {
             .load(Ordering::Relaxed)
             .clamp(0, super::breath::MAX_AIR);
         nbt.put_short("Air", air_supply as i16);
+        nbt.put_int("AirSupply", air_supply);
+        nbt.put_int(
+            "DrowningTick",
+            self.breath_manager
+                .drowning_tick
+                .load(Ordering::Relaxed)
+                .clamp(0, super::breath::DROWNING_INTERVAL - 1),
+        );
 
         nbt.put_string(
             "Dimension",
@@ -9205,6 +8644,15 @@ impl EntityBase for Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
+            nbt.put_int("SpawnX", respawn.position.0.x);
+            nbt.put_int("SpawnY", respawn.position.0.y);
+            nbt.put_int("SpawnZ", respawn.position.0.z);
+            nbt.put_string(
+                "SpawnDimension",
+                respawn.dimension.minecraft_name.to_owned(),
+            );
+            nbt.put_bool("SpawnForced", respawn.force);
+
             let mut respawn_compound = NbtCompound::new();
             respawn_compound.put_string("dimension", respawn.dimension.minecraft_name.to_string());
             respawn_compound.put(
@@ -9239,8 +8687,10 @@ impl EntityBase for Player {
         if let Some(vehicle_uuid) = vehicle_uuid {
             write_root_vehicle(nbt, vehicle_uuid);
         }
-        // Statistics go in their own file, like vanilla's (`ServerPlayerData::save_stats`).
-        self.write_saved_keys(nbt);
+        self.stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_nbt(nbt);
     }
 
     #[expect(clippy::too_many_lines)]
@@ -9254,7 +8704,6 @@ impl EntityBase for Player {
         let xp_p = nbt.get_float("XpP").unwrap_or(0.0);
         let xp_level = nbt.get_int("XpLevel");
         let total_exp = nbt.get_int("XpTotal").unwrap_or(0);
-        self.total_experience.store(total_exp, Ordering::Relaxed);
 
         if let Some(level) = xp_level {
             self.experience_level.store(level, Ordering::Relaxed);
@@ -9270,9 +8719,7 @@ impl EntityBase for Player {
         }
 
         self.enchantment_seed.store(
-            nbt.get_int("XpSeed")
-                .filter(|seed| *seed != 0)
-                .unwrap_or_else(rand::random),
+            nbt.get_int("XpSeed").unwrap_or_else(rand::random),
             Ordering::Relaxed,
         );
 
@@ -9430,7 +8877,6 @@ impl EntityBase for Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .read_nbt(nbt);
-        self.read_saved_keys(nbt);
     }
 
     fn get_experience_reward(&self, _killer: Option<&dyn EntityBase>) -> u32 {
@@ -10265,28 +9711,11 @@ impl InventoryPlayer for Player {
         self.living_entity
             .send_equipment_changes(&[(slot.clone(), stack.clone())]);
 
-        let equippable = stack.get_data_component::<EquippableImpl>();
-        if let Some(equippable) = equippable {
+        if let Some(equippable) = stack.get_data_component::<EquippableImpl>() {
             self.world().play_sound_event(
                 &equippable.equip_sound,
                 SoundCategory::Players,
                 &self.position(),
-            );
-        }
-        if slot.is_armor_slot() {
-            let world = self.world();
-            let event = if equippable.is_some() {
-                pumpkin_data::game_event::GameEvent::Equip
-            } else {
-                pumpkin_data::game_event::GameEvent::Unequip
-            };
-            world.game_event(
-                event,
-                self.position(),
-                crate::world::vibration::GameEventContext::of(
-                    crate::world::vibration::entity_handle(&world, self),
-                    None,
-                ),
             );
         }
     }
@@ -10304,29 +9733,6 @@ impl InventoryPlayer for Player {
 
     fn increment_stat(&self, category: StatisticCategory, stat_id: i32, amount: i32) {
         self.increment_stat(category, stat_id, amount);
-    }
-
-    fn on_item_enchanted(&self, _stack: &ItemStack, _levels: i32) {
-        self.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::EnchantedItem,
-        );
-    }
-
-    fn on_potion_brewed(&self, _stack: &ItemStack) {
-        self.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::BrewedPotion,
-        );
-    }
-
-    // Vanilla `Entity.playSound`, for the item overrides that play their own sounds.
-    fn play_item_sound(&self, sound: Sound, volume: f32, pitch: f32) {
-        self.world().play_sound_fine(
-            sound,
-            SoundCategory::Players,
-            &self.position(),
-            volume,
-            pitch,
-        );
     }
 
     fn play_block_sound(&self, sound: Sound, pitch: f32) {
@@ -10534,138 +9940,6 @@ mod tests {
     use pumpkin_protocol::bedrock::network_item::ContainerName;
     use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
     use uuid::Uuid;
-
-    #[tokio::test]
-    async fn a_sword_put_in_the_held_slot_applies_its_damage_on_the_next_tick() {
-        use pumpkin_data::data_component_impl::EquipmentSlot;
-        use pumpkin_data::item::Item;
-        use pumpkin_data::item_stack::ItemStack;
-
-        let world = test_world();
-        let player = test_player(&world, Vector3::new(0.5, 64.0, 0.5));
-        let fist = player
-            .living_entity
-            .get_attribute_value(&Attributes::ATTACK_DAMAGE);
-        // Like `/give`: straight into the inventory, without an equipment change.
-        player
-            .inventory()
-            .set_held_item(ItemStack::new(1, &Item::DIAMOND_SWORD));
-        player.detect_equipment_updates();
-        let sword = player
-            .living_entity
-            .get_attribute_value(&Attributes::ATTACK_DAMAGE);
-        assert!(
-            (sword - fist - 6.0).abs() < 1e-9,
-            "a diamond sword adds 6 attack damage, got {fist} -> {sword}"
-        );
-        // Nothing changed since, so the next tick sends nothing new.
-        assert!(
-            !player
-                .living_entity
-                .equipment_changed(&EquipmentSlot::MAIN_HAND, &player.inventory().held_item())
-        );
-    }
-
-    fn mining_world() -> Arc<World> {
-        let world = test_world();
-        for cx in -1..=1 {
-            for cz in -1..=1 {
-                world
-                    .level
-                    .loaded_chunks
-                    .insert(Vector2::new(cx, cz), ChunkData::empty_sync(cx, cz));
-            }
-        }
-        world
-    }
-
-    fn standing_player(world: &Arc<World>) -> Arc<Player> {
-        let player = test_player(world, Vector3::new(0.5, 64.0, 0.5));
-        player
-            .living_entity
-            .entity
-            .on_ground
-            .store(true, Ordering::Relaxed);
-        player
-    }
-
-    #[tokio::test]
-    async fn chunk_batch_reaches_the_client_before_its_entities() {
-        use crate::entity::EntityBase;
-        use crate::net::chunk_sender::PreparedChunk;
-        use crate::net::java::JavaClient;
-        use crate::net::java::chunk_data::CChunkData;
-        use pumpkin_data::packet::CURRENT_MC_VERSION;
-        use pumpkin_protocol::MultiVersionJavaPacket;
-        use pumpkin_protocol::java::client::play::{
-            CChunkBatchEnd, CChunkBatchStart, CSpawnEntity,
-        };
-
-        let world = test_world();
-        let position = Vector2::new(0, 0);
-        let chunk = ChunkData::empty_sync(position.x, position.y);
-        world.level.loaded_chunks.insert(position, chunk.clone());
-
-        let mut client = JavaClient::new_for_test(crate::net::GameProfile {
-            id: Uuid::new_v4(),
-            name: "Watcher".to_string(),
-            properties: arc_swap::ArcSwap::from_pointee(Vec::new()),
-            profile_actions: None,
-        });
-        client.version.store(CURRENT_MC_VERSION);
-        let mut queue = client.take_outgoing_queue().expect("outgoing queue");
-        let watcher = test_player_with_client(&world, Vector3::new(0.5, 64.0, 0.5), client);
-        // What `chunker::update_position` sets on join; the initial view holds no chunks.
-        watcher
-            .watched_section
-            .store(pumpkin_world::cylindrical_chunk_iterator::Cylindrical::new(
-                position,
-                std::num::NonZero::new(2).unwrap(),
-            ));
-        let other = test_player(&world, Vector3::new(4.5, 64.0, 4.5));
-        world
-            .entity_tracker
-            .add_entity(&(other as Arc<dyn EntityBase>), &world);
-        watcher.chunk_sender.lock().unwrap().enqueue_chunk(position);
-
-        // Nothing is encoded yet: the tick queues the encoding and sends nothing.
-        watcher.tick_chunk_sending();
-        assert!(JavaClient::queued_packet_ids(&mut queue).is_empty());
-
-        let candidate = [PreparedChunk { position, chunk }];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while world.chunk_packets.ready(&candidate).is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "chunk was never encoded"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        watcher.tick_chunk_sending();
-        let ids = JavaClient::queued_packet_ids(&mut queue);
-        assert_eq!(
-            ids[..3],
-            [
-                CChunkBatchStart::to_id(CURRENT_MC_VERSION),
-                CChunkData::to_id(CURRENT_MC_VERSION),
-                CChunkBatchEnd::to_id(CURRENT_MC_VERSION),
-            ],
-            "sent {ids:?}"
-        );
-        assert!(
-            ids[3..].contains(&CSpawnEntity::to_id(CURRENT_MC_VERSION)),
-            "entities in the chunk were not paired after it: {ids:?}"
-        );
-    }
-
-    fn assert_speed(player: &Player, expected: f32) {
-        let speed = player.get_mining_speed(&Block::STONE);
-        assert!(
-            (speed - expected).abs() < 1e-6,
-            "destroy speed {speed}, expected {expected}"
-        );
-    }
 
     #[test]
     fn bedrock_container_types_and_slots_map_consistently() {

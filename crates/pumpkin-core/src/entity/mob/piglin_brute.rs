@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
@@ -14,12 +14,14 @@ use pumpkin_util::math::position::BlockPos;
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::{
     Entity, EntityBase,
-    ai::brain::{Brain, memory::PackedMemories},
-    mob::{Mob, MobEntity, spawn::SpawnGroupData},
+    ai::goal::{
+        active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, open_door::OpenDoorGoal,
+        revenge::RevengeGoal, swim::SwimGoal, wander_around::WanderAroundGoal,
+    },
+    mob::{Mob, MobEntity},
 };
 use crate::world::World;
-
-mod ai;
 
 pub struct PiglinBruteEntity {
     pub mob_entity: MobEntity,
@@ -31,10 +33,10 @@ impl PiglinBruteEntity {
     pub const CONVERSION_TIME: i32 = 300;
     pub const XP_REWARD: u32 = 20;
 
-    /// Vanilla `PiglinBrute`, on the Brain of `PiglinBruteAi` (`ai.rs`).
     pub fn new(entity: Entity) -> Arc<Self> {
-        Arc::new(Self {
-            mob_entity: MobEntity::new(entity),
+        let mob_entity = MobEntity::new(entity);
+        let piglin = Self {
+            mob_entity,
             immune_to_zombification: AtomicBool::new(false),
             time_in_overworld: AtomicI32::new(0),
         };
@@ -169,10 +171,6 @@ impl Mob for PiglinBruteEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
     fn mob_init_data_tracker(&self) {
         let entity = self.get_entity();
         if self.is_immune_to_zombification() {
@@ -222,42 +220,5 @@ impl Mob for PiglinBruteEntity {
 
     fn xp_reward(&self) -> u32 {
         Self::XP_REWARD
-    }
-
-    fn make_brain(&self, packed: &PackedMemories) -> Brain {
-        ai::make_brain(self, packed)
-    }
-
-    /// Vanilla `PiglinBrute.customServerAiStep`.
-    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
-        self.mob_entity.tick_brain(self);
-        ai::update_activity(self);
-    }
-
-    /// Vanilla `PiglinBrute.hurtServer`: `PiglinBruteAi.wasHurtBy` for a living attacker.
-    fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {
-        if let Some(attacker) = source {
-            ai::was_hurt_by(self, attacker);
-        }
-    }
-
-    /// Vanilla `PiglinBrute.finalizeSpawn`: home is the spawn spot, and it holds a golden axe.
-    fn finalize_spawn(
-        &self,
-        world: &Arc<World>,
-        group_data: Option<SpawnGroupData>,
-    ) -> Option<SpawnGroupData> {
-        ai::init_memories(self, world);
-        self.mob_entity
-            .living_entity
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(
-                &EquipmentSlot::MAIN_HAND,
-                ItemStack::new(1, &Item::GOLDEN_AXE),
-            );
-        self.mob_entity.finalize_spawn_base();
-        group_data
     }
 }

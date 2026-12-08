@@ -71,8 +71,9 @@ impl JavaClient {
                         return;
                     }
 
+                    // TODO: do validation
                     // TODO: Config
-                    if player.gamemode.load() == GameMode::Creative {
+                    if gamemode == GameMode::Creative {
                         // Block break & play sound
                         let new_state = world.break_block(
                             &position,
@@ -99,18 +100,37 @@ impl JavaClient {
                         let speed = block::calc_block_breaking(player, state, block);
                         // Instant break
                         if speed >= 1.0 {
-                            player.destroy_block(&world, server, position);
+                            let broken_state = world.get_block_state(&position);
+                            let can_harvest = player.can_harvest(broken_state, block);
+                            let flags = if can_harvest {
+                                BlockFlags::NOTIFY_ALL
+                            } else {
+                                BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL
+                            };
+                            let new_state = world.break_block(&position, Some(player), flags);
+                            if new_state.is_some() {
+                                server.block_registry.broken(
+                                    &world,
+                                    block,
+                                    player,
+                                    &position,
+                                    server,
+                                    broken_state,
+                                );
+                                player.apply_tool_damage_for_block_break(broken_state);
+                                if can_harvest {
+                                    player.add_exhaustion(MINE_BLOCK_EXHAUSTION);
+                                }
+                                let item_id = player.inventory().held_item().item.id;
+                                player.increment_stat(StatisticCategory::Used, item_id as i32, 1);
+                                player.increment_stat(
+                                    StatisticCategory::Mined,
+                                    block.id.as_u16() as i32,
+                                    1,
+                                );
+                            }
                             self.sync_block_state_to_client(&world, position);
                         } else {
-                            // Vanilla: a new dig while another is running means the client
-                            // insta-mined a block the server didn't, so send that block back.
-                            if player.mining.load(Ordering::Relaxed) {
-                                let old_pos = *player
-                                    .mining_pos
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                self.sync_block_state_to_client(&world, old_pos);
-                            }
                             player.mining.store(true, Ordering::Relaxed);
                             player
                                 .mining_face

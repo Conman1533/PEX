@@ -10,11 +10,11 @@ use tracing::warn;
 use crate::chunk::{
     ChunkData, ChunkReadingError, ChunkWritingError,
     format::{
-        anvil::{AnvilRegion, CHUNK_COUNT},
+        anvil::{AnvilRegion, CHUNK_COUNT, REGION_SIZE},
         linear::LinearV2File,
         pump::{PUMP_CHUNK_MAGIC, PumpFile},
     },
-    io::{RegionFile, chunk_in_region},
+    io::RegionFile,
 };
 
 #[derive(Error, Debug)]
@@ -63,48 +63,17 @@ impl RegionFormat {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ConversionStats {
     pub regions_converted: usize,
     pub chunks_converted: usize,
-    /// Where the source files went, one folder per converted folder.
-    pub backup_folders: Vec<PathBuf>,
 }
 
 impl ConversionStats {
-    fn add(&mut self, other: Self) {
+    const fn add(&mut self, other: Self) {
         self.regions_converted += other.regions_converted;
         self.chunks_converted += other.chunks_converted;
-        self.backup_folders.extend(other.backup_folders);
     }
-}
-
-/// A new folder beside `folder` for the files a conversion replaces, such as
-/// `region-backup-1763683200`.
-fn new_backup_folder(folder: &Path) -> std::io::Result<PathBuf> {
-    let name = folder
-        .file_name()
-        .map_or_else(|| "region".into(), |name| name.to_string_lossy());
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
-    let base = folder.with_file_name(format!("{name}-backup-{secs}"));
-    let mut backup = base.clone();
-    let mut n = 1;
-    while backup.exists() {
-        backup = base.with_file_name(format!("{name}-backup-{secs}-{n}"));
-        n += 1;
-    }
-    std::fs::create_dir_all(&backup)?;
-    Ok(backup)
-}
-
-/// Moves a converted file into the backup folder; conversion never deletes a source.
-fn move_to_backup(file: &Path, backup: &Path) -> std::io::Result<()> {
-    let Some(name) = file.file_name() else {
-        return Ok(());
-    };
-    std::fs::rename(file, backup.join(name))
 }
 
 /// Parses a region filename (`r.<x>.<z>.<ext>`) into its region coordinates and format.
@@ -169,7 +138,10 @@ fn transcode_chunks<Src: RegionFile, Dst: RegionFile>(
     let encoded: Result<Vec<(usize, Dst::Encoded)>, ChunkConversionError> = raw_chunks
         .into_par_iter()
         .map(|(index, raw)| {
-            let chunk_pos = chunk_in_region(region, index);
+            let chunk_pos = Vector2::new(
+                region.x * REGION_SIZE as i32 + (index % REGION_SIZE) as i32,
+                region.y * REGION_SIZE as i32 + (index / REGION_SIZE) as i32,
+            );
             let decoded = Src::decode_chunk(raw)?;
             let payload = transcode_payload(decoded, chunk_pos, dst_format)?;
             let encoded = Dst::encode_chunk(payload, dst_config)?;
@@ -194,7 +166,7 @@ fn convert_into_dst<Dst: RegionFile>(
     dst_format: RegionFormat,
     region: Vector2<i32>,
     dst_config: &Dst::Config,
-    backup: &Path,
+    remove_source: bool,
 ) -> Result<usize, ChunkConversionError> {
     if src_path == dst_path {
         return Ok(0);
@@ -212,7 +184,9 @@ fn convert_into_dst<Dst: RegionFile>(
     let count = match src_format {
         RegionFormat::Anvil => {
             let src = AnvilRegion::open(src_path, region)?;
-            external_files = src.external_chunk_paths();
+            if remove_source {
+                external_files = src.external_chunk_paths();
+            }
             transcode_chunks(
                 &src,
                 &mut dst,
@@ -247,30 +221,30 @@ fn convert_into_dst<Dst: RegionFile>(
     };
     drop(dst);
 
-    move_to_backup(src_path, backup)?;
-    for external in external_files {
-        if let Err(err) = move_to_backup(&external, backup)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(
-                "Failed to move external chunk {} to {}: {err}",
-                external.display(),
-                backup.display()
-            );
+    if remove_source {
+        std::fs::remove_file(src_path)?;
+        for external in external_files {
+            if let Err(err) = std::fs::remove_file(&external)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    "Failed to remove external chunk {}: {err}",
+                    external.display()
+                );
+            }
         }
     }
 
     Ok(count)
 }
 
-/// Converts a single region file at `src_path` into the format configured by `target`, and
-/// moves the source file into `backup`.
+/// Converts a single region file at `src_path` into the format configured by `target`.
 pub fn convert_region(
     src_path: &Path,
     src_format: RegionFormat,
     region: Vector2<i32>,
     target: &ChunkConfig,
-    backup: &Path,
+    remove_source: bool,
 ) -> Result<usize, ChunkConversionError> {
     let dst_format = RegionFormat::from_config(target);
     if src_format == dst_format {
@@ -279,7 +253,13 @@ pub fn convert_region(
     let dst_path = src_path.with_file_name(dst_format.file_name(region));
     match target {
         ChunkConfig::Anvil(config) => convert_into_dst::<AnvilRegion>(
-            src_path, src_format, &dst_path, dst_format, region, config, backup,
+            src_path,
+            src_format,
+            &dst_path,
+            dst_format,
+            region,
+            config,
+            remove_source,
         ),
         ChunkConfig::Linear => convert_into_dst::<LinearV2File>(
             src_path,
@@ -288,7 +268,7 @@ pub fn convert_region(
             dst_format,
             region,
             &(),
-            backup,
+            remove_source,
         ),
         ChunkConfig::Pump => convert_into_dst::<PumpFile>(
             src_path,
@@ -297,52 +277,49 @@ pub fn convert_region(
             dst_format,
             region,
             &(),
-            backup,
+            remove_source,
         ),
     }
 }
 
-/// The region files in `folder` (such as a dimension's `region/` or `entities/` folder), with
-/// their region coordinates and format. A missing folder has none.
-pub fn region_files(folder: &Path) -> std::io::Result<Vec<(PathBuf, Vector2<i32>, RegionFormat)>> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if let Some((region, format)) = entry.file_name().to_str().and_then(parse_region_file_name)
-        {
-            files.push((entry.path(), region, format));
-        }
-    }
-    Ok(files)
-}
-
 /// Converts all region files in `folder` (such as a dimension's `region/` or `entities/` folder)
-/// that are in another format into `target`. The source files move to a new backup folder
-/// beside `folder`.
+/// that are in another format into `target`.
 pub fn convert_folder(
     folder: &Path,
     target: &ChunkConfig,
+    remove_source: bool,
 ) -> Result<ConversionStats, ChunkConversionError> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConversionStats::default());
+        }
+        Err(err) => return Err(ChunkConversionError::Io(err)),
+    };
+
     let target_format = RegionFormat::from_config(target);
-    let to_convert: Vec<(PathBuf, Vector2<i32>, RegionFormat)> = region_files(folder)?
-        .into_iter()
-        .filter(|(_, _, format)| *format != target_format)
-        .collect();
+    let mut to_convert: Vec<(PathBuf, Vector2<i32>, RegionFormat)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if let Some((region, format)) = parse_region_file_name(name_str)
+            && format != target_format
+        {
+            to_convert.push((entry.path(), region, format));
+        }
+    }
 
     if to_convert.is_empty() {
         return Ok(ConversionStats::default());
     }
 
-    let backup = new_backup_folder(folder)?;
     let results: Result<Vec<usize>, ChunkConversionError> = to_convert
         .into_par_iter()
         .map(|(path, region, src_format)| {
-            convert_region(&path, src_format, region, target, &backup)
+            convert_region(&path, src_format, region, target, remove_source)
         })
         .collect();
     let counts = results?;
@@ -350,14 +327,17 @@ pub fn convert_folder(
     Ok(ConversionStats {
         regions_converted: counts.len(),
         chunks_converted: counts.into_iter().sum(),
-        backup_folders: vec![backup],
     })
 }
 
-/// The places a dimension's folder can be under `root_folder`: 26.2 `dimensions/<ns>/<name>`, and
-/// the legacy root, `DIM-1` and `DIM1`. Not all of them exist.
-#[must_use]
-pub fn dimension_folders(root_folder: &Path) -> Vec<PathBuf> {
+/// Discovers all dimension folders under `root_folder` (both 26.2 `dimensions/<ns>/<name>` and
+/// legacy root/`DIM-1`/`DIM1`) and converts their `region/` and `entities/` directories to
+/// `target`.
+pub fn convert_world(
+    root_folder: &Path,
+    target: &ChunkConfig,
+    remove_source: bool,
+) -> Result<ConversionStats, ChunkConversionError> {
     let mut dim_folders = vec![
         root_folder.to_path_buf(),
         root_folder.join("DIM-1"),
@@ -374,21 +354,13 @@ pub fn dimension_folders(root_folder: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    dim_folders
-}
 
-/// Discovers all dimension folders under `root_folder` (see [`dimension_folders`]) and converts
-/// their `region/` and `entities/` directories to `target`.
-pub fn convert_world(
-    root_folder: &Path,
-    target: &ChunkConfig,
-) -> Result<ConversionStats, ChunkConversionError> {
     let mut total = ConversionStats::default();
-    for dim_folder in dimension_folders(root_folder) {
+    for dim_folder in dim_folders {
         for subfolder in ["region", "entities"] {
             let folder = dim_folder.join(subfolder);
             if folder.is_dir() {
-                total.add(convert_folder(&folder, target)?);
+                total.add(convert_folder(&folder, target, remove_source)?);
             }
         }
     }
@@ -409,7 +381,6 @@ pub fn parse_chunk_config(format: &str, anvil_default: AnvilChunkConfig) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::format::anvil::REGION_SIZE;
     use bytes::Bytes;
     use tempfile::TempDir;
 
@@ -437,7 +408,7 @@ mod tests {
         drop(anvil);
 
         // Anvil -> Pump
-        let stats = convert_folder(&region_dir, &ChunkConfig::Pump).unwrap();
+        let stats = convert_folder(&region_dir, &ChunkConfig::Pump, true).unwrap();
         assert_eq!(stats.regions_converted, 1);
         assert_eq!(stats.chunks_converted, 2);
         assert!(!mca_path.exists());
@@ -456,7 +427,7 @@ mod tests {
         drop(pump);
 
         // Pump -> Linear
-        let stats = convert_folder(&region_dir, &ChunkConfig::Linear).unwrap();
+        let stats = convert_folder(&region_dir, &ChunkConfig::Linear, true).unwrap();
         assert_eq!(stats.regions_converted, 1);
         assert_eq!(stats.chunks_converted, 2);
         assert!(!pump_path.exists());
@@ -464,7 +435,7 @@ mod tests {
         assert!(linear_path.exists());
 
         // Linear -> Anvil
-        let stats = convert_folder(&region_dir, &ChunkConfig::Anvil(anvil_cfg)).unwrap();
+        let stats = convert_folder(&region_dir, &ChunkConfig::Anvil(anvil_cfg), true).unwrap();
         assert_eq!(stats.regions_converted, 1);
         assert_eq!(stats.chunks_converted, 2);
         assert!(!linear_path.exists());
@@ -523,7 +494,6 @@ mod tests {
             status: ChunkStatus::Full,
             dirty: AtomicBool::new(false),
             blending_data: None,
-            change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(NbtCompound::default()),
             preserved_tags: Mutex::new(NbtCompound::default()),
@@ -551,7 +521,7 @@ mod tests {
         drop(anvil);
 
         // Convert Anvil (.mca with Java NBT) -> Pump (.pump with PCHK binary)
-        convert_folder(&region_dir, &ChunkConfig::Pump).unwrap();
+        convert_folder(&region_dir, &ChunkConfig::Pump, true).unwrap();
         let pump_path = region_dir.join(PumpFile::file_name(region_coords));
         let pump = PumpFile::open(&pump_path, region_coords).unwrap();
         let pump_decoded =
@@ -581,7 +551,7 @@ mod tests {
         drop(pump);
 
         // Convert Pump (.pump with PCHK binary) -> Anvil (.mca with Java NBT)
-        convert_folder(&region_dir, &ChunkConfig::Anvil(anvil_cfg)).unwrap();
+        convert_folder(&region_dir, &ChunkConfig::Anvil(anvil_cfg), true).unwrap();
         let anvil = AnvilRegion::open(&mca_path, region_coords).unwrap();
         let anvil_decoded =
             AnvilRegion::decode_chunk(anvil.read_chunk(chunk_index).unwrap().unwrap()).unwrap();

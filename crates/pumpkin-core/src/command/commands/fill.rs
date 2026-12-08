@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use pumpkin_data::translation;
 use pumpkin_data::{Block, BlockStateId};
 use pumpkin_util::PermissionLvl;
@@ -8,10 +6,8 @@ use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
-use pumpkin_world::lighting::LightEngine;
 use pumpkin_world::world::BlockFlags;
 
-use crate::block::entities::replacing_removes_block_entity;
 use crate::command::argument_builder::{
     ArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
 };
@@ -204,7 +200,7 @@ impl CommandExecutor for FillExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let from = BlockPosArgumentType::get_loaded_block_pos(context, "from")?;
         let to = BlockPosArgumentType::get_loaded_block_pos(context, "to")?;
-        let block = BlockArgumentType::get_input(context, "block")?;
+        let block = BlockArgumentType::get(context, "block")?;
 
         let filter = if matches!(self.filter_mode, FilterMode::WithFilter) {
             Some(BlockPredicateArgumentType::get(context, "filter")?)

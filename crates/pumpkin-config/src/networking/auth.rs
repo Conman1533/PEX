@@ -58,6 +58,7 @@ pub struct AuthenticationConfig {
 impl Default for AuthenticationConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             prevent_proxy_connections: false,
             player_profile: PlayerProfileConfig::default(),
             textures: TextureConfig::default(),
@@ -126,6 +127,7 @@ pub struct TextureConfig {
 impl Default for TextureConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             allowed_url_schemes: vec!["http".into(), "https".into()],
             allowed_url_domains: vec![".minecraft.net".into(), ".mojang.com".into()],
             types: TextureTypes::default(),
@@ -166,6 +168,7 @@ mod tests {
     #[test]
     fn auth_config_fallbacks_toml_deserialization() {
         let toml_str = r#"
+enabled = true
 url = "https://primary.auth/hasJoined?username={username}&serverId={server_hash}"
 fallbacks = [
     "https://fallback1.auth/hasJoined?username={username}&serverId={server_hash}",
@@ -188,6 +191,7 @@ fallbacks = [
     #[test]
     fn auth_config_fallback_urls_alias_toml_deserialization() {
         let toml_str = r#"
+enabled = true
 fallback_urls = [
     "https://fallback1.auth/hasJoined?username={username}&serverId={server_hash}"
 ]
@@ -204,6 +208,7 @@ fallback_urls = [
     #[test]
     fn auth_config_profile_urls_toml_deserialization() {
         let toml_str = r#"
+enabled = true
 profile_by_name_url = "https://custom.auth/users/profiles/minecraft/{username}"
 profile_by_name_fallback_urls = [
     "https://fallback.auth/users/profiles/minecraft/{username}"

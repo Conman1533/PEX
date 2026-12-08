@@ -801,7 +801,6 @@ impl GameTestSession {
         error: GameTestError,
         marker: Option<(BlockPos, String)>,
     ) {
-        self.world.remove_mock_players().await;
         if let Some(placement) = &self.placement {
             let message = error.to_string();
             if let Err(controller_error) = self

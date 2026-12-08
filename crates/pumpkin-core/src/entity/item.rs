@@ -31,9 +31,6 @@ use std::sync::{
     },
 };
 
-use crossbeam::atomic::AtomicCell;
-use uuid::Uuid;
-
 use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crate::block::blocks::bubble_column::SURFACE_UPWARD_ACCELERATION;
 use crate::world::entity_islands::{self, AuditedReach};
@@ -184,15 +181,6 @@ impl ItemEntity {
     pub fn set_pickup_delay(&self, pickup_delay: u8) {
         self.pickup_delay
             .store(i32::from(pickup_delay), Ordering::Relaxed);
-    }
-
-    pub fn set_thrower(&self, thrower: Uuid) {
-        self.thrower.store(Some(thrower));
-    }
-
-    #[must_use]
-    pub fn get_thrower(&self) -> Option<Uuid> {
-        self.thrower.load()
     }
 
     pub const fn get_entity(&self) -> &Entity {
@@ -733,7 +721,7 @@ impl EntityBase for ItemEntity {
 
     fn damage_with_context(
         &self,
-        caller: &dyn EntityBase,
+        _caller: &dyn EntityBase,
         amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
@@ -789,14 +777,7 @@ impl EntityBase for ItemEntity {
             }
         };
 
-        world.game_event(
-            GameEvent::EntityDamage,
-            entity.pos.load(),
-            crate::world::vibration::GameEventContext::of(
-                crate::world::vibration::entity_handle(&world, caller),
-                None,
-            ),
-        );
+        world.emit_game_event(GameEvent::EntityDamage.name(), entity.pos.load());
         if destroyed {
             self.on_destroyed(&world);
             entity.remove();
@@ -980,7 +961,6 @@ impl EntityBase for ItemEntity {
         if let Some(health) = nbt.get_numeric_short("Health") {
             self.health.store(health as f32, Relaxed);
         }
-        self.thrower.store(nbt.get_uuid("Thrower"));
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {
