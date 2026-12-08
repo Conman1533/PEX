@@ -187,7 +187,6 @@ impl<'a> crate::ServerPacket<'a> for CMerchantOffers {
                 (base_cost_a, output, cost_b)
             };
 
-            // The packet does not transmit the reward_exp setting.
             let out_of_stock = bytebuf.get_bool()?;
             let uses = bytebuf.get_i32_be()?;
             let max_uses = bytebuf.get_i32_be()?;
@@ -201,7 +200,7 @@ impl<'a> crate::ServerPacket<'a> for CMerchantOffers {
                 output,
                 cost_b,
                 reward_exp: true,
-                uses,
+                uses: if out_of_stock { max_uses } else { uses },
                 max_uses,
                 xp,
                 special_price,

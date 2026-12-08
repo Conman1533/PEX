@@ -293,6 +293,7 @@ impl MapData {
     }
 }
 
+#[derive(Clone)]
 pub struct MapDecoration {
     pub icon_type: i32,
     pub x: i8,
@@ -301,83 +302,60 @@ pub struct MapDecoration {
     pub display_name: Option<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Resolves `minecraft:map_post_processing` (`MapItem.onCraftedPostProcess`) on a crafted map stack.
+pub fn resolve_map_post_processing(
+    stack: &mut pumpkin_data::item_stack::ItemStack,
+    server: &crate::server::Server,
+) -> bool {
+    use pumpkin_data::data_component::DataComponent;
+    use pumpkin_data::data_component_impl::{MapIdImpl, MapPostProcessing, MapPostProcessingImpl};
 
-    const VANILLA_MAP: &[u8] = include_bytes!("testdata/map_vanilla_26_3.dat");
-
-    /// `testdata/map_vanilla_26_3.dat` is a buried treasure map vanilla 26.3 made from
-    /// `/loot spawn .. loot minecraft:chests/shipwreck_map`.
-    #[test]
-    fn a_vanilla_map_loads_its_picture_and_saves_unchanged() {
-        let root =
-            pumpkin_nbt::nbt_compress::read_gzip_compound_tag(std::io::Cursor::new(VANILLA_MAP))
-                .unwrap();
-        let data = root.get_compound("data").unwrap().clone();
-        let map = MapData::from_nbt(data.clone()).unwrap();
-        assert_eq!((map.center_x, map.center_z, map.scale), (576, -448, 1));
-        assert_eq!(map.colors.iter().filter(|&&color| color != 0).count(), 3155);
-        assert!(!map.unsaved);
-        assert!(map.fully_updated && map.dirty);
-        assert_eq!(map.to_nbt(), data);
+    let Some(post) = stack
+        .get_data_component::<MapPostProcessingImpl>()
+        .and_then(|p| p.processing)
+    else {
+        return false;
+    };
+    let Some(orig_id) = stack.get_data_component::<MapIdImpl>().map(|m| m.id) else {
+        return false;
+    };
+    let Some(orig_arc) = server.map_manager.get_map(orig_id) else {
+        return false;
+    };
+    let Ok(orig) = orig_arc.try_lock() else {
+        return false;
+    };
+    let new_id = server.next_map_id();
+    match post {
+        MapPostProcessing::Scale => {
+            let new_scale = (orig.scale + 1).min(4);
+            let _ = server.map_manager.create_map(
+                new_id,
+                orig.dimension.clone(),
+                orig.center_x,
+                orig.center_z,
+                new_scale,
+            );
+        }
+        MapPostProcessing::Lock => {
+            let new_arc = server.map_manager.create_map(
+                new_id,
+                orig.dimension.clone(),
+                orig.center_x,
+                orig.center_z,
+                orig.scale,
+            );
+            if let Ok(mut new_map) = new_arc.try_lock() {
+                new_map.locked = true;
+                *new_map.colors = *orig.colors;
+                new_map.decorations.clone_from(&orig.decorations);
+                new_map.dirty = true;
+            }
+        }
     }
-
-    /// Vanilla saved `last_id.dat` as `{map: 1}` after making maps 0 and 1.
-    #[test]
-    fn new_ids_follow_last_id_and_are_saved_back() {
-        let world = tempfile::tempdir().unwrap();
-        let maps = world.path().join("data/minecraft/maps");
-        std::fs::create_dir_all(&maps).unwrap();
-        std::fs::write(maps.join("0.dat"), VANILLA_MAP).unwrap();
-        let mut index = NbtCompound::new();
-        index.put_int("map", 1);
-        write_data_file(world.path(), LAST_ID, DATA_VERSION, index).unwrap();
-
-        let manager = MapManager::new(world.path().to_path_buf(), 0);
-        assert!(manager.get_map(0).is_some());
-        assert!(manager.get_map(5).is_none());
-        let id = manager.next_id();
-        assert_eq!(id, 2);
-        let _ = manager.create_map(id, Dimension::OVERWORLD.clone(), 0, 0, 0);
-        manager.save();
-
-        let reopened = MapManager::new(world.path().to_path_buf(), 0);
-        assert_eq!(reopened.next_id(), 3);
-        assert!(reopened.get_map(2).is_some());
-        assert_eq!(
-            read_data_file(world.path(), LAST_ID)
-                .unwrap()
-                .get_int("map"),
-            Some(2)
-        );
-    }
-
-    #[tokio::test]
-    async fn only_an_unlocked_map_of_the_holders_dimension_updates() {
-        let world = crate::world::test_world();
-        let pos = Vector3::new(0.5, 64.0, 0.5);
-
-        let mut map = MapData::new(Dimension::OVERWORLD.clone(), 0, 0, 0);
-        map.update_from(&world, pos);
-        assert!(map.fully_updated);
-
-        let mut locked = MapData::new(Dimension::OVERWORLD.clone(), 0, 0, 0);
-        locked.locked = true;
-        locked.update_from(&world, pos);
-        assert!(!locked.fully_updated);
-
-        let mut nether = MapData::new(Dimension::THE_NETHER.clone(), 0, 0, 0);
-        nether.update_from(&world, pos);
-        assert!(!nether.fully_updated);
-        assert!(!nether.updates_in(&Dimension::OVERWORLD));
-        assert!(nether.updates_in(&Dimension::THE_NETHER));
-    }
-
-    #[test]
-    fn a_world_without_last_id_continues_from_the_old_level_dat_counter() {
-        let world = tempfile::tempdir().unwrap();
-        assert_eq!(MapManager::new(world.path().to_path_buf(), 4).next_id(), 4);
-        assert_eq!(MapManager::new(world.path().to_path_buf(), 0).next_id(), 0);
-    }
+    stack
+        .patch
+        .retain(|(id, _)| *id != DataComponent::MapPostProcessing);
+    stack.set_data_component(MapIdImpl { id: new_id });
+    true
 }

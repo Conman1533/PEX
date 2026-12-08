@@ -1,9 +1,12 @@
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use super::{Goal, to_goal_ticks};
+use crate::entity::EntityBase;
 use crate::entity::mob::Mob;
 use crate::entity::mob::enderman::EndermanEntity;
+use crate::world::game_event::GameEventContext;
 use pumpkin_data::BlockStateId;
+use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use pumpkin_world::world::BlockFlags;
@@ -14,10 +17,9 @@ pub struct PickUpBlockGoal {
 }
 
 impl PickUpBlockGoal {
-    pub fn new(enderman: &Arc<EndermanEntity>) -> Self {
-        Self {
-            enderman: Arc::downgrade(enderman),
-        }
+    #[must_use]
+    pub const fn new(enderman: Weak<EndermanEntity>) -> Self {
+        Self { enderman }
     }
 }
 
@@ -85,7 +87,6 @@ impl Goal for PickUpBlockGoal {
             return;
         }
 
-        let default_state_id = block.default_state.id;
         let mut event =
             crate::plugin::api::events::entity::entity_change_block::EntityChangeBlockEvent::new(
                 entity.entity_id,
@@ -93,14 +94,21 @@ impl Goal for PickUpBlockGoal {
                 "minecraft:air".to_string(),
             );
         if let Some(server) = world.server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
         }
         if event.cancelled {
             return;
         }
 
-        // TODO: Emit game event (BLOCK_DESTROY)
         world.set_block_state(&target_pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
-        enderman.set_carried_block(Some(default_state_id));
+        let source: &dyn EntityBase = enderman.as_ref();
+        world.emit_game_event_with_context(
+            GameEvent::BlockDestroy.name(),
+            target_pos.to_f64(),
+            &GameEventContext {
+                source_entity: Some(source),
+            },
+        );
+        enderman.set_carried_block(Some(block.default_state.id));
     }
 }

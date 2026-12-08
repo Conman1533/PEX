@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicI32, Ordering},
 };
 
+use pumpkin_data::BlockState;
 use pumpkin_data::{
     attributes::Attributes,
     damage::DamageType,
@@ -14,23 +15,17 @@ use pumpkin_data::{
     sound::{Sound, SoundCategory},
     tag::{self, Tag},
 };
-use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-use pumpkin_protocol::bedrock::server::ActorEventID;
-use pumpkin_util::{
-    GameMode,
-    math::{position::BlockPos, vector3::Vector3},
-};
-use rand::RngExt;
-use uuid::Uuid;
+use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 
+use crate::entity::effect::add_effect_to_players_around;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
-    ai::{
-        goal::{
-            Controls, Goal, look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
-            melee_attack::MeleeAttackGoal, swim::SwimGoal, wander_around::WanderAroundGoal,
-        },
-        pathfinder::NavigatorGoal,
+    ai::goal::{
+        Controls, Goal, active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, swim::SwimGoal,
+        wander_around::WanderAroundGoal,
     },
     mob::{Mob, MobEntity},
 };
@@ -43,245 +38,8 @@ use crate::world::{
 const EMERGE_DURATION: i32 = 134;
 const DARKNESS_DISPLAY_LIMIT: i32 = 200;
 const DARKNESS_DURATION: i32 = 260;
-const DARKNESS_AURA_RADIUS: f64 = 20.0;
-const VIBRATION_COOLDOWN_TICKS: i32 = 40;
-const RECENT_PROJECTILE_EXPIRY_TICKS: i32 = 100;
-const DISTURBANCE_EXPIRY_TICKS: i32 = 100;
-const DEFAULT_ANGER_INCREMENT: i32 = 35;
-const PROJECTILE_INITIAL_ANGER_INCREMENT: i32 = 10;
-const PROJECTILE_MAX_ANGER_DIST_SQ: f64 = 900.0;
-const MAX_ANGER: i32 = 150;
-const INVESTIGATE_SPEED: f64 = 0.7;
-
-/// Vanilla `AngerLevel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AngerLevel {
-    Calm,
-    Agitated,
-    Angry,
-}
-
-impl AngerLevel {
-    pub const ANGRY_THRESHOLD: i32 = 80;
-    pub const AGITATED_THRESHOLD: i32 = 40;
-
-    #[must_use]
-    pub const fn by_anger(anger: i32) -> Self {
-        if anger >= Self::ANGRY_THRESHOLD {
-            Self::Angry
-        } else if anger >= Self::AGITATED_THRESHOLD {
-            Self::Agitated
-        } else {
-            Self::Calm
-        }
-    }
-
-    #[must_use]
-    pub const fn is_angry(self) -> bool {
-        matches!(self, Self::Angry)
-    }
-
-    #[must_use]
-    pub const fn ambient_sound(self) -> Sound {
-        match self {
-            Self::Calm => Sound::EntityWardenAmbient,
-            Self::Agitated => Sound::EntityWardenAgitated,
-            Self::Angry => Sound::EntityWardenAngry,
-        }
-    }
-
-    #[must_use]
-    pub const fn listening_sound(self) -> Sound {
-        match self {
-            Self::Calm => Sound::EntityWardenListening,
-            Self::Agitated | Self::Angry => Sound::EntityWardenListeningAngry,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SuspectEntry {
-    uuid: Uuid,
-    anger: i32,
-    is_player: bool,
-}
-
-/// Vanilla `AngerManagement`.
-#[derive(Default)]
-pub struct AngerManagement {
-    suspects: Vec<SuspectEntry>,
-}
-
-impl AngerManagement {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            suspects: Vec::new(),
-        }
-    }
-
-    fn sort(&mut self) {
-        self.suspects.sort_by(|a, b| {
-            let angry_a = AngerLevel::by_anger(a.anger).is_angry();
-            let angry_b = AngerLevel::by_anger(b.anger).is_angry();
-            angry_b
-                .cmp(&angry_a)
-                .then_with(|| b.is_player.cmp(&a.is_player))
-                .then_with(|| b.anger.cmp(&a.anger))
-        });
-    }
-
-    #[must_use]
-    pub fn get_anger(&self, uuid: Uuid) -> i32 {
-        self.suspects
-            .iter()
-            .find(|s| s.uuid == uuid)
-            .map_or(0, |s| s.anger)
-    }
-
-    pub fn set_anger(&mut self, uuid: Uuid, is_player: bool, anger: i32) -> i32 {
-        let clamped = anger.clamp(0, MAX_ANGER);
-        if clamped == 0 {
-            self.clear_anger(uuid);
-            return 0;
-        }
-        if let Some(entry) = self.suspects.iter_mut().find(|s| s.uuid == uuid) {
-            entry.anger = clamped;
-            entry.is_player = is_player;
-        } else {
-            self.suspects.push(SuspectEntry {
-                uuid,
-                anger: clamped,
-                is_player,
-            });
-        }
-        self.sort();
-        clamped
-    }
-
-    pub fn increase_anger(&mut self, uuid: Uuid, is_player: bool, increment: i32) -> i32 {
-        let next = (self.get_anger(uuid) + increment).clamp(0, MAX_ANGER);
-        self.set_anger(uuid, is_player, next)
-    }
-
-    pub fn clear_anger(&mut self, uuid: Uuid) {
-        self.suspects.retain(|s| s.uuid != uuid);
-        self.sort();
-    }
-
-    #[must_use]
-    pub fn active_anger(&self, current_target: Option<Uuid>) -> i32 {
-        if let Some(target_uuid) = current_target {
-            let anger = self.get_anger(target_uuid);
-            if anger > 0 {
-                return anger;
-            }
-        }
-        self.suspects.iter().map(|s| s.anger).max().unwrap_or(0)
-    }
-
-    #[must_use]
-    pub fn active_entity(
-        &self,
-        world: &World,
-        warden: &WardenEntity,
-    ) -> Option<Arc<dyn EntityBase>> {
-        for entry in &self.suspects {
-            let entity = world
-                .get_player_by_uuid(entry.uuid)
-                .map(|p| p as Arc<dyn EntityBase>)
-                .or_else(|| world.get_entity_by_uuid(entry.uuid));
-            if let Some(entity) = entity
-                && warden.can_target_entity(entity.as_ref())
-            {
-                return Some(entity);
-            }
-        }
-        None
-    }
-
-    pub fn tick(&mut self, world: &World, warden: &WardenEntity) {
-        self.suspects.retain_mut(|entry| {
-            if entry.anger <= 1 {
-                return false;
-            }
-            let resolved = world
-                .get_player_by_uuid(entry.uuid)
-                .map(|p| p as Arc<dyn EntityBase>)
-                .or_else(|| world.get_entity_by_uuid(entry.uuid));
-            if let Some(entity) = resolved {
-                entry.is_player = entity.get_player().is_some();
-                if !warden.can_target_entity(entity.as_ref()) {
-                    return false;
-                }
-            }
-            entry.anger -= 1;
-            true
-        });
-        self.sort();
-    }
-
-    #[must_use]
-    pub fn to_nbt(&self) -> NbtCompound {
-        let mut nbt = NbtCompound::new();
-        let list: Vec<NbtTag> = self
-            .suspects
-            .iter()
-            .map(|entry| {
-                let mut pair = NbtCompound::new();
-                pair.put_uuid("uuid", entry.uuid);
-                pair.put_int("anger", entry.anger);
-                NbtTag::Compound(pair)
-            })
-            .collect();
-        if !list.is_empty() {
-            nbt.put("suspects", NbtTag::List(list));
-        }
-        nbt
-    }
-
-    #[must_use]
-    pub fn from_nbt(nbt: &NbtCompound) -> Self {
-        let mut mgr = Self::new();
-        if let Some(list) = nbt.get_list("suspects") {
-            for tag in list {
-                if let NbtTag::Compound(pair) = tag
-                    && let Some(uuid) = pair.get_uuid("uuid")
-                    && let Some(anger) = pair.get_int("anger")
-                    && anger > 0
-                {
-                    mgr.suspects.push(SuspectEntry {
-                        uuid,
-                        anger: anger.min(MAX_ANGER),
-                        is_player: false,
-                    });
-                }
-            }
-            mgr.sort();
-        }
-        mgr
-    }
-}
-
-/// Vanilla `WardenAi.ROAR_DURATION`.
-const ROAR_DURATION: i32 = 84;
-/// Vanilla `Roar.TICKS_BEFORE_PLAYING_ROAR_SOUND`.
-const ROAR_SOUND_DELAY: i32 = 25;
-/// Vanilla `Roar.ROAR_ANGER_INCREASE`.
-const ROAR_ANGER_INCREASE: i32 = 20;
-/// Vanilla `SonicBoom.DURATION` and `TICKS_BEFORE_PLAYING_SOUND`.
-const SONIC_BOOM_DURATION: i32 = 60;
-const SONIC_BOOM_FIRE_TICK: i32 = 34;
-/// Vanilla `SonicBoom.COOLDOWN`, also set by every melee hit.
-const SONIC_BOOM_COOLDOWN: i32 = 40;
-/// Vanilla `WardenAi.SNIFFING_DURATION` (ceil 83.2).
-const SNIFFING_DURATION: i32 = 84;
-/// Vanilla `Warden.increaseAngerAt(entity)` default.
-const DEFAULT_ANGER_INCREASE: i32 = 35;
-/// Vanilla `NearestLivingEntitySensor` radius used for `NEAREST_ATTACKABLE`.
-const NEAREST_ATTACKABLE_RANGE: f64 = 24.0;
-/// Vanilla `WardenAi.MELEE_ATTACK_COOLDOWN`.
-const MELEE_ATTACK_COOLDOWN: i32 = 18;
+const DARKNESS_RADIUS: f64 = 20.0;
+const DARKNESS_INTERVAL: i32 = 120;
 
 pub struct WardenEntity {
     pub mob_entity: MobEntity,
@@ -460,444 +218,29 @@ impl WardenEntity {
         );
     }
 
-    #[must_use]
-    pub fn is_digging_or_emerging(&self) -> bool {
-        matches!(
-            self.get_entity().pose.load(),
-            EntityPose::Digging | EntityPose::Emerging
-        )
-    }
-
-    /// Vanilla `Warden.canTargetEntity`.
-    #[must_use]
-    pub fn can_target_entity(&self, target: &dyn EntityBase) -> bool {
-        let Some(living) = target.get_living_entity() else {
-            return false;
-        };
-        let target_entity = target.get_entity();
-        if target_entity.entity_id == self.get_entity().entity_id {
-            return false;
-        }
-        if let Some(player) = target.get_player()
-            && (player.is_spectator() || player.gamemode.load() == GameMode::Creative)
-        {
-            return false;
-        }
-        if self.considers_entity_as_ally(target) {
-            return false;
-        }
-        let target_type = target_entity.entity_type;
-        if target_type == &EntityType::ARMOR_STAND || target_type == &EntityType::WARDEN {
-            return false;
-        }
-        if target_entity.invulnerable.load(Ordering::Relaxed) {
-            return false;
-        }
-        target_entity.is_alive() && !living.dead.load(Ordering::Relaxed)
-    }
-
-    #[must_use]
-    pub fn get_active_anger(&self) -> i32 {
-        let target_uuid = self
-            .mob_entity
-            .get_target()
-            .map(|t| t.get_entity().entity_uuid);
-        self.anger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_anger(target_uuid)
-    }
-
-    #[must_use]
-    pub fn get_anger_level(&self) -> AngerLevel {
-        AngerLevel::by_anger(self.get_active_anger())
-    }
-
-    fn sync_client_anger_level(&self) {
-        self.get_entity().set_synced_data(
-            pumpkin_data::tracked_data::warden::CLIENT_ANGER_LEVEL,
-            self.get_active_anger(),
-        );
-    }
-
-    /// Vanilla `Warden.increaseAngerAt`.
-    pub fn increase_anger_at(
-        &self,
-        target: Option<&Arc<dyn EntityBase>>,
-        amount: i32,
-        play_sound: bool,
+    pub fn apply_darkness_around(
+        world: &World,
+        position: Vector3<f64>,
+        source: Option<&dyn EntityBase>,
+        radius: f64,
     ) {
-        let Some(target) = target else {
-            return;
+        let darkness = Effect {
+            effect_type: &StatusEffect::DARKNESS,
+            duration: DARKNESS_DURATION,
+            amplifier: 0,
+            ambient: false,
+            show_particles: false,
+            show_icon: false,
+            blend: false,
         };
-        if self.mob_entity.is_no_ai() || !self.can_target_entity(target.as_ref()) {
-            return;
-        }
-        let target_entity = target.get_entity();
-        let target_uuid = target_entity.entity_uuid;
-        let is_player = target.get_player().is_some();
-
-        let old_anger = self
-            .anger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_anger(target_uuid);
-        let proposed = (old_anger + amount).clamp(0, MAX_ANGER);
-
-        let mut event = WardenAngerChangeEvent {
-            entity_id: self.get_entity().entity_id,
-            target_id: target_entity.entity_id,
-            old_anger,
-            new_anger: proposed,
-            cancelled: false,
-        };
-        if let Some(server) = self.get_entity().world.load().server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, &mut event);
-            if event.cancelled {
-                return;
-            }
-        }
-
-        let new_anger = self
-            .anger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_anger(target_uuid, is_player, event.new_anger);
-        self.sync_client_anger_level();
-
-        // Vanilla `Warden.increaseAngerAt`: anger at a player drops a non-player target, and the
-        // warden then roars at whoever it is angriest at before fighting (`mob_tick`).
-        if is_player
-            && AngerLevel::by_anger(new_anger).is_angry()
-            && self
-                .mob_entity
-                .get_target()
-                .is_some_and(|current| current.get_player().is_none())
-        {
-            self.mob_entity.set_target(None);
-        }
-
-        if play_sound && self.get_entity().pose.load() != EntityPose::Roaring {
-            let entity = self.get_entity();
-            entity.world.load().play_sound_fine(
-                self.get_anger_level().listening_sound(),
-                SoundCategory::Hostile,
-                &entity.pos.load(),
-                10.0,
-                1.0,
-            );
-        }
-    }
-
-    /// Vanilla `Warden.closerThan(entity, horizontal, vertical)`.
-    fn closer_than(&self, target: &dyn EntityBase, horizontal: f64, vertical: f64) -> bool {
-        let pos = self.get_entity().pos.load();
-        let other = target.get_entity().pos.load();
-        let (dx, dz) = (other.x - pos.x, other.z - pos.z);
-        dx * dx + dz * dz < horizontal * horizontal && (other.y - pos.y).abs() < vertical
-    }
-
-    fn is_roaring(&self) -> bool {
-        self.roar_ticks.load(Ordering::Relaxed) > 0
-    }
-
-    /// Vanilla `NEAREST_ATTACKABLE`, players only.
-    fn nearest_attackable(&self, world: &World) -> Option<Arc<dyn EntityBase>> {
-        world
-            .get_nearest_player(
-                self.get_entity().pos.load(),
-                NEAREST_ATTACKABLE_RANGE,
-                |player| self.can_target_entity(player.as_ref()),
-            )
-            .map(|player| player as Arc<dyn EntityBase>)
-    }
-
-    /// Vanilla `Roar.start`.
-    fn start_roar(&self, target: &Arc<dyn EntityBase>) {
-        self.end_sniffing();
-        self.mob_entity.steered().navigator().stop();
-        let target_pos = target.get_entity().pos.load();
-        self.mob_entity
-            .look_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .look_at_with_range(
-                target_pos.x,
-                target.get_entity().get_eye_y(),
-                target_pos.z,
-                180.0,
-                90.0,
-            );
-        self.get_entity().set_pose(EntityPose::Roaring);
-        self.roar_ticks.store(ROAR_DURATION, Ordering::Relaxed);
-        *self
-            .roar_target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.clone());
-        self.increase_anger_at(Some(target), ROAR_ANGER_INCREASE, false);
-    }
-
-    /// Vanilla `Roar.tick` and `Roar.stop`: the roar sound after 25 ticks, the fight after 84.
-    fn tick_roar(&self) {
-        let ticks = self.roar_ticks.load(Ordering::Relaxed);
-        if ticks <= 0 {
-            return;
-        }
-        let ticks = ticks - 1;
-        self.roar_ticks.store(ticks, Ordering::Relaxed);
-        let entity = self.get_entity();
-        if ROAR_DURATION - ticks == ROAR_SOUND_DELAY {
-            entity.world.load().play_sound_fine(
-                Sound::EntityWardenRoar,
-                SoundCategory::Hostile,
-                &entity.pos.load(),
-                3.0,
-                1.0,
-            );
-        }
-        if ticks == 0 {
-            if entity.pose.load() == EntityPose::Roaring {
-                entity.set_pose(EntityPose::Standing);
-            }
-            let target = self
-                .roar_target
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(target) = target.filter(|target| self.can_target_entity(target.as_ref())) {
-                self.set_attack_target(target);
-            }
-        }
-    }
-
-    /// Vanilla `Warden.setAttackTarget`: ends any roar and holds the sonic boom back for 200
-    /// ticks.
-    fn set_attack_target(&self, target: Arc<dyn EntityBase>) {
-        *self
-            .roar_target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        if self.roar_ticks.swap(0, Ordering::Relaxed) > 0 {
-            let entity = self.get_entity();
-            if entity.pose.load() == EntityPose::Roaring {
-                entity.set_pose(EntityPose::Standing);
-            }
-        }
-        // The fight activity cuts a sniff short.
-        if self.sniff_ticks.load(Ordering::Relaxed) > 0 {
-            self.end_sniffing();
-        }
-        self.mob_entity.set_target(Some(target));
-        self.sonic_cooldown.store(200, Ordering::Relaxed);
-    }
-
-    fn end_sniffing(&self) {
-        self.sniff_ticks.store(0, Ordering::Relaxed);
-        let entity = self.get_entity();
-        if entity.pose.load() == EntityPose::Sniffing {
-            entity.set_pose(EntityPose::Standing);
-        }
-    }
-
-    /// Vanilla `TryToSniff` and `Sniffing`: with nobody to fight and nothing to investigate, the
-    /// warden stops to sniff now and then, and gets angry at a player close by.
-    fn tick_sniffing(&self, world: &World) {
-        let cooldown = self.sniff_cooldown.load(Ordering::Relaxed);
-        if cooldown > 0 {
-            self.sniff_cooldown.store(cooldown - 1, Ordering::Relaxed);
-        }
-        let ticks = self.sniff_ticks.load(Ordering::Relaxed);
-        if ticks > 0 {
-            self.sniff_ticks.store(ticks - 1, Ordering::Relaxed);
-            if ticks == 1 {
-                self.end_sniffing();
-                if let Some(target) = self.nearest_attackable(world) {
-                    if self.closer_than(target.as_ref(), 6.0, 20.0) {
-                        self.increase_anger_at(Some(&target), DEFAULT_ANGER_INCREASE, true);
-                    }
-                    let no_disturbance = self
-                        .disturbance_pos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_none();
-                    if no_disturbance {
-                        self.set_disturbance_location(target.get_entity().block_pos.load());
-                    }
-                }
-            }
-            return;
-        }
-        let entity = self.get_entity();
-        let idle = cooldown <= 1
-            && !self.is_roaring()
-            && !self.is_digging_or_emerging()
-            && entity.pose.load() == EntityPose::Standing
-            && self.mob_entity.get_target().is_none()
-            && self
-                .disturbance_pos
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none();
-        if idle && self.nearest_attackable(world).is_some() {
-            self.sniff_ticks.store(SNIFFING_DURATION, Ordering::Relaxed);
-            self.sniff_cooldown
-                .store(rand::rng().random_range(100..=200), Ordering::Relaxed);
-            self.mob_entity.steered().navigator().stop();
-            entity.set_pose(EntityPose::Sniffing);
-            world.play_sound_fine(
-                Sound::EntityWardenSniff,
-                SoundCategory::Hostile,
-                &entity.pos.load(),
-                5.0,
-                1.0,
-            );
-        }
-    }
-
-    /// Vanilla `SonicBoom`: a 3-second charge at a target within 15 blocks across and 20 up,
-    /// firing after 34 ticks.
-    fn tick_sonic_boom(&self, world: &World) {
-        let cooldown = self.sonic_cooldown.load(Ordering::Relaxed);
-        if cooldown > 0 {
-            self.sonic_cooldown.store(cooldown - 1, Ordering::Relaxed);
-        }
-        let target = self.mob_entity.get_target();
-        let entity = self.get_entity();
-        let ticks = self.sonic_ticks.load(Ordering::Relaxed);
-        if ticks > 0 {
-            let ticks = ticks - 1;
-            self.sonic_ticks.store(ticks, Ordering::Relaxed);
-            if let Some(target) = &target {
-                let target_pos = target.get_entity().pos.load();
-                self.mob_entity
-                    .look_control
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .look_at_with_range(target_pos.x, target_pos.y, target_pos.z, 10.0, 40.0);
-            }
-            if SONIC_BOOM_DURATION - ticks == SONIC_BOOM_FIRE_TICK
-                && let Some(target) = target.filter(|target| {
-                    self.can_target_entity(target.as_ref())
-                        && self.closer_than(target.as_ref(), 15.0, 20.0)
-                })
-            {
-                self.fire_sonic_boom(world, &target);
-            }
-            if ticks == 0 {
-                self.sonic_cooldown
-                    .store(SONIC_BOOM_COOLDOWN, Ordering::Relaxed);
-            }
-            return;
-        }
-        if cooldown <= 1
-            && !self.is_roaring()
-            && target.is_some_and(|target| {
-                self.can_target_entity(target.as_ref())
-                    && self.closer_than(target.as_ref(), 15.0, 20.0)
-            })
-        {
-            self.sonic_ticks
-                .store(SONIC_BOOM_DURATION, Ordering::Relaxed);
-            world.send_entity_status(entity, EntityStatus::SonicCharge, ActorEventID::None);
-            world.play_sound_fine(
-                Sound::EntityWardenSonicCharge,
-                SoundCategory::Hostile,
-                &entity.pos.load(),
-                3.0,
-                1.0,
-            );
-        }
-    }
-
-    fn fire_sonic_boom(&self, world: &World, target: &Arc<dyn EntityBase>) {
-        let entity = self.get_entity();
-        // Vanilla `EntityAttachment.WARDEN_CHEST` is 1.6 blocks up.
-        let source = entity.pos.load() + Vector3::new(0.0, 1.6, 0.0);
-        let delta = target.get_entity().get_eye_pos() - source;
-        let length = delta.length();
-        if length <= 0.0 {
-            return;
-        }
-        let normal = delta * (1.0 / length);
-        let steps = length.floor() as i32 + 7;
-        for i in 1..steps {
-            world.spawn_particle(
-                source + normal * f64::from(i),
-                Vector3::new(0.0, 0.0, 0.0),
-                0.0,
-                1,
-                Particle::SonicBoom,
-            );
-        }
-        world.play_sound_fine(
-            Sound::EntityWardenSonicBoom,
-            SoundCategory::Hostile,
-            &entity.pos.load(),
-            3.0,
-            1.0,
+        add_effect_to_players_around(
+            world,
+            source,
+            position,
+            radius,
+            &darkness,
+            DARKNESS_DISPLAY_LIMIT,
         );
-        let Some(warden) = world.get_entity_by_id(entity.entity_id) else {
-            return;
-        };
-        if target.damage_with_context(
-            target.as_ref(),
-            10.0,
-            DamageType::SONIC_BOOM,
-            None,
-            Some(warden.as_ref()),
-            Some(warden.as_ref()),
-        ) {
-            let resistance = target.get_living_entity().map_or(0.0, |living| {
-                living.get_attribute_value(&Attributes::KNOCKBACK_RESISTANCE)
-            });
-            let vertical = 0.5 * (1.0 - resistance);
-            let horizontal = 2.5 * (1.0 - resistance);
-            target.get_entity().add_velocity(Vector3::new(
-                normal.x * horizontal,
-                normal.y * vertical,
-                normal.z * horizontal,
-            ));
-        }
-    }
-
-    /// Vanilla `WardenAi.setDisturbanceLocation`.
-    pub fn set_disturbance_location(&self, pos: BlockPos) {
-        if self.get_anger_level().is_angry() || self.mob_entity.get_target().is_some() {
-            return;
-        }
-        *self
-            .disturbance_pos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((pos, DISTURBANCE_EXPIRY_TICKS));
-    }
-
-    pub fn apply_darkness_around(world: &World, position: Vector3<f64>, radius: f64) {
-        for player in world.get_nearby_players(position, radius) {
-            if !matches!(
-                player.gamemode.load(),
-                GameMode::Survival | GameMode::Adventure
-            ) {
-                continue;
-            }
-            let current = player.living_entity.get_effect(&StatusEffect::DARKNESS);
-            if current.is_some_and(|effect| {
-                effect.duration < 0 || effect.duration >= DARKNESS_DISPLAY_LIMIT
-            }) {
-                continue;
-            }
-            let darkness = Effect {
-                effect_type: &StatusEffect::DARKNESS,
-                duration: DARKNESS_DURATION,
-                amplifier: 0,
-                ambient: false,
-                show_particles: false,
-                show_icon: false,
-                blend: true,
-            };
-            player.send_effect(&darkness);
-            player.living_entity.add_effect(darkness);
-        }
     }
 }
 
@@ -1010,49 +353,47 @@ impl VibrationUser for WardenEntity {
 }
 
 impl Mob for WardenEntity {
-    fn get_sound_volume(&self) -> f32 {
-        4.0
+    fn get_walk_target_value_in(
+        &self,
+        _pos: &pumpkin_util::math::position::BlockPos,
+        _level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        0.0
     }
 
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityWardenStep, 10.0)
+    fn mob_is_pushable(&self) -> bool {
+        let pose = self.mob_entity.living_entity.entity.pose.load();
+        pose != EntityPose::Digging
+            && pose != EntityPose::Emerging
+            && self.mob_entity.living_entity.is_pushable()
     }
 
-    /// Vanilla `Warden.removeWhenFarAway`.
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
-        false
-    }
-
-    fn dampens_vibrations(&self) -> bool {
-        true
-    }
-
-    fn as_vibration_user(&self) -> Option<&dyn VibrationUser> {
-        Some(self)
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        if self.get_entity().pose.load() == EntityPose::Roaring || self.is_digging_or_emerging() {
-            None
-        } else {
-            Some(self.get_anger_level().ambient_sound())
-        }
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityWardenStep, 10.0, 1.0);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        let entity = &self.mob_entity.living_entity.entity;
+        if (entity.tick_count.load(Ordering::Relaxed) + entity.entity_id) % DARKNESS_INTERVAL == 0 {
+            Self::apply_darkness_around(
+                &entity.world.load(),
+                entity.pos.load(),
+                Some(self),
+                DARKNESS_RADIUS,
+            );
+        }
     }
 
-    fn check_spawn_obstruction(&self, world: &World) -> bool {
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
         let entity = &self.mob_entity.living_entity.entity;
         let bounding_box = entity.bounding_box.load();
-        !world.contains_any_liquid(bounding_box)
-            && world.get_entities_at_box(&bounding_box).is_empty()
-            && world.is_space_empty(bounding_box)
+        !level.contains_any_liquid(bounding_box)
+            && level.world().is_unobstructed(entity)
+            && level.is_space_empty(bounding_box)
     }
 
     fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {

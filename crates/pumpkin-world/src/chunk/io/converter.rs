@@ -482,57 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn conversion_moves_every_source_file_to_a_backup() {
-        let dir = TempDir::new().unwrap();
-        let region_dir = dir.path().join("region");
-        std::fs::create_dir_all(&region_dir).unwrap();
-        let coords = Vector2::new(0, 0);
-        let mca_path = region_dir.join(AnvilRegion::file_name(coords));
-        let config = AnvilChunkConfig::default();
-        let mut anvil = AnvilRegion::open(&mca_path, coords).unwrap();
-        anvil.stage_chunk(
-            0,
-            AnvilRegion::encode_chunk(Bytes::from(vec![0xAA; 512]), &config).unwrap(),
-        );
-        // Incompressible and over 255 sectors, so it goes to c.1.1.mcc.
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let big: Vec<u8> = (0..4096 * 300)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state.to_le_bytes()[0]
-            })
-            .collect();
-        anvil.stage_chunk(
-            33,
-            AnvilRegion::encode_chunk(Bytes::from(big), &config).unwrap(),
-        );
-        anvil.flush(true).unwrap();
-        drop(anvil);
-        let sources: Vec<_> = ["r.0.0.mca", "c.1.1.mcc"]
-            .map(|name| (name, std::fs::read(region_dir.join(name)).unwrap()))
-            .into();
-
-        let stats = convert_folder(&region_dir, &ChunkConfig::Pump).unwrap();
-        assert_eq!(stats.regions_converted, 1);
-        let [backup] = stats.backup_folders.as_slice() else {
-            panic!("expected one backup folder, got {:?}", stats.backup_folders);
-        };
-        assert_eq!(backup.parent(), Some(dir.path()));
-        for (name, bytes) in sources {
-            assert!(!region_dir.join(name).exists(), "{name} left in region/");
-            assert_eq!(std::fs::read(backup.join(name)).unwrap(), bytes, "{name}");
-        }
-        assert!(region_dir.join(PumpFile::file_name(coords)).exists());
-
-        // A second conversion in the same second gets its own folder.
-        let stats = convert_folder(&region_dir, &ChunkConfig::Anvil(config)).unwrap();
-        assert_ne!(stats.backup_folders.first(), Some(backup));
-        assert!(backup.join("r.0.0.mca").exists());
-    }
-
-    #[test]
+    #[expect(clippy::too_many_lines)]
     fn transcodes_chunk_data_between_nbt_and_pump_binary() {
         use crate::{
             chunk::{
@@ -576,9 +526,17 @@ mod tests {
             change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(NbtCompound::default()),
-            passthrough: NbtCompound::new(),
+            preserved_tags: Mutex::new(NbtCompound::default()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         };
         chunk.set_custom_data("test_ns", "flag", NbtTag::Int(99));
+        // A root tag Pumpkin does not model, like vanilla's `carving_mask`.
+        let carving_mask = NbtTag::ByteArray(vec![1i8, 2, 3].into_boxed_slice());
+        chunk
+            .preserved_tags
+            .lock()
+            .unwrap()
+            .put("carving_mask", carving_mask.clone());
 
         let mca_path = region_dir.join(AnvilRegion::file_name(region_coords));
         let anvil_cfg = AnvilChunkConfig::default();
@@ -612,6 +570,14 @@ mod tests {
             parsed_pump.get_custom_data("test_ns", "flag"),
             Some(NbtTag::Int(99))
         );
+        assert_eq!(
+            parsed_pump
+                .preserved_tags
+                .lock()
+                .unwrap()
+                .get("carving_mask"),
+            Some(&carving_mask)
+        );
         drop(pump);
 
         // Convert Pump (.pump with PCHK binary) -> Anvil (.mca with Java NBT)
@@ -633,5 +599,9 @@ mod tests {
             parsed_anvil.get_custom_data("test_ns", "flag"),
             Some(NbtTag::Int(99))
         );
+        let mut cursor = std::io::Cursor::new(anvil_decoded.as_ref());
+        let mut reader = pumpkin_nbt::deserializer::NbtReadHelperJava::new(&mut cursor);
+        let root = pumpkin_nbt::Nbt::read(&mut reader).unwrap().root_tag;
+        assert_eq!(root.get("carving_mask"), Some(&carving_mask));
     }
 }

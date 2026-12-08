@@ -2,10 +2,10 @@ use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
     OnScheduledTickArgs, PathComputationType, push_entities_up,
 };
-use pumpkin_data::game_event::GameEvent;
-use pumpkin_data::tag;
-use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
+use pumpkin_data::{
+    Block, BlockDirection, BlockState, BlockStateId,
+    tag::{self, Taggable},
+};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
@@ -65,6 +65,10 @@ impl BlockBehaviour for DirtPathBlock {
 }
 
 fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
-    let (block, state) = world.get_block_and_state(&block_pos.up());
-    !state.is_solid() || block.has_tag(&tag::Block::MINECRAFT_FENCE_GATES)
+    let above_pos = block_pos.up();
+    let state = world.get_block_state(&above_pos);
+    !state.is_solid()
+        || world
+            .get_block(&above_pos)
+            .has_tag(&tag::Block::MINECRAFT_FENCE_GATES)
 }

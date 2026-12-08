@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use pumpkin_data::entity::EntityType;
 use rand::RngExt;
 
@@ -9,27 +7,16 @@ use crate::entity::EntityBase;
 
 #[must_use]
 pub fn create(max_dist: f32, min_interval: i32, max_interval: i32) -> OneShot {
-    create_with(max_dist, min_interval, max_interval, |_| true)
+    create_matching(None, max_dist, min_interval, max_interval)
 }
 
-/// Vanilla `SetEntityLookTargetSometimes.create(type, maxDist, interval)`.
+/// Only looks at entities of `entity_type`, or at anything when it is `None`.
 #[must_use]
-pub fn create_for_type(
-    entity_type: &'static EntityType,
+pub fn create_matching(
+    entity_type: Option<&'static EntityType>,
     max_dist: f32,
     min_interval: i32,
     max_interval: i32,
-) -> OneShot {
-    create_with(max_dist, min_interval, max_interval, move |entity| {
-        entity.get_entity().entity_type == entity_type
-    })
-}
-
-fn create_with(
-    max_dist: f32,
-    min_interval: i32,
-    max_interval: i32,
-    predicate: impl Fn(&Arc<dyn EntityBase>) -> bool + Send + Sync + 'static,
 ) -> OneShot {
     let max_dist_sqr = f64::from(max_dist * max_dist);
     let mut ticks_until_next_start = 0;
@@ -49,13 +36,9 @@ fn create_with(
                 .get(types::NEAREST_VISIBLE_LIVING_ENTITIES)
                 .and_then(|visible| {
                     visible.find_closest(&tick.visibility(), |target| {
-                        predicate(target)
-                            && target
-                                .get_entity()
-                                .pos
-                                .load()
-                                .squared_distance_to_vec(&position)
-                                <= max_dist_sqr
+                        let target = target.get_entity();
+                        entity_type.is_none_or(|entity_type| target.entity_type == entity_type)
+                            && target.pos.load().squared_distance_to_vec(&position) <= max_dist_sqr
                     })
                 });
             let Some(target) = target else {

@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
+use pumpkin_data::BlockStateId;
 use pumpkin_data::block_properties::{
     Axis, CreakingHeartLikeProperties, CreakingHeartState, PaleOakWoodLikeProperties,
 };
-use pumpkin_data::damage::DamageType;
-use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::environment_attribute::EnvironmentAttribute;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::{Block, BlockStateId};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
@@ -24,13 +22,22 @@ use crate::entity::experience_orb::ExperienceOrbEntity;
 pub struct CreakingHeartBlock;
 
 impl CreakingHeartBlock {
-    fn has_matching_log(
-        world: &dyn pumpkin_world::world::BlockAccessor,
+    fn active_state(
+        world: &crate::world::World,
         pos: &pumpkin_util::math::position::BlockPos,
-        axis: Axis,
-    ) -> bool {
-        let state_id = world.get_block_state_id(pos);
-        let block = Block::from_state_id(state_id);
+    ) -> CreakingHeartState {
+        if world
+            .environment_attributes()
+            .get_value_bool(EnvironmentAttribute::GameplayCreakingActive, pos)
+        {
+            CreakingHeartState::Awake
+        } else {
+            CreakingHeartState::Dormant
+        }
+    }
+
+    fn is_aligned_pale_oak_log(state_id: BlockStateId, axis: Axis) -> bool {
+        let block = state_id.to_block();
         block.has_tag(&tag::Block::MINECRAFT_PALE_OAK_LOGS)
             && PaleOakWoodLikeProperties::from_state_id(state_id).axis == axis
     }
@@ -46,7 +53,10 @@ impl CreakingHeartBlock {
             Axis::Z => (pos.north(), pos.south()),
         };
 
-        Self::has_matching_log(world, &pos_a, axis) && Self::has_matching_log(world, &pos_b, axis)
+        let state_a = world.get_block_state_id(&pos_a);
+        let state_b = world.get_block_state_id(&pos_b);
+
+        Self::is_aligned_pale_oak_log(state_a, axis) && Self::is_aligned_pale_oak_log(state_b, axis)
     }
 }
 
@@ -69,17 +79,13 @@ impl BlockBehaviour for CreakingHeartBlock {
         let state_id = args.world.get_block_state_id(args.position);
         let mut props = CreakingHeartLikeProperties::from_state_id(state_id);
 
-        if Self::check_active_logs(args.world.as_ref(), args.position, props.axis) {
-            props.creaking_heart_state = if args.world.creaking_active(args.position) {
-                CreakingHeartState::Awake
-            } else {
-                CreakingHeartState::Dormant
-            };
-            args.world.set_block_state(
-                args.position,
-                props.to_state_id(args.block),
-                BlockFlags::NOTIFY_ALL,
-            );
+            if Self::check_active_logs(args.world.as_ref(), args.position, props.axis) {
+                props.creaking_heart_state = Self::active_state(args.world, args.position);
+                args.world.set_block_state(
+                    args.position,
+                    props.to_state_id(args.block),
+                    BlockFlags::NOTIFY_ALL,
+                );
 
             args.world.play_sound(
                 Sound::BlockCreakingHeartSpawn,
@@ -102,8 +108,25 @@ impl BlockBehaviour for CreakingHeartBlock {
                     &args.position.to_f64(),
                 );
             }
-            if args.world.creaking_active(args.position) {
-                CreakingHeartState::Awake
+        }
+    }
+
+    fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
+        {
+            let state_id = args.world.get_block_state_id(args.position);
+            let mut props = CreakingHeartLikeProperties::from_state_id(state_id);
+
+            let active_logs =
+                Self::check_active_logs(args.world.as_ref(), args.position, props.axis);
+            let new_state = if active_logs {
+                if props.creaking_heart_state == CreakingHeartState::Uprooted {
+                    args.world.play_sound(
+                        Sound::BlockCreakingHeartSpawn,
+                        SoundCategory::Blocks,
+                        &args.position.to_f64(),
+                    );
+                }
+                Self::active_state(args.world, args.position)
             } else {
                 CreakingHeartState::Dormant
             }
@@ -122,33 +145,11 @@ impl BlockBehaviour for CreakingHeartBlock {
     }
 
     fn broken(&self, args: BrokenArgs<'_>) {
-        if let Some(be) = args.world.get_block_entity(args.position)
-            && let Some(heart_be) = be.as_any().downcast_ref::<CreakingHeartBlockEntity>()
-        {
-            heart_be.remove_protector(args.world, Some(DamageType::PLAYER_ATTACK));
-        }
-
-        let props = CreakingHeartLikeProperties::from_state_id(args.state.id);
-        if props.natural && !args.player.is_creative() && !args.player.is_spectator() {
-            let xp = rand::rng().random_range(20..=24);
-            ExperienceOrbEntity::spawn(args.world, args.position.to_centered_f64(), xp);
-        }
-
         args.world.play_sound(
             Sound::BlockCreakingHeartBreak,
             SoundCategory::Blocks,
             &args.position.to_f64(),
         );
-        args.world
-            .drop_stack(args.position, ItemStack::new(1, &Item::CREAKING_HEART));
-    }
-
-    fn explode(&self, args: ExplodeArgs<'_>) {
-        if let Some(be) = args.world.get_block_entity(args.position)
-            && let Some(heart_be) = be.as_any().downcast_ref::<CreakingHeartBlockEntity>()
-        {
-            heart_be.remove_protector(args.world, Some(DamageType::EXPLOSION));
-        }
     }
 
     fn get_comparator_output(&self, args: GetComparatorOutputArgs<'_>) -> Option<u8> {

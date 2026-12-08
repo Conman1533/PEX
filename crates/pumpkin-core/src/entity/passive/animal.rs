@@ -2,30 +2,23 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use pumpkin_data::dye_color::DyeColor;
-use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::particle::Particle;
+use pumpkin_data::tag;
+use pumpkin_inventory::Inventory;
 use pumpkin_inventory::crafting::crafting_inventory::CraftingInventory;
 use pumpkin_inventory::crafting::crafting_screen_handler::match_crafting_recipe;
-use pumpkin_inventory::inventory::Inventory;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
-use rand::RngExt;
-use uuid::Uuid;
+use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 
-use crate::entity::ageable::get_speed_up_seconds_when_feeding;
-use crate::entity::experience_orb::ExperienceOrbEntity;
-use crate::entity::r#type::from_type;
-use crate::entity::{
-    EntityBase,
-    mob::{Mob, MobEntity},
-    player::Player,
-};
+use crate::entity::mob::spawn::SpawnRuleLevel;
+use crate::entity::{EntityBase, mob::Mob, player::Player, r#type::from_type};
 use crate::world::World;
+use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
+use pumpkin_util::math::vector3::Vector3;
+use rand::RngExt;
 
-/// Vanilla `Animal.PARENT_AGE_AFTER_BREEDING`.
-pub const PARENT_AGE_AFTER_BREEDING: i32 = 6000;
-/// The love time vanilla `Animal.setInLove` gives.
-const IN_LOVE_TIME: i32 = 600;
+pub const DEFAULT_AMBIENT_SOUND_INTERVAL: i32 = 120;
 
 pub trait Animal: Mob {
     fn is_food(&self, item_stack: &ItemStack) -> bool;
@@ -33,151 +26,68 @@ pub trait Animal: Mob {
     /// Vanilla `Animal.playEatingSound`, silent unless the animal overrides it.
     fn play_eating_sound(&self) {}
 
-    /// Animals prefer grass, then bright spots.
-    fn animal_walk_target_value(&self, pos: &pumpkin_util::math::position::BlockPos) -> f32 {
-        let world = self.get_mob_entity().living_entity.entity.world.load();
-        if world.get_block(&pos.down()).id == pumpkin_data::Block::GRASS_BLOCK.id {
-            return 10.0;
-        }
-        world.get_light_level_dependent_magic_value(pos) - 0.5
+    /// `false` for animals whose breeding spawns no baby right away, like frogs laying spawn.
+    fn spawns_offspring(&self) -> bool {
+        true
     }
 
-    /// The love part of vanilla `Animal.aiStep`. The hearts vanilla adds there never leave a
-    /// server.
-    fn animal_ai_step(&self) {
-        let mob_entity = self.get_mob_entity();
-        if mob_entity.living_entity.entity.age.load(Relaxed) != 0 {
-            self.reset_love();
-        }
-        let love_ticks = mob_entity.love_ticks.load(Relaxed);
-        if love_ticks > 0 {
-            mob_entity.love_ticks.store(love_ticks - 1, Relaxed);
-        }
+    /// Whether [`Self::on_bred_without_offspring`] mutates `BrainState` and must run inside the Brain
+    /// lock rather than in the deferred effect phase.
+    fn bred_without_offspring_updates_brain(&self) -> bool {
+        false
     }
 
-    /// Vanilla `Animal.canFallInLove`.
+    /// Runs instead of spawning a baby when [`Self::spawns_offspring`] is `false`.
+    /// When called as a guarded Brain update, `brain` is the initiating animal's state.
+    fn on_bred_without_offspring(&self, _brain: Option<&mut crate::entity::ai::brain::BrainState>) {
+    }
+
     fn can_fall_in_love(&self) -> bool {
-        self.get_mob_entity().love_ticks.load(Relaxed) <= 0
+        !self.get_mob_entity().is_in_love()
     }
 
-    /// Vanilla `Animal.setInLove`. A plugin can cancel it through `EntityEnterLoveModeEvent`.
-    fn set_in_love(&self, player: Option<&Arc<Player>>) {
-        if !self.enter_love_mode(player.map(|player| player.entity_id()), IN_LOVE_TIME) {
-            return;
-        }
+    /// Whether breeding broadcasts the love hearts entity event.
+    fn shows_breeding_hearts(&self) -> bool {
+        true
+    }
+
+    /// Extra partner checks on top of the type and love checks in `BreedGoal`.
+    fn can_mate(&self, _partner: &dyn EntityBase) -> bool {
+        true
+    }
+
+    /// Returns `false` when a plugin cancels.
+    fn set_in_love(&self, player: &Arc<Player>) -> bool {
+        let Some(ticks) = self.approve_love(Some(player.entity_id()), 600) else {
+            return false;
+        };
         let mob_entity = self.get_mob_entity();
-        mob_entity.love_ticks.store(IN_LOVE_TIME, Relaxed);
-        if let Some(player) = player {
-            mob_entity.breeder.store(Some(player.gameprofile.id));
-        }
+        mob_entity.set_love_ticks(ticks, Some(player.gameprofile.id));
         let entity = &mob_entity.living_entity.entity;
         entity.world.load().send_entity_status(
             entity,
-            EntityStatus::InLoveHearts,
+            pumpkin_data::entity::EntityStatus::InLoveHearts,
             ActorEventID::InLoveHearts,
         );
+        true
     }
 
-    /// Vanilla `Animal.getLoveCause`.
-    fn get_love_cause(&self) -> Option<Arc<Player>> {
-        let uuid = self.get_mob_entity().breeder.load()?;
-        self.get_entity().world.load().get_player_by_uuid(uuid)
-    }
-
-    /// Vanilla `Animal.resetLove`.
-    fn reset_love(&self) {
-        self.get_mob_entity().love_ticks.store(0, Relaxed);
-    }
-
-    /// Vanilla `Animal.canMate`.
-    fn can_mate(&self, partner: &dyn Mob) -> bool {
-        animal_can_mate(self.get_mob_entity(), partner)
-    }
-
-    /// Vanilla `AgeableMob.getBreedOffspring`: a mob of the same type unless overridden.
-    fn get_breed_offspring(
+    /// Animals prefer grass, then bright spots.
+    fn animal_walk_target_value(
         &self,
-        world: &Arc<World>,
-        _partner: &dyn Mob,
-    ) -> Option<Arc<dyn EntityBase>> {
-        Some(create_offspring(
-            self.get_mob_entity(),
-            self.get_entity().entity_type,
-            world,
-        ))
+        pos: &pumpkin_util::math::position::BlockPos,
+        level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        if level.get_block(&pos.down()).id == pumpkin_data::Block::GRASS_BLOCK.id {
+            return 10.0;
+        }
+        level.get_pathfinding_cost_from_light_levels(pos)
     }
 
-    /// Vanilla `Animal.spawnChildFromBreeding`. A plugin can cancel it through
-    /// `EntityBreedEvent`.
-    fn spawn_child_from_breeding(&self, world: &Arc<World>, partner: &dyn Mob) {
-        let Some(offspring) = self.get_breed_offspring(world, partner) else {
-            return;
-        };
-        if !self.breed(
-            self.get_entity().entity_id,
-            partner.get_entity().entity_id,
-            offspring.get_entity().entity_id,
-        ) {
-            return;
-        }
-        if let Some(mob) = offspring.get_mob() {
-            mob.spawn_as_baby();
-        }
-        self.finalize_spawn_child_from_breeding(world, partner, Some(&offspring));
-        world.spawn_entity(offspring);
-    }
+    fn play_eating_sound(&self) {}
 
-    /// Vanilla `Animal.finalizeSpawnChildFromBreeding`.
-    fn finalize_spawn_child_from_breeding(
-        &self,
-        world: &Arc<World>,
-        partner: &dyn Mob,
-        offspring: Option<&Arc<dyn EntityBase>>,
-    ) {
-        let entity = self.get_entity();
-        let cause = self
-            .get_love_cause()
-            .or_else(|| partner.as_animal().and_then(Animal::get_love_cause));
-        if let Some(player) = cause {
-            player.increment_stat(
-                pumpkin_data::statistic::StatisticCategory::Custom,
-                pumpkin_data::statistic::CustomStatistic::AnimalsBred as i32,
-                1,
-            );
-            player.trigger_advancement_criterion(
-                pumpkin_data::advancement::Advancement::HUSBANDRY_BREED_AN_ANIMAL,
-                "bred",
-            );
-            let bred_type =
-                offspring.map_or(entity.entity_type, |child| child.get_entity().entity_type);
-            player.trigger_advancement_criterion(
-                pumpkin_data::advancement::Advancement::HUSBANDRY_BRED_ALL_ANIMALS,
-                &format!("minecraft:{}", bred_type.resource_name),
-            );
-        }
-
-        if let Some(ageable) = self.as_ageable() {
-            ageable.set_age(PARENT_AGE_AFTER_BREEDING);
-        }
-        if let Some(ageable) = partner.as_ageable() {
-            ageable.set_age(PARENT_AGE_AFTER_BREEDING);
-        }
-        self.reset_love();
-        if let Some(animal) = partner.as_animal() {
-            animal.reset_love();
-        }
-        world.send_entity_status(
-            entity,
-            EntityStatus::InLoveHearts,
-            ActorEventID::InLoveHearts,
-        );
-        if world.level_info.load().game_rules.mob_drops {
-            ExperienceOrbEntity::spawn(
-                world,
-                entity.pos.load(),
-                self.get_random().random_range(1..=7),
-            );
-        }
+    fn use_player_item(&self, player: &Arc<Player>, item_stack: &mut ItemStack) {
+        item_stack.decrement_unless_creative(player.gamemode.load(), 1);
     }
 
     fn write_animal_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
@@ -196,29 +106,46 @@ pub trait Animal: Mob {
         mob_entity.breeder.store(nbt.get_uuid("LoveCause"));
     }
 
-    /// Vanilla `Animal.mobInteract`: food puts an adult in love and speeds up a baby.
     fn animal_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
+        let mob_entity = self.get_mob_entity();
         if self.is_food(item_stack) {
-            let age = self.get_entity().age.load(Relaxed);
-            if age == 0 && self.can_fall_in_love() {
-                item_stack.decrement_unless_creative(player.gamemode.load(), 1);
-                self.set_in_love(Some(player));
-                self.play_eating_sound();
+            let age = mob_entity
+                .living_entity
+                .entity
+                .age
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+            if age == 0 && mob_entity.is_breeding_ready() && self.can_fall_in_love() {
+                self.use_player_item(player, item_stack);
+                if self.set_in_love(player) {
+                    self.play_eating_sound();
+                }
                 return true;
             }
 
             if let Some(ageable) = self.as_ageable()
                 && ageable.can_age_up()
             {
-                item_stack.decrement_unless_creative(player.gamemode.load(), 1);
-                ageable.age_up(get_speed_up_seconds_when_feeding(-age), true);
+                self.use_player_item(player, item_stack);
+                ageable.age_up(
+                    crate::entity::ageable::get_speed_up_seconds_when_feeding(-age),
+                    true,
+                );
+
+                let entity = &mob_entity.living_entity.entity;
+                entity.world.load().spawn_particle(
+                    entity.pos.load() + Vector3::new(0.0, f64::from(entity.height()), 0.0),
+                    Vector3::new(0.5, 0.5, 0.5),
+                    1.0,
+                    7,
+                    Particle::HappyVillager,
+                );
                 self.play_eating_sound();
                 return true;
             }
         }
 
-        self.get_mob_entity()
-            .mob_interact(player, item_stack, self.can_be_leashed())
+        false
     }
 }
 
@@ -306,27 +233,52 @@ pub fn get_dye_color_from_item(item: &pumpkin_data::item::Item) -> Option<u8> {
     None
 }
 
-#[must_use]
-pub fn get_carpet_color_from_item(item: &pumpkin_data::item::Item) -> Option<u8> {
-    match item.registry_key {
-        "white_carpet" => Some(0),
-        "orange_carpet" => Some(1),
-        "magenta_carpet" => Some(2),
-        "light_blue_carpet" => Some(3),
-        "yellow_carpet" => Some(4),
-        "lime_carpet" => Some(5),
-        "pink_carpet" => Some(6),
-        "gray_carpet" => Some(7),
-        "light_gray_carpet" => Some(8),
-        "cyan_carpet" => Some(9),
-        "purple_carpet" => Some(10),
-        "blue_carpet" => Some(11),
-        "brown_carpet" => Some(12),
-        "green_carpet" => Some(13),
-        "red_carpet" => Some(14),
-        "black_carpet" => Some(15),
-        _ => None,
+fn find_color_mix_in_recipes(
+    world: &World,
+    color1: DyeColor,
+    color2: DyeColor,
+) -> Option<DyeColor> {
+    let dye_items = |color: DyeColor| {
+        tag::Item::C_DYES
+            .1
+            .iter()
+            .filter_map(|id| Item::from_id(*id))
+            .filter(move |item| get_dye_color_from_item(item) == Some(color.id()))
+    };
+    let server = world.server.upgrade();
+    let provider = server
+        .as_ref()
+        .map(|server| server.recipe_manager.as_ref() as &dyn RecipeProvider);
+    for dye1 in dye_items(color1) {
+        for dye2 in dye_items(color2) {
+            let input = CraftingInventory::new(2, 1);
+            input.set_stack(0, ItemStack::new(1, dye1));
+            input.set_stack(1, ItemStack::new(1, dye2));
+            if let Some(result) = match_crafting_recipe(&input, provider)
+                && let Some(item) = Item::from_registry_key(&result.item_id)
+                && let Some(color) = get_dye_color_from_item(item)
+            {
+                return Some(DyeColor::from(color));
+            }
+        }
     }
+    None
+}
+
+#[must_use]
+pub fn get_mixed_color(world: &World, color1: DyeColor, color2: DyeColor) -> DyeColor {
+    find_color_mix_in_recipes(world, color1, color2).unwrap_or_else(|| {
+        if rand::rng().random::<bool>() {
+            color1
+        } else {
+            color2
+        }
+    })
+}
+
+/// Base experience of animals and water creatures, rolled on every death.
+pub fn experience_reward<M: Mob + ?Sized>(mob: &M) -> u32 {
+    1 + mob.get_random().random_range(0..3)
 }
 
 #[cfg(test)]

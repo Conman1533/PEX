@@ -12,19 +12,22 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
+use crate::entity::ai::behavior::fleeing::{self, Flee};
+use crate::entity::ai::behavior::hunting::{self, Hunt};
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
-        Controls, Goal, active_target::ActiveTargetGoal, avoid_entity::AvoidEntityGoal,
-        look_at_entity::LookAtEntityGoal, revenge::RevengeGoal, swim::SwimGoal, to_goal_ticks,
-        wander_around::WanderAroundGoal,
+        Controls, Goal, look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+        swim::SwimGoal, wander_around::WanderAroundGoal,
     },
     mob::vex::VexEntity,
     mob::{
         Mob, MobEntity,
         patrol::{PatrolData, PatrollingMonster},
         raider::{
-            Raider, RaiderData, is_abstract_villager, raider_can_attack, register_raider_goals,
+            self, ObtainRaidLeaderBannerGoal, PathfindToRaidGoal, Raider, RaiderCelebrationGoal,
+            RaiderData, RaiderMoveThroughVillageGoal,
         },
         spawn::finalize_spawn,
     },
@@ -57,6 +60,17 @@ impl IllagerSpell {
         }
     }
 }
+
+const EVOKER_FLEES: &[Flee] = &[
+    Flee::new(2, TargetMatch::Type(&EntityType::PLAYER), 8.0, 0.6, 1.0),
+    raider::flee_creaking(3, 0.6, 1.0),
+];
+
+const EVOKER_HUNTS: &[Hunt] = &[
+    Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true).forget_unseen_after(300),
+    Hunt::new(3, TargetMatch::VILLAGER_LIKE, false).forget_unseen_after(300),
+    Hunt::new(3, TargetMatch::Type(&EntityType::IRON_GOLEM), false),
+];
 
 pub struct EvokerEntity {
     pub mob_entity: MobEntity,
@@ -92,32 +106,14 @@ impl EvokerEntity {
             // Vanilla `Evoker.registerGoals`.
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
             goal_selector.add_goal(1, Box::new(EvokerCastingSpellGoal::new(mob_weak.clone())));
-            goal_selector.add_goal(
-                2,
-                Box::new(AvoidEntityGoal::new(&EntityType::PLAYER, 8.0, 0.6, 1.0)),
-            );
-            goal_selector.add_goal(
-                3,
-                Box::new(AvoidEntityGoal::new(&EntityType::CREAKING, 8.0, 0.6, 1.0)),
-            );
-            goal_selector.add_goal(
-                4,
-                Box::new(EvokerUseSpellGoal::new(
-                    mob_weak.clone(),
-                    EvokerSpell::SummonVex,
-                )),
-            );
-            goal_selector.add_goal(
-                5,
-                Box::new(EvokerUseSpellGoal::new(
-                    mob_weak.clone(),
-                    EvokerSpell::Fangs,
-                )),
-            );
-            goal_selector.add_goal(
-                6,
-                Box::new(EvokerUseSpellGoal::new(mob_weak, EvokerSpell::Wololo)),
-            );
+            goal_selector.add_goal(2, Box::new(ObtainRaidLeaderBannerGoal));
+            fleeing::apply(goal_selector, EVOKER_FLEES);
+            goal_selector.add_goal(3, Box::new(RaiderMoveThroughVillageGoal::new(1.05)));
+            goal_selector.add_goal(3, Box::new(PathfindToRaidGoal::default()));
+            goal_selector.add_goal(4, Box::new(EvokerSummonSpellGoal::new(mob_weak.clone())));
+            goal_selector.add_goal(5, Box::new(EvokerAttackSpellGoal::new(mob_weak.clone())));
+            goal_selector.add_goal(6, Box::new(EvokerWololoSpellGoal::new(mob_weak)));
+            goal_selector.add_goal(7, Box::new(RaiderCelebrationGoal));
             goal_selector.add_goal(8, Box::new(WanderAroundGoal::new(0.6)));
             goal_selector.add_goal(
                 9,
@@ -131,32 +127,8 @@ impl EvokerEntity {
             );
 
             let target_selector = &mob_arc.mob_entity.target_selector;
-            target_selector.add_goal(
-                1,
-                Box::new(
-                    RevengeGoal::new(true)
-                        .ignoring(|entity_type| {
-                            entity_type.has_tag(&tag::EntityType::MINECRAFT_RAIDERS)
-                        })
-                        .alerting_others(),
-                ),
-            );
-            target_selector.add_goal(
-                2,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::PLAYER, true)
-                    .remembering_unseen(300),
-            );
-            target_selector.add_goal(
-                3,
-                ActiveTargetGoal::predicated(&mob_arc.mob_entity, 10, false, |target, _| {
-                    is_abstract_villager(target.entity.entity_type)
-                })
-                .remembering_unseen(300),
-            );
-            target_selector.add_goal(
-                3,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::IRON_GOLEM, false),
-            );
+            target_selector.add_goal(1, raider::revenge_goal());
+            hunting::apply(target_selector, &mob_arc.mob_entity, EVOKER_HUNTS);
         };
 
         mob_arc
@@ -421,9 +393,120 @@ impl EvokerUseSpellGoal {
                 >= self.next_attack_tick_count
     }
 
-    /// Vanilla `EvokerSummonSpellGoal.canUse`: fewer vexes within 16 blocks than a roll of 1
-    /// to 8.
-    fn can_summon(evoker: &EvokerEntity) -> bool {
+    fn tick(&mut self, _mob: &dyn Mob) {
+        self.warmup_delay -= 1;
+        if self.warmup_delay == 0 {
+            let Some(evoker) = self.evoker.upgrade() else {
+                return;
+            };
+            let target = evoker.mob_entity.get_target();
+            let Some(target) = target else {
+                return;
+            };
+
+            let evoker_ent = &evoker.mob_entity.living_entity.entity;
+            evoker_ent.play_sound(Sound::EntityEvokerCastSpell);
+
+            let evoker_pos = evoker_ent.pos.load();
+            let target_pos = target.get_entity().pos.load();
+
+            let dx = target_pos.x - evoker_pos.x;
+            let dz = target_pos.z - evoker_pos.z;
+            let angle_towards_target = (dz.atan2(dx)) as f32;
+
+            let min_y = evoker_pos.y.min(target_pos.y);
+            let dist_sq = evoker_pos.squared_distance_to_vec(&target_pos);
+            let world = evoker_ent.world.load();
+
+            if dist_sq < 81.0 {
+                // Close range: concentric rings around Evoker
+                for i in 0..5 {
+                    let angle = angle_towards_target + (i as f32) * std::f32::consts::PI * 0.4;
+                    let spawn_x = evoker_pos.x + (angle.cos() as f64) * 1.5;
+                    let spawn_z = evoker_pos.z + (angle.sin() as f64) * 1.5;
+                    let pos = Vector3::new(spawn_x, min_y, spawn_z);
+
+                    let entity = Entity::from_uuid(
+                        Uuid::new_v4(),
+                        world.clone(),
+                        pos,
+                        &EntityType::EVOKER_FANGS,
+                    );
+                    let fangs =
+                        Arc::new(EvokerFangsEntity::new(entity, 0, angle, Some(evoker_ent)));
+                    world.spawn_entity(fangs);
+                }
+
+                for i in 0..8 {
+                    let angle = angle_towards_target
+                        + (i as f32) * std::f32::consts::PI * 2.0 / 8.0
+                        + 1.256_637_1;
+                    let spawn_x = evoker_pos.x + (angle.cos() as f64) * 2.5;
+                    let spawn_z = evoker_pos.z + (angle.sin() as f64) * 2.5;
+                    let pos = Vector3::new(spawn_x, min_y, spawn_z);
+
+                    let entity = Entity::from_uuid(
+                        Uuid::new_v4(),
+                        world.clone(),
+                        pos,
+                        &EntityType::EVOKER_FANGS,
+                    );
+                    let fangs =
+                        Arc::new(EvokerFangsEntity::new(entity, 3, angle, Some(evoker_ent)));
+                    world.spawn_entity(fangs);
+                }
+            } else {
+                // Long range: line of fangs towards target
+                for i in 0..16 {
+                    let reach = 1.25 * ((i + 1) as f64);
+                    let spawn_x = evoker_pos.x + (angle_towards_target.cos() as f64) * reach;
+                    let spawn_z = evoker_pos.z + (angle_towards_target.sin() as f64) * reach;
+                    let pos = Vector3::new(spawn_x, min_y, spawn_z);
+
+                    let entity = Entity::from_uuid(
+                        Uuid::new_v4(),
+                        world.clone(),
+                        pos,
+                        &EntityType::EVOKER_FANGS,
+                    );
+                    let fangs = Arc::new(EvokerFangsEntity::new(
+                        entity,
+                        i as u32,
+                        angle_towards_target,
+                        Some(evoker_ent),
+                    ));
+                    world.spawn_entity(fangs);
+                }
+            }
+        }
+    }
+}
+
+pub struct EvokerSummonSpellGoal {
+    evoker: Weak<EvokerEntity>,
+    warmup_delay: i32,
+    next_attack_tick: i32,
+}
+
+impl EvokerSummonSpellGoal {
+    #[must_use]
+    pub const fn new(evoker: Weak<EvokerEntity>) -> Self {
+        Self {
+            evoker,
+            warmup_delay: 0,
+            next_attack_tick: 0,
+        }
+    }
+}
+
+impl Goal for EvokerSummonSpellGoal {
+    fn can_start(&mut self, _mob: &dyn Mob) -> bool {
+        let Some(evoker) = self.evoker.upgrade() else {
+            return false;
+        };
+        if evoker.is_casting_spell() {
+            return false;
+        }
         let entity = &evoker.mob_entity.living_entity.entity;
         let pos = entity.pos.load();
         let vexes = entity

@@ -1,13 +1,12 @@
-use std::sync::Weak;
-use std::sync::atomic::{AtomicI32, Ordering};
+use pumpkin_data::entity::EntityStatus;
+use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
+use rand::RngExt;
 
-use super::{Controls, Goal, to_goal_ticks};
+use super::{Controls, Goal};
 use crate::entity::ai::pathfinder::NavigatorGoal;
 use crate::entity::ai::util::default_random_pos;
 use crate::entity::mob::Mob;
-use crate::entity::player::Player;
-use pumpkin_data::entity::EntityStatus;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
+use crate::entity::passive::abstract_horse::AbstractHorse;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
@@ -65,7 +64,12 @@ impl RunAroundLikeCrazyGoal {
 
 impl Goal for RunAroundLikeCrazyGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        if self.is_tamed() || !mob.get_entity().has_passengers() {
+        if mob.is_tamed()
+            || !mob.get_entity().has_passengers()
+            || mob
+                .as_abstract_horse()
+                .is_some_and(AbstractHorse::is_mob_controlled)
+        {
             return false;
         }
 
@@ -97,41 +101,47 @@ impl Goal for RunAroundLikeCrazyGoal {
     }
 
     fn tick(&mut self, mob: &dyn Mob) {
-        if self.is_tamed() || mob.get_random().random_range(0..to_goal_ticks(50)) != 0 {
+        if mob.is_tamed() || mob.get_random().random_range(0..self.get_tick_count(50)) != 0 {
             return;
         }
-        let Some(horse) = self.horse.upgrade() else {
+        let Some(horse) = mob.as_abstract_horse() else {
             return;
         };
         let entity = mob.get_entity();
-        let passengers = entity
-            .passengers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(first) = passengers.first() else {
+        let Some(passenger) = mob.get_mob_entity().first_passenger() else {
             return;
         };
-        let world = entity.world.load();
-        if let Some(player) = first.get_player() {
-            let temper = horse.temper().load(Ordering::Relaxed);
-            let max_temper = horse.max_temper();
-            if max_temper > 0 && mob.get_random().random_range(0..max_temper) < temper {
-                horse.tame_with_name(player);
-                world.send_entity_status(
-                    entity,
-                    EntityStatus::TamingSucceeded,
-                    ActorEventID::TamingSucceeded,
-                );
+
+        if passenger.get_player().is_some()
+            && let Some(player) = entity
+                .world
+                .load()
+                .get_player_by_id(passenger.get_entity().entity_id)
+        {
+            let temper = horse.get_temper();
+            let max_temper = horse.get_max_temper();
+            if max_temper > 0
+                && mob.get_random().random_range(0..max_temper) < temper
+                && mob.approve_taming(&player)
+            {
+                horse.tame_with_name(&player);
                 return;
             }
             horse.modify_temper(5);
         }
-        for passenger in &passengers {
-            entity.remove_passenger(passenger.get_entity().entity_id);
+
+        let passengers: Vec<i32> = entity
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|passenger| passenger.get_entity().entity_id)
+            .collect();
+        for passenger in passengers {
+            entity.remove_passenger(passenger);
         }
         horse.make_mad();
-        world.send_entity_status(
+        entity.world.load().send_entity_status(
             entity,
             EntityStatus::TamingFailed,
             ActorEventID::TamingFailed,

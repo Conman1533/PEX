@@ -93,21 +93,79 @@ impl DragonNode {
     }
 }
 
-/// Vanilla `Path` as the dragon uses it: nodes from the start node on, and the index of the next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DragonPath {
-    nodes: Vec<DragonNode>,
-    next: usize,
+#[derive(PartialEq, Clone, Copy)]
+struct OrderedFloat(f64);
+
+impl Eq for OrderedFloat {}
+
+impl PartialOrd for OrderedFloat {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
-impl DragonPath {
-    pub const fn advance(&mut self) {
-        self.next += 1;
+impl Ord for OrderedFloat {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[must_use]
+pub fn find_path(
+    nodes: &[Option<DragonNode>; NODE_COUNT],
+    from: usize,
+    to: usize,
+    final_node: Option<DragonNode>,
+) -> Vec<usize> {
+    if from == to && final_node.is_none() {
+        return vec![];
     }
 
-    /// Vanilla `while (!path.isDone()) path.advance()`.
-    pub const fn finish(&mut self) {
-        self.next = self.nodes.len();
+    let mut g = [f64::MAX; NODE_COUNT];
+    let mut came_from = [NODE_COUNT; NODE_COUNT];
+    let mut closed = [false; NODE_COUNT];
+    let mut open: std::collections::BinaryHeap<(OrderedFloat, usize)> =
+        std::collections::BinaryHeap::new();
+
+    let h = |n: usize| -> f64 {
+        if let Some(target) = final_node
+            && let Some(node) = nodes[n]
+        {
+            return node.dist_sq(&target).sqrt();
+        }
+        match (nodes[n], nodes[to]) {
+            (Some(a), Some(b)) => a.dist_sq(&b).sqrt(),
+            _ => 0.0,
+        }
+    };
+
+    g[from] = 0.0;
+    open.push((OrderedFloat(-h(from)), from));
+
+    'outer: while let Some((_, cur)) = open.pop() {
+        if closed[cur] {
+            continue;
+        }
+        if cur == to {
+            break 'outer;
+        }
+        closed[cur] = true;
+
+        let adj = NODE_ADJACENCY[cur];
+        for nbr in 0..NODE_COUNT {
+            if (adj >> nbr) & 1 == 0 || closed[nbr] {
+                continue;
+            }
+            let (Some(cn), Some(nn)) = (nodes[cur], nodes[nbr]) else {
+                continue;
+            };
+            let ng = g[cur] + cn.dist_sq(&nn).sqrt();
+            if ng < g[nbr] {
+                g[nbr] = ng;
+                came_from[nbr] = cur;
+                open.push((OrderedFloat(-(ng + h(nbr))), nbr));
+            }
+        }
     }
 
     #[must_use]
@@ -839,23 +897,31 @@ impl EnderDragonEntity {
                 .entity
                 .bounding_box
                 .load()
-                .expand(4.0, 2.0, 4.0)
-                .shift(Vector3::new(0.0, -2.0, 0.0))
-        };
-        self.knock_back(&self.living_in(&wing_area(6)));
-        self.knock_back(&self.living_in(&wing_area(7)));
-        let head = self.parts[HEAD_PART]
-            .entity
-            .bounding_box
-            .load()
-            .expand_all(1.0);
-        self.bite(&self.living_in(&head));
-        let neck = self.parts[NECK_PART]
-            .entity
-            .bounding_box
-            .load()
-            .expand_all(1.0);
-        self.bite(&self.living_in(&neck));
+                .intersects(&dragon_bbox)
+            {
+                let player_pos = player.get_entity().pos.load();
+                let xd = player_pos.x - xm;
+                let zd = player_pos.z - zm;
+                let dd = (xd * xd + zd * zd).max(0.1);
+
+                player.living_entity.entity.apply_knockback(
+                    4.0,
+                    xd / dd,
+                    zd / dd,
+                    Some(&self.mob_entity.living_entity.entity),
+                );
+                player.get_entity().send_velocity();
+
+                if !self
+                    .phase
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_sitting()
+                {
+                    player.damage(self, 5.0, DamageType::MOB_ATTACK);
+                }
+            }
+        }
     }
 
     /// Vanilla `EnderDragon.checkCrystals`: the nearest crystal heals 1 every 10 ticks, and the
@@ -1117,12 +1183,8 @@ impl EnderDragonEntity {
 }
 
 impl Mob for EnderDragonEntity {
-    fn get_sound_volume(&self) -> f32 {
-        5.0
-    }
-
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityEnderDragonAmbient)
+    fn is_monster_class(&self) -> bool {
+        false
     }
 
     fn get_mob_entity(&self) -> &MobEntity {

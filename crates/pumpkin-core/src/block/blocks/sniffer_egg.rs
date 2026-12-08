@@ -1,18 +1,16 @@
 use pumpkin_data::block_properties::SnifferEggLikeProperties;
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::{BlockId, BlockState, BlockStateId};
+use pumpkin_data::tag::{self, Taggable};
+use pumpkin_data::{BlockState, BlockStateId};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
-use rand::RngExt;
 use uuid::Uuid;
 
 use crate::block::{
-    BlockBehaviour, BrokenArgs, OnPlaceArgs, OnScheduledTickArgs, PathComputationType, PlacedArgs,
+    BlockBehaviour, OnPlaceArgs, OnScheduledTickArgs, PathComputationType, PlacedArgs,
 };
 use crate::entity::r#type::from_type;
 
@@ -20,21 +18,17 @@ use crate::entity::r#type::from_type;
 pub struct SnifferEggBlock;
 
 impl SnifferEggBlock {
-    fn is_on_moss(
+    fn hatch_boost(
         world: &dyn pumpkin_world::world::BlockAccessor,
         pos: &pumpkin_util::math::position::BlockPos,
     ) -> bool {
-        let below_pos = pos.down();
-        let state = world.get_block_state(&below_pos);
-        let block = BlockId::from_state_id(state.id);
-        block == BlockId::MOSS_BLOCK
+        world
+            .get_block(&pos.down())
+            .has_tag(&tag::Block::MINECRAFT_SNIFFER_EGG_HATCH_BOOST)
     }
 
-    /// Vanilla: a third of the 24000-tick hatch time (12000 on moss) per crack, plus up to
-    /// 300 ticks.
-    fn get_hatch_delay(on_moss: bool) -> i32 {
-        let hatch_time = if on_moss { 12000 } else { 24000 };
-        hatch_time / 3 + rand::rng().random_range(0..300)
+    const fn get_hatch_delay(boosted: bool) -> u8 {
+        if boosted { 100 } else { 200 }
     }
 }
 
@@ -45,18 +39,10 @@ impl BlockBehaviour for SnifferEggBlock {
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
-        {
-            args.world.play_sound(
-                Sound::BlockSnifferEggPlop,
-                SoundCategory::Blocks,
-                &args.position.to_f64(),
-            );
-
-            let on_moss = Self::is_on_moss(args.world.as_ref(), args.position);
-            let delay = Self::get_hatch_delay(on_moss);
-            args.world
-                .schedule_block_tick(args.block, *args.position, delay, TickPriority::Normal);
-        }
+        let boosted = Self::hatch_boost(args.world.as_ref(), args.position);
+        let delay = Self::get_hatch_delay(boosted);
+        args.world
+            .schedule_block_tick(args.block, *args.position, delay, TickPriority::Normal);
     }
 
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
@@ -68,7 +54,7 @@ impl BlockBehaviour for SnifferEggBlock {
             args.world.set_block_state(
                 args.position,
                 props.to_state_id(args.block),
-                BlockFlags::NOTIFY_ALL,
+                BlockFlags::NOTIFY_LISTENERS,
             );
 
             args.world.play_sound(
@@ -77,8 +63,8 @@ impl BlockBehaviour for SnifferEggBlock {
                 &args.position.to_f64(),
             );
 
-            let on_moss = Self::is_on_moss(args.world.as_ref(), args.position);
-            let delay = Self::get_hatch_delay(on_moss);
+            let boosted = Self::hatch_boost(args.world.as_ref(), args.position);
+            let delay = Self::get_hatch_delay(boosted);
             args.world
                 .schedule_block_tick(args.block, *args.position, delay, TickPriority::Normal);
         } else {
@@ -90,31 +76,17 @@ impl BlockBehaviour for SnifferEggBlock {
                 SoundCategory::Blocks,
                 &args.position.to_f64(),
             );
-            let center = Vector3::new(
-                f64::from(args.position.0.x) + 0.5,
-                f64::from(args.position.0.y) + 0.5,
-                f64::from(args.position.0.z) + 0.5,
+
+            let sniffer = from_type(
+                &EntityType::SNIFFER,
+                args.position.to_centered_f64(),
+                args.world,
+                Uuid::new_v4(),
             );
-            let sniffer = from_type(&EntityType::SNIFFER, center, args.world, Uuid::new_v4());
-            sniffer
-                .get_entity()
-                .set_rotation(rand::rng().random::<f32>() * 360.0 - 180.0, 0.0);
-            if let Some(ageable) = sniffer.get_mob().and_then(|mob| mob.as_ageable()) {
-                ageable.set_baby(true);
+            if let Some(mob) = sniffer.get_mob() {
+                mob.spawn_as_baby();
             }
             args.world.spawn_entity(sniffer);
-        }
-    }
-
-    fn broken(&self, args: BrokenArgs<'_>) {
-        {
-            args.world.play_sound(
-                Sound::BlockSnifferEggCrack,
-                SoundCategory::Blocks,
-                &args.position.to_f64(),
-            );
-            args.world
-                .drop_stack(args.position, ItemStack::new(1, &Item::SNIFFER_EGG));
         }
     }
 

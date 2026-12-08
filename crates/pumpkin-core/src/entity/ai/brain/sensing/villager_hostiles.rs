@@ -1,5 +1,3 @@
-//! Vanilla `VillagerHostilesSensor`.
-
 use pumpkin_data::entity::EntityType;
 
 use super::super::BrainTick;
@@ -7,30 +5,36 @@ use super::super::memory::{MemoryModuleId, types};
 use super::Sensor;
 
 const REQUIRES: [MemoryModuleId; 2] = [
-    types::NEAREST_VISIBLE_LIVING_ENTITIES.id(),
     types::NEAREST_HOSTILE.id(),
+    types::NEAREST_VISIBLE_LIVING_ENTITIES.id(),
 ];
 
-/// Vanilla `VillagerHostilesSensor.ACCEPTABLE_DISTANCE_FROM_HOSTILES`.
-#[must_use]
-pub fn acceptable_distance_from(entity_type: &EntityType) -> Option<f32> {
-    Some(match entity_type {
-        t if t == &EntityType::DROWNED => 8.0,
-        t if t == &EntityType::EVOKER => 12.0,
-        t if t == &EntityType::HUSK => 8.0,
-        t if t == &EntityType::ILLUSIONER => 12.0,
-        t if t == &EntityType::PILLAGER => 15.0,
-        t if t == &EntityType::RAVAGER => 12.0,
-        t if t == &EntityType::VEX => 8.0,
-        t if t == &EntityType::VINDICATOR => 10.0,
-        t if t == &EntityType::ZOGLIN => 10.0,
-        t if t == &EntityType::ZOMBIE => 8.0,
-        t if t == &EntityType::ZOMBIE_VILLAGER => 8.0,
-        _ => return None,
-    })
-}
+const ACCEPTABLE_DISTANCE_FROM_HOSTILES: &[(&EntityType, f32)] = &[
+    (&EntityType::DROWNED, 8.0),
+    (&EntityType::EVOKER, 12.0),
+    (&EntityType::HUSK, 8.0),
+    (&EntityType::ILLUSIONER, 12.0),
+    (&EntityType::PILLAGER, 15.0),
+    (&EntityType::RAVAGER, 12.0),
+    (&EntityType::VEX, 8.0),
+    (&EntityType::VINDICATOR, 10.0),
+    (&EntityType::ZOGLIN, 10.0),
+    (&EntityType::ZOMBIE, 8.0),
+    (&EntityType::ZOMBIE_VILLAGER, 8.0),
+];
 
 pub struct VillagerHostilesSensor;
+
+fn hostile_distance(entity_type: &EntityType) -> Option<f32> {
+    ACCEPTABLE_DISTANCE_FROM_HOSTILES
+        .iter()
+        .find_map(|(hostile, distance)| (*hostile == entity_type).then_some(*distance))
+}
+
+fn is_matching_entity(entity_type: &EntityType, squared_distance: f64) -> bool {
+    hostile_distance(entity_type)
+        .is_some_and(|distance| squared_distance <= f64::from(distance * distance))
+}
 
 impl Sensor for VillagerHostilesSensor {
     fn requires(&self) -> &'static [MemoryModuleId] {
@@ -38,27 +42,20 @@ impl Sensor for VillagerHostilesSensor {
     }
 
     fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
-        let body = tick.mob.get_entity().pos.load();
-        let nearest = {
-            let ctx = tick.visibility();
-            ctx.state
-                .get(types::NEAREST_VISIBLE_LIVING_ENTITIES)
-                .and_then(|visible| {
-                    visible.find_closest(&ctx, |entity| {
-                        acceptable_distance_from(entity.get_entity().entity_type).is_some_and(
-                            |distance| {
-                                entity
-                                    .get_entity()
-                                    .pos
-                                    .load()
-                                    .squared_distance_to_vec(&body)
-                                    <= f64::from(distance * distance)
-                            },
-                        )
-                    })
+        let position = tick.mob.get_entity().pos.load();
+        let hostile = tick
+            .state
+            .get(types::NEAREST_VISIBLE_LIVING_ENTITIES)
+            .and_then(|visible| {
+                visible.find_closest(&tick.visibility(), |entity| {
+                    let entity = entity.get_entity();
+                    is_matching_entity(
+                        entity.entity_type,
+                        position.squared_distance_to_vec(&entity.pos.load()),
+                    )
                 })
-        };
-        tick.state.set_optional(types::NEAREST_HOSTILE, nearest);
+            });
+        tick.state.set_optional(types::NEAREST_HOSTILE, hostile);
     }
 }
 
@@ -67,14 +64,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hostile_distances_match_vanilla() {
-        assert_eq!(acceptable_distance_from(&EntityType::PILLAGER), Some(15.0));
-        assert_eq!(
-            acceptable_distance_from(&EntityType::VINDICATOR),
-            Some(10.0)
-        );
-        assert_eq!(acceptable_distance_from(&EntityType::ZOMBIE), Some(8.0));
-        assert_eq!(acceptable_distance_from(&EntityType::SKELETON), None);
-        assert_eq!(acceptable_distance_from(&EntityType::CREEPER), None);
+    fn hostile_distance_is_inclusive_and_ignores_other_types() {
+        assert!(is_matching_entity(&EntityType::ZOMBIE, 64.0));
+        assert!(!is_matching_entity(&EntityType::ZOMBIE, 64.000_001));
+        assert!(!is_matching_entity(&EntityType::COW, 0.0));
     }
 }

@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use crossbeam::atomic::AtomicCell;
-use pumpkin_data::Block;
+use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::block_properties::{CreakingHeartLikeProperties, CreakingHeartState};
 use pumpkin_data::damage::DamageType;
@@ -19,6 +19,7 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
 use crate::block::entities::creaking_heart::CreakingHeartBlockEntity;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
@@ -203,16 +204,6 @@ impl CreakingEntity {
             .living_entity
             .entity
             .set_synced_data(pumpkin_data::tracked_data::creaking::HOME_POS, pos);
-    }
-
-    /// Vanilla `Mob.stopInPlace`.
-    pub fn stop_in_place(&self) {
-        let living = &self.mob_entity.living_entity;
-        self.mob_entity.steered().navigator().stop();
-        // setXxa, setYya and setSpeed: travel would otherwise keep walking on the last input.
-        living.movement_input.store(Vector3::default());
-        living.jumping.store(false, Ordering::Relaxed);
-        living.entity.velocity.store(Vector3::default());
     }
 
     pub fn activate(&self, player: &Arc<Player>) {
@@ -406,12 +397,20 @@ impl CreakingEntity {
 }
 
 impl Mob for CreakingEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        (!self.is_active()).then_some(pumpkin_data::sound::Sound::EntityCreakingAmbient)
+    fn get_walk_target_value_in(
+        &self,
+        _pos: &pumpkin_util::math::position::BlockPos,
+        _level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        0.0
     }
 
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityCreakingStep, 0.15)
+    fn mob_is_pushable(&self) -> bool {
+        self.mob_entity.living_entity.is_pushable() && self.can_move()
+    }
+
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityCreakingStep, 0.15, 1.0);
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -483,7 +482,7 @@ impl Mob for CreakingEntity {
                     1.0,
                 );
             } else {
-                self.stop_in_place();
+                self.mob_entity.stop_in_place();
                 world.play_sound_fine(
                     Sound::EntityCreakingFreeze,
                     SoundCategory::Hostile,

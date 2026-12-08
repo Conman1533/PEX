@@ -1,35 +1,56 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crossbeam::atomic::AtomicCell;
-use pumpkin_data::attributes::Attributes;
-use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::data_component_impl::{CustomNameImpl, EquipmentSlot};
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 
 use crate::entity::EntityBase;
-use crate::entity::ai::brain::behavior::utils::is_baby;
-use crate::entity::ai::goal::goal_selector::GoalSelector;
-use crate::entity::ai::goal::open_door::OpenDoorGoal;
+use crate::entity::ai::behavior::fleeing::Flee;
+use crate::entity::ai::goal::revenge::RevengeGoal;
 use crate::entity::ai::goal::{Controls, Goal};
 use crate::entity::ai::pathfinder::NavigatorGoal;
-use crate::entity::ai::pathfinder::path::Path;
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::item::ItemEntity;
 use crate::entity::mob::Mob;
-use crate::entity::mob::patrol::{LongDistancePatrolGoal, PatrolData, PatrollingMonster};
+use crate::entity::mob::patrol::{PatrolData, PatrollingMonster};
 use crate::world::raid::Raid;
+
+#[must_use]
+pub fn is_raider(entity_type: &'static EntityType) -> bool {
+    entity_type.has_tag(&tag::EntityType::MINECRAFT_RAIDERS)
+}
+
+/// Vanilla `HurtByTargetGoal(this, Raider.class).setAlertOthers()`.
+#[must_use]
+pub fn revenge_goal() -> Box<RevengeGoal> {
+    Box::new(RevengeGoal::new(true).ignoring(is_raider).alerting_others())
+}
+
+/// Illagers keep 8 blocks from a creaking.
+#[must_use]
+pub const fn flee_creaking(priority: u8, walk_speed: f64, sprint_speed: f64) -> Flee {
+    Flee::new(
+        priority,
+        TargetMatch::Type(&EntityType::CREAKING),
+        8.0,
+        walk_speed,
+        sprint_speed,
+    )
+}
 
 #[must_use]
 pub fn create_ominous_banner() -> ItemStack {
     use pumpkin_data::data_component::DataComponent;
-    use pumpkin_data::data_component_impl::{CustomNameImpl, DataComponentImpl};
+    use pumpkin_data::data_component_impl::DataComponentImpl;
     let mut stack = ItemStack::new(1, &Item::WHITE_BANNER);
     stack.patch.push((
         DataComponent::CustomName,
@@ -46,46 +67,30 @@ pub fn create_ominous_banner() -> ItemStack {
 /// Vanilla `ItemStack.matches(stack, Raid.getOminousBannerInstance(..))`.
 #[must_use]
 pub fn is_ominous_banner(stack: &ItemStack) -> bool {
-    stack.item_count == 1 && stack.are_items_and_components_equal(&create_ominous_banner())
+    // The custom name is saved as plain text, so compare text rather than whole components.
+    let name = |stack: &ItemStack| {
+        stack
+            .get_data_component::<CustomNameImpl>()
+            .map(|custom| custom.name.clone().get_text())
+    };
+    let banner = create_ominous_banner();
+    stack.item.id == banner.item.id && stack.item_count == 1 && name(stack) == name(&banner)
 }
 
-/// Vanilla `PatrollingMonster.registerGoals`, then `Raider.registerGoals`. Every raider registers
-/// these before its own goals, and the insertion order breaks priority ties.
-pub fn register_raider_goals(goal_selector: &GoalSelector) {
-    goal_selector.add_goal(4, Box::new(LongDistancePatrolGoal::new(0.7, 0.595)));
-    goal_selector.add_goal(1, Box::new(ObtainRaidLeaderBannerGoal::default()));
-    goal_selector.add_goal(3, Box::new(PathfindToRaidGoal::default()));
-    goal_selector.add_goal(4, Box::new(RaiderMoveThroughVillageGoal::new(1.05)));
-    goal_selector.add_goal(5, Box::new(RaiderCelebrationGoal));
-}
-
-/// Vanilla `AbstractVillager`: villagers and wandering traders.
-#[must_use]
-pub fn is_abstract_villager(entity_type: &EntityType) -> bool {
-    entity_type == &EntityType::VILLAGER || entity_type == &EntityType::WANDERING_TRADER
-}
-
-/// Vanilla `AbstractIllager.canAttack`, which the ravager's villager target predicate matches:
-/// raiders leave baby villagers alone.
-#[must_use]
-pub fn raider_can_attack(mob: &dyn Mob, target: &dyn EntityBase) -> bool {
-    let target_type = target.get_entity().entity_type;
-    if is_abstract_villager(target_type) && is_baby(target) {
-        return false;
-    }
-    // `Mob::can_attack`'s default.
-    target_type != &EntityType::GHAST && mob.get_mob_entity().living_entity.can_attack(target)
-}
-
-/// The raid the raider belongs to, while the world still has it.
-fn with_current_raid<R>(raider: &dyn Raider, f: impl FnOnce(&Raid) -> R) -> Option<R> {
-    let raid_id = raider.get_raider_data().raid_id.load()?;
-    let world = raider.get_mob_entity().living_entity.entity.world.load();
-    let raids = world
-        .raids
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    raids.get(raid_id).map(f)
+/// Vanilla `Raider.ALLOWED_ITEMS`.
+fn is_dropped_ominous_banner(entity: &dyn EntityBase) -> bool {
+    entity
+        .cast_any()
+        .downcast_ref::<ItemEntity>()
+        .is_some_and(|item| {
+            item.get_pickup_delay() == 0
+                && is_ominous_banner(
+                    &item
+                        .get_item_stack()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+        })
 }
 
 pub struct RaiderData {
@@ -145,8 +150,17 @@ pub trait Raider: PatrollingMonster {
         entity.set_synced_data(tracked_data::pillager::IS_CELEBRATING, celebrating);
     }
 
+    /// Vanilla `Raider.hasActiveRaid`. Locks the world's raids, do not call while holding them.
     fn has_active_raid(&self) -> bool {
-        self.get_raider_data().raid_id.load().is_some()
+        let Some(raid_id) = self.get_raider_data().raid_id.load() else {
+            return false;
+        };
+        let world = self.get_mob_entity().living_entity.entity.world.load();
+        let raids = world
+            .raids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        raids.get(raid_id).is_some_and(Raid::is_active)
     }
 
     fn is_captain(&self) -> bool {
@@ -155,7 +169,7 @@ pub trait Raider: PatrollingMonster {
 
     fn get_celebrate_sound(&self) -> Sound;
 
-    fn apply_raid_buffs(&self, _wave: i32, _is_captain: bool) {}
+    fn apply_raid_buffs(&self, _raid: &Raid, _wave: i32, _is_captain: bool) {}
 
     fn write_raider_nbt(&self, nbt: &mut NbtCompound) {
         self.write_patrol_nbt(nbt);
@@ -201,6 +215,21 @@ pub trait Raider: PatrollingMonster {
     }
 }
 
+/// One in this many ticks a raider holding ground calls out.
+const AMBIENT_SOUND_CHANCE: i32 = 50;
+
+/// Vanilla `HoldGroundAttackGoal.shoutTargeting`: the other raiders within 8 blocks.
+fn raiders_in_shout_range(mob: &dyn Mob) -> Vec<Arc<dyn EntityBase>> {
+    let entity = mob.get_entity();
+    let bb = entity.bounding_box.load().expand(8.0, 8.0, 8.0);
+    let mut nearby = entity.world.load().get_entities_at_box(&bb);
+    nearby.retain(|cand| {
+        cand.get_entity().entity_id != entity.entity_id
+            && cand.get_mob().is_some_and(|m| m.as_raider().is_some())
+    });
+    nearby
+}
+
 /// Goal for raiders holding ground during patrols when spotting distant targets, alerting nearby raiders.
 pub struct HoldGroundAttackGoal {
     hostile_radius_sqr: f64,
@@ -220,37 +249,47 @@ impl Goal for HoldGroundAttackGoal {
         let Some(raider) = mob.as_raider() else {
             return false;
         };
-        if raider.has_active_raid() || !raider.is_patrolling() {
-            return false;
-        }
-        let target = mob.get_mob_entity().get_target().clone();
-        target.is_some()
+        let mob_entity = mob.get_mob_entity();
+        !raider.has_active_raid()
+            && raider.is_patrolling()
+            && mob_entity.get_target().is_some()
+            && !mob_entity.is_attacking()
+            && mob_entity
+                .living_entity
+                .get_last_hurt_by_mob()
+                .is_none_or(|attacker| attacker.get_entity().entity_type != &EntityType::PLAYER)
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        let target = mob.get_mob_entity().get_target().clone();
-        target.is_some()
+        self.can_start(mob)
     }
 
     fn start(&mut self, mob: &dyn Mob) {
         mob.get_mob_entity().steered().navigator().stop();
 
-        let target = mob.get_mob_entity().get_target().clone();
-        if let Some(target) = target {
-            let entity = mob.get_entity();
-            let world = entity.world.load();
-            let bb = entity.bounding_box.load().expand(8.0, 8.0, 8.0);
-            let nearby = world.get_entities_at_box(&bb);
-
-            for cand in nearby {
-                if cand.get_entity().entity_id != entity.entity_id
-                    && let Some(cand_mob) = cand.get_mob()
-                    && cand_mob.as_raider().is_some()
-                {
-                    cand_mob.get_mob_entity().set_target(Some(target.clone()));
+        if let Some(target) = mob.get_mob_entity().get_target() {
+            for ally in raiders_in_shout_range(mob) {
+                if let Some(ally) = ally.get_mob() {
+                    ally.get_mob_entity().set_target(Some(target.clone()));
                 }
             }
         }
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        if let Some(target) = mob.get_mob_entity().get_target() {
+            for ally in raiders_in_shout_range(mob) {
+                if let Some(ally) = ally.get_mob() {
+                    ally.get_mob_entity().set_target(Some(target.clone()));
+                    ally.get_mob_entity().set_attacking(true);
+                }
+            }
+            mob.get_mob_entity().set_attacking(true);
+        }
+    }
+
+    fn should_run_every_tick(&self) -> bool {
+        true
     }
 
     fn controls(&self) -> Controls {
@@ -258,19 +297,26 @@ impl Goal for HoldGroundAttackGoal {
     }
 
     fn tick(&mut self, mob: &dyn Mob) {
-        let target = mob.get_mob_entity().get_target().clone();
-        if let Some(target) = target {
-            let mob_pos = mob.get_entity().pos.load();
-            let target_pos = target.get_entity().pos.load();
-            let dist_sq = mob_pos.squared_distance_to_vec(&target_pos);
+        let Some(target) = mob.get_mob_entity().get_target() else {
+            return;
+        };
+        let dist_sq = mob
+            .get_entity()
+            .pos
+            .load()
+            .squared_distance_to_vec(&target.get_entity().pos.load());
 
-            if dist_sq > self.hostile_radius_sqr {
-                mob.get_mob_entity()
-                    .look_control
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .look_at_entity_with_range(&target, 30.0, 30.0);
+        if dist_sq > self.hostile_radius_sqr {
+            mob.get_mob_entity()
+                .look_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .look_at_entity_with_range(&target, 30.0, 30.0);
+            if rand::random_range(0..AMBIENT_SOUND_CHANCE) == 0 {
+                mob.play_ambient_sound();
             }
+        } else {
+            mob.get_mob_entity().set_attacking(true);
         }
     }
 }
@@ -419,44 +465,7 @@ impl Goal for ObtainRaidLeaderBannerGoal {
         false
     }
 
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        let Some(raider) = mob.as_raider() else {
-            return false;
-        };
-        // Vanilla checks the path it handed to the navigator.
-        self.pursued_banner
-            .as_ref()
-            .is_some_and(|banner| !banner.get_entity().is_removed())
-            && !mob.get_mob_entity().steered().navigator().is_done()
-            && !Self::cannot_pick_up_banner(raider)
-    }
-
-    fn start(&mut self, mob: &dyn Mob) {
-        let path = self.path_to_banner.take();
-        mob.get_mob_entity().steered().navigator().move_to_path(
-            path,
-            1.15,
-            &mob.get_mob_entity().living_entity,
-        );
-    }
-
-    fn stop(&mut self, _mob: &dyn Mob) {
-        self.path_to_banner = None;
-        self.pursued_banner = None;
-    }
-
-    fn tick(&mut self, mob: &dyn Mob) {
-        let (Some(raider), Some(banner)) = (mob.as_raider(), &self.pursued_banner) else {
-            return;
-        };
-        let distance = banner
-            .get_entity()
-            .pos
-            .load()
-            .squared_distance_to_vec(&mob.get_entity().pos.load());
-        if distance < 1.414 * 1.414 {
-            Self::pick_up_banner(raider, banner);
-        }
+        nearby.iter().any(|e| is_dropped_ominous_banner(e.as_ref()))
     }
 
     fn controls(&self) -> Controls {
@@ -498,8 +507,32 @@ impl Goal for RaiderOpenDoorGoal {
         self.0.should_run_every_tick()
     }
 
-    fn controls(&self) -> Controls {
-        self.0.controls()
+        for cand in nearby {
+            if is_dropped_ominous_banner(cand.as_ref()) {
+                let cand_pos = cand.get_entity().pos.load();
+                let dist = pos.squared_distance_to_vec(&cand_pos);
+                if dist < 2.0 {
+                    raider.set_patrol_leader(true);
+                    let banner = create_ominous_banner();
+                    let living = &mob.get_mob_entity().living_entity;
+                    if let Ok(mut equipment) = living.entity_equipment.try_lock() {
+                        equipment.put(&EquipmentSlot::HEAD, banner.clone());
+                        drop(equipment);
+                        living.send_equipment_changes(&[(EquipmentSlot::HEAD, banner)]);
+                    }
+                    cand.get_entity().remove();
+                    break;
+                }
+                let steered = mob.get_mob_entity().steered();
+                let mut nav = steered.navigator();
+                nav.set_progress(NavigatorGoal {
+                    current_progress: pos,
+                    destination: cand_pos,
+                    speed: 1.15,
+                });
+                break;
+            }
+        }
     }
 }
 
@@ -606,46 +639,113 @@ pub use crate::entity::ai::goal::pathfind_to_raid::PathfindToRaidGoal;
 
 #[cfg(test)]
 mod tests {
-    use pumpkin_util::difficulty::Difficulty;
+    use super::*;
+    use crate::entity::Entity;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::r#type::from_type;
+    use pumpkin_util::Difficulty;
     use pumpkin_util::math::position::BlockPos;
     use uuid::Uuid;
 
-    use super::*;
-    use crate::entity::r#type::from_type;
-    use crate::world::raid::Raid;
-
-    /// Vanilla `Raider.readAdditionalSaveData`: a raider loaded with `RaidId` joins that raid's
-    /// wave again, and one whose raid is gone forgets the id.
     #[tokio::test]
-    async fn a_loaded_raider_rejoins_its_raid_or_forgets_a_missing_one() {
-        let world = crate::world::test_world();
-        world
-            .raids
-            .lock()
-            .unwrap()
-            .raid_map
-            .insert(2, Raid::new(2, BlockPos::new(0, 64, 0), Difficulty::Normal));
-        for (raid_id, joins) in [(2, true), (9, false)] {
-            let uuid = Uuid::new_v4();
-            let entity = from_type(
-                &EntityType::PILLAGER,
-                Vector3::new(0.5, 64.0, 0.5),
-                &world,
-                uuid,
+    async fn only_ominous_banners_attract_raiders() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let dropped = |stack, pickup_delay| {
+            let item = ItemEntity::new(
+                Entity::new(
+                    world.clone(),
+                    Vector3::new(0.5, 64.0, 0.5),
+                    &EntityType::ITEM,
+                ),
+                stack,
             );
-            let mut nbt = NbtCompound::new();
-            nbt.put_int("Wave", 3);
-            nbt.put_int("RaidId", raid_id);
-            entity.read_nbt_non_mut(&nbt);
+            item.set_pickup_delay(pickup_delay);
+            is_dropped_ominous_banner(&item)
+        };
+        let reloaded = create_ominous_banner()
+            .to_nbt()
+            .and_then(|nbt| ItemStack::read_item_stack(&nbt))
+            .ok_or("banner did not survive NBT")?;
 
-            let raider = entity.get_mob().unwrap().as_raider().unwrap();
-            assert_eq!(
-                raider.get_raider_data().raid_id.load(),
-                joins.then_some(raid_id)
-            );
-            let raids = world.raids.lock().unwrap();
-            let wave = raids.get(2).unwrap().group_raider_map.get(&3);
-            assert_eq!(wave.is_some_and(|wave| wave.contains(&uuid)), joins);
+        assert!(dropped(create_ominous_banner(), 0));
+        assert!(dropped(reloaded, 0));
+        assert!(!dropped(create_ominous_banner(), 1));
+        assert!(!dropped(ItemStack::new(1, &Item::WHITE_BANNER), 0));
+        assert!(!dropped(ItemStack::new(1, &Item::DIAMOND_SWORD), 0));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joining_a_wave_gives_an_active_raid() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let vindicator = from_type(
+            &EntityType::VINDICATOR,
+            Vector3::new(0.5, 64.0, 0.5),
+            &world,
+            Uuid::new_v4(),
+        );
+        let has_raid = || {
+            vindicator
+                .get_mob()
+                .and_then(Mob::as_raider)
+                .is_some_and(Raider::has_active_raid)
+        };
+        let raid = || Raid::new(1, BlockPos::new(0, 64, 0), Difficulty::Hard);
+        let raids = || {
+            world
+                .raids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+
+        assert!(!has_raid());
+        raids()
+            .raid_map
+            .entry(1)
+            .or_insert_with(raid)
+            .join_raid(1, Uuid::new_v4(), &vindicator);
+        assert!(has_raid());
+        if let Some(raid) = raids().get_mut(1) {
+            raid.active = false;
         }
+        assert!(!has_raid());
+        raids().raid_map.remove(&1);
+        assert!(!has_raid());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn patrol_holds_ground_until_the_target_is_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let spawn = |entity_type, x| {
+            from_type(
+                entity_type,
+                Vector3::new(x, 64.0, 0.5),
+                &world,
+                Uuid::new_v4(),
+            )
+        };
+        let vindicator = spawn(&EntityType::VINDICATOR, 0.5);
+        let cow = spawn(&EntityType::COW, 14.5);
+        let mob = vindicator.get_mob().ok_or("not a mob")?;
+        mob.as_raider().ok_or("not a raider")?.set_patrolling(true);
+        mob.get_mob_entity().set_target(Some(cow.clone()));
+        let mut goal = HoldGroundAttackGoal::new(10.0);
+
+        assert!(goal.can_start(mob));
+        goal.tick(mob);
+        assert!(goal.should_continue(mob));
+        cow.get_entity().set_pos(Vector3::new(3.5, 64.0, 0.5));
+        goal.tick(mob);
+        assert!(mob.get_mob_entity().is_attacking());
+        assert!(!goal.should_continue(mob));
+        world.level.shutdown().await;
+        Ok(())
     }
 }

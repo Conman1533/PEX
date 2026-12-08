@@ -1,55 +1,153 @@
+mod behavior;
 mod chest;
-mod container;
+pub mod command_block;
+pub(crate) mod container;
 mod furnace;
 mod hopper;
+mod new_behavior;
+mod old_behavior;
 mod rideable;
+mod spawner;
 mod tnt;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use pumpkin_protocol::java::server::play::SPlayerInput;
-use rand::RngExt;
-
-use crate::{
-    entity::{Entity, EntityBase, living::LivingEntity, player::Player},
-    server::Server,
-    world::World,
-};
-use pumpkin_data::block_properties::{PoweredRailLikeProperties, RailShape};
+use crossbeam::atomic::AtomicCell;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::{Block, BlockStateId};
+use pumpkin_data::{BlockDirection, BlockStateId, HorizontalFacingExt, tracked_data};
 use pumpkin_inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::GameMode;
+use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::java::client::play::MinecartStep;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_util::math::wrap_degrees;
+use pumpkin_world::block::BlockStateCodec;
+use rand::RngExt;
+use uuid::Uuid;
 
-use crate::entity::vehicle::container::VehicleInventory;
-use crate::entity::vehicle::vehicle::VehicleEntity;
-use crate::entity::velocity;
+use crate::entity::projectile::abstract_arrow::is_abstract_arrow;
+use crate::entity::vehicle::vehicle::{VehicleEntity, creative_attacker};
+use crate::entity::velocity_transfer::{self, CartClass, ExchangeRule, Motion};
+use crate::entity::{Entity, EntityBase, living::LivingEntity, player::Player};
+use crate::server::Server;
+use crate::world::World;
+use behavior::MinecartBehavior;
 use chest::ChestMinecart;
+use command_block::CommandBlockMinecart;
+use container::MinecartInventory;
 use furnace::FurnaceMinecart;
 use hopper::HopperMinecart;
+use new_behavior::Snap;
 use rideable::RideableMinecart;
+use spawner::SpawnerMinecart;
 use tnt::TntMinecart;
 
-/// Vanilla `AbstractMinecart.exits`: a slope's lower end sits one block down.
-const fn get_exits(
-    shape: pumpkin_data::block_properties::RailShape,
-) -> (Vector3<f64>, Vector3<f64>) {
-    use pumpkin_data::block_properties::RailShape;
-    const WEST: Vector3<f64> = Vector3::new(-1.0, 0.0, 0.0);
-    const EAST: Vector3<f64> = Vector3::new(1.0, 0.0, 0.0);
-    const NORTH: Vector3<f64> = Vector3::new(0.0, 0.0, -1.0);
-    const SOUTH: Vector3<f64> = Vector3::new(0.0, 0.0, 1.0);
-    const fn below(exit: Vector3<f64>) -> Vector3<f64> {
-        Vector3::new(exit.x, -1.0, exit.z)
+/// Rail top above the block floor.
+pub(crate) const RAIL_HEIGHT: f64 = 0.0625;
+/// Vanilla `AbstractMinecart.WATER_SLOWDOWN_FACTOR`.
+const WATER_SLOWDOWN_FACTOR: f64 = 0.95f32 as f64;
+const LOWERED_PASSENGER_ATTACHMENT: Vector3<f64> = Vector3::new(0.0, 0.0, 0.0);
+const IN_WATER_GRAVITY: f64 = 0.005;
+const DEFAULT_DISPLAY_OFFSET: i32 = 6;
+const HOPPER_DISPLAY_OFFSET: i32 = 1;
+
+/// Every `AbstractMinecart` subclass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MinecartType {
+    Rideable,
+    Chest,
+    CommandBlock,
+    Furnace,
+    Hopper,
+    Spawner,
+    Tnt,
+}
+
+impl MinecartType {
+    pub const ALL: [Self; 7] = [
+        Self::Rideable,
+        Self::Chest,
+        Self::CommandBlock,
+        Self::Furnace,
+        Self::Hopper,
+        Self::Spawner,
+        Self::Tnt,
+    ];
+
+    #[must_use]
+    pub const fn entity_type(self) -> &'static EntityType {
+        match self {
+            Self::Rideable => &EntityType::MINECART,
+            Self::Chest => &EntityType::CHEST_MINECART,
+            Self::CommandBlock => &EntityType::COMMAND_BLOCK_MINECART,
+            Self::Furnace => &EntityType::FURNACE_MINECART,
+            Self::Hopper => &EntityType::HOPPER_MINECART,
+            Self::Spawner => &EntityType::SPAWNER_MINECART,
+            Self::Tnt => &EntityType::TNT_MINECART,
+        }
+    }
+
+    #[must_use]
+    pub fn of(entity_type: &EntityType) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.entity_type().id == entity_type.id)
+    }
+
+    /// The item that places this cart, `None` for the spawner cart, which has no item
+    /// (MC-163800).
+    #[must_use]
+    pub const fn item(self) -> Option<&'static Item> {
+        match self {
+            Self::Rideable => Some(&Item::MINECART),
+            Self::Chest => Some(&Item::CHEST_MINECART),
+            Self::CommandBlock => Some(&Item::COMMAND_BLOCK_MINECART),
+            Self::Furnace => Some(&Item::FURNACE_MINECART),
+            Self::Hopper => Some(&Item::HOPPER_MINECART),
+            Self::Tnt => Some(&Item::TNT_MINECART),
+            Self::Spawner => None,
+        }
+    }
+
+    /// Vanilla `MinecartItem.type`: the cart an item places.
+    #[must_use]
+    pub fn from_item(item: &Item) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.item().is_some_and(|placed| placed.id == item.id))
+    }
+
+    /// Vanilla `getDropItem`.
+    #[must_use]
+    pub const fn drop_item(self) -> &'static Item {
+        match self {
+            Self::Chest => &Item::CHEST_MINECART,
+            Self::Furnace => &Item::FURNACE_MINECART,
+            Self::Hopper => &Item::HOPPER_MINECART,
+            Self::Tnt => &Item::TNT_MINECART,
+            Self::Rideable | Self::CommandBlock | Self::Spawner => &Item::MINECART,
+        }
+    }
+
+    /// Vanilla `isFurnace`, as the class used by `pushOtherMinecart`.
+    const fn cart_class(self) -> CartClass {
+        match self {
+            Self::Furnace => CartClass::Furnace,
+            _ => CartClass::Plain,
+        }
+    }
+
+    /// Vanilla `getDefaultDisplayOffset`.
+    const fn default_display_offset(self) -> i32 {
+        match self {
+            Self::Hopper => HOPPER_DISPLAY_OFFSET,
+            _ => DEFAULT_DISPLAY_OFFSET,
+        }
     }
     match shape {
         RailShape::NorthSouth => (NORTH, SOUTH),
@@ -182,562 +280,488 @@ fn boost(
     movement
 }
 
-const GRAVITY: f64 = 0.04;
-const RAIL_HEIGHT_OFFSET: f64 = 0.0625;
-const AIR_DRAG: f32 = 0.95;
-/// Pumpkin: vanilla never zeroes a sliding cart. Below this the rest of the slide
-/// is under 0.04 blocks, even with the 0.997 rider slowdown.
-const STOP_SPEED: f64 = 1.0E-4;
-
-pub struct MinecartEntity {
-    pub vehicle: VehicleEntity,
-    kind: MinecartKind,
-    flipped: AtomicBool,
+/// Vanilla `instanceof AbstractMinecart`.
+#[must_use]
+pub fn is_minecart(entity_type: &EntityType) -> bool {
+    MinecartType::of(entity_type).is_some()
 }
 
+/// Subclass state.
 enum MinecartKind {
     Rideable(RideableMinecart),
     Chest(ChestMinecart),
+    CommandBlock(CommandBlockMinecart),
     Furnace(FurnaceMinecart),
     Hopper(HopperMinecart),
+    Spawner(SpawnerMinecart),
     Tnt(TntMinecart),
-    Other,
 }
 
-impl MinecartEntity {
-    pub fn new(mut entity: Entity) -> Self {
-        entity.blocks_building = true;
-        let kind = match entity.entity_type.id {
-            id if id == EntityType::MINECART.id => MinecartKind::Rideable(RideableMinecart),
-            id if id == EntityType::CHEST_MINECART.id => MinecartKind::Chest(ChestMinecart::new()),
-            id if id == EntityType::FURNACE_MINECART.id => {
-                MinecartKind::Furnace(FurnaceMinecart::new())
-            }
-            id if id == EntityType::HOPPER_MINECART.id => {
-                MinecartKind::Hopper(HopperMinecart::new())
-            }
-            id if id == EntityType::TNT_MINECART.id => MinecartKind::Tnt(TntMinecart::new()),
-            _ => MinecartKind::Other,
-        };
-        Self {
-            vehicle: VehicleEntity::new(entity),
-            kind,
-            flipped: AtomicBool::new(false),
+impl MinecartKind {
+    fn new(kind: MinecartType) -> Self {
+        match kind {
+            MinecartType::Rideable => Self::Rideable(RideableMinecart),
+            MinecartType::Chest => Self::Chest(ChestMinecart::new()),
+            MinecartType::CommandBlock => Self::CommandBlock(CommandBlockMinecart::new()),
+            MinecartType::Furnace => Self::Furnace(FurnaceMinecart::new()),
+            MinecartType::Hopper => Self::Hopper(HopperMinecart::new()),
+            MinecartType::Spawner => Self::Spawner(SpawnerMinecart::new()),
+            MinecartType::Tnt => Self::Tnt(TntMinecart::new()),
         }
     }
 
-    const fn container(&self) -> Option<&Arc<VehicleInventory>> {
+    const fn minecart_type(&self) -> MinecartType {
+        match self {
+            Self::Rideable(_) => MinecartType::Rideable,
+            Self::Chest(_) => MinecartType::Chest,
+            Self::CommandBlock(_) => MinecartType::CommandBlock,
+            Self::Furnace(_) => MinecartType::Furnace,
+            Self::Hopper(_) => MinecartType::Hopper,
+            Self::Spawner(_) => MinecartType::Spawner,
+            Self::Tnt(_) => MinecartType::Tnt,
+        }
+    }
+
+    const fn container(&self) -> Option<&Arc<MinecartInventory>> {
+        match self {
+            Self::Chest(minecart) => Some(minecart.inventory()),
+            Self::Hopper(minecart) => Some(minecart.inventory()),
+            _ => None,
+        }
+    }
+}
+
+/// Vanilla `AbstractMinecart`: state shared by the minecart family, the subclass lives in
+/// `kind`, the movement in `behavior`.
+pub struct AbstractMinecart {
+    pub vehicle: VehicleEntity,
+    kind: MinecartKind,
+    behavior: MinecartBehavior,
+    on_rails: AtomicBool,
+    flipped: AtomicBool,
+    custom_display_block: AtomicCell<Option<BlockStateId>>,
+    display_offset: AtomicI32,
+}
+
+impl AbstractMinecart {
+    #[must_use]
+    pub fn new(world: Arc<World>, position: Vector3<f64>, kind: MinecartType) -> Self {
+        Self::from_uuid(Uuid::new_v4(), world, position, kind)
+    }
+
+    #[must_use]
+    pub fn from_uuid(
+        uuid: Uuid,
+        world: Arc<World>,
+        position: Vector3<f64>,
+        kind: MinecartType,
+    ) -> Self {
+        let behavior = MinecartBehavior::for_world(&world);
+        let mut entity = Entity::from_uuid(uuid, world, position, kind.entity_type());
+        entity.blocks_building = true;
+        Self {
+            vehicle: VehicleEntity::new(entity),
+            kind: MinecartKind::new(kind),
+            behavior,
+            on_rails: AtomicBool::new(false),
+            flipped: AtomicBool::new(false),
+            custom_display_block: AtomicCell::new(None),
+            display_offset: AtomicI32::new(kind.default_display_offset()),
+        }
+    }
+
+    /// Vanilla `AbstractMinecart.createMinecart`: a placed or dispensed cart, which takes the
+    /// stack's name and data first and is then snapped onto the rail by the experimental
+    /// movement.
+    #[must_use]
+    pub fn create(
+        world: Arc<World>,
+        position: Vector3<f64>,
+        kind: MinecartType,
+        stack: &ItemStack,
+        player: Option<&Player>,
+    ) -> Self {
+        let minecart = Self::new(world, position, kind);
+        crate::item::items::spawn_egg::apply_entity_variant(stack, &minecart, player);
+        if let Some(behavior) = minecart.behavior.new_behavior() {
+            let (pos, rail) = minecart.current_rail(&minecart.vehicle.entity.world.load());
+            minecart.adjust_to_rails(behavior, pos, rail, Snap::Instant);
+        }
+        minecart
+    }
+
+    /// Vanilla `useExperimentalMovement`.
+    #[must_use]
+    pub const fn uses_experimental_movement(&self) -> bool {
+        self.behavior.new_behavior().is_some()
+    }
+
+    #[must_use]
+    pub const fn minecart_type(&self) -> MinecartType {
+        self.kind.minecart_type()
+    }
+
+    #[must_use]
+    pub const fn command_block(&self) -> Option<&CommandBlockMinecart> {
         match &self.kind {
-            MinecartKind::Chest(minecart) => Some(minecart.inventory()),
-            MinecartKind::Hopper(minecart) => Some(minecart.inventory()),
+            MinecartKind::CommandBlock(minecart) => Some(minecart),
             _ => None,
         }
     }
 
-    /// Vanilla `getMaxSpeed` (old behaviour): the per-axis cap of one step.
-    fn max_speed(&self) -> f64 {
-        let in_water = self.vehicle.entity.touching_water.load(Ordering::Relaxed);
-        let base = if in_water { 0.2 } else { 0.4 };
-        match self.kind {
-            MinecartKind::Furnace(_) if in_water => base * 0.75,
-            MinecartKind::Furnace(_) => base * 0.5,
-            _ => base,
+    const fn container(&self) -> Option<&Arc<MinecartInventory>> {
+        self.kind.container()
+    }
+
+    /// Vanilla `unpackChestVehicleLootTable`, which every item read runs first.
+    fn unpack_container_loot(&self, container: &Arc<MinecartInventory>) {
+        if container.has_loot_table() {
+            let world = self.vehicle.entity.world.load();
+            container.unpack_loot(&crate::world::loot::LootContextParameters {
+                world: Some(&world),
+                position: Some(self.vehicle.entity.pos.load()),
+                ..Default::default()
+            });
         }
     }
 
-    /// Vanilla `ServerPlayer.getLastClientMoveIntent` of a player in the front seat.
-    fn rider_move_intent(&self) -> Vector3<f64> {
-        let passengers = self
+    /// Vanilla `getRedstoneSignalFromContainer` of a container cart, `None` for other carts.
+    #[must_use]
+    pub fn container_signal(&self) -> Option<u8> {
+        let container = self.container()?;
+        self.unpack_container_loot(container);
+        Some(u8::try_from(container.redstone_signal()).unwrap_or(u8::MAX))
+    }
+
+    /// Vanilla `MinecartBehavior.getMaxSpeed`.
+    fn behavior_max_speed(&self) -> f64 {
+        let entity = &self.vehicle.entity;
+        let in_water = entity.is_in_water();
+        match self.behavior {
+            MinecartBehavior::Old if in_water => old_behavior::MAX_SPEED_IN_WATER,
+            MinecartBehavior::Old => old_behavior::MAX_SPEED,
+            MinecartBehavior::New(_) => {
+                let blocks_per_second = entity
+                    .world
+                    .load()
+                    .level_info
+                    .load()
+                    .game_rules
+                    .max_minecart_speed as f64;
+                blocks_per_second * if in_water { 0.5 } else { 1.0 } / 20.0
+            }
+        }
+    }
+
+    /// Vanilla `AbstractMinecart.getMaxSpeed` and the furnace override.
+    fn max_speed(&self) -> f64 {
+        let speed = self.behavior_max_speed();
+        match self.kind {
+            MinecartKind::Furnace(_) if self.vehicle.entity.is_in_water() => speed * 0.75,
+            MinecartKind::Furnace(_) => speed * 0.5,
+            _ => speed,
+        }
+    }
+
+    /// Vanilla `applyNaturalSlowdown` and its overrides.
+    fn apply_natural_slowdown(&self, velocity: Vector3<f64>) -> Vector3<f64> {
+        let entity = &self.vehicle.entity;
+        match &self.kind {
+            MinecartKind::Chest(minecart) => {
+                container::slowdown(entity, minecart.inventory(), velocity)
+            }
+            MinecartKind::Hopper(minecart) => {
+                container::slowdown(entity, minecart.inventory(), velocity)
+            }
+            MinecartKind::Furnace(minecart) => {
+                self.base_slowdown(minecart.slowdown(entity, velocity))
+            }
+            _ => self.base_slowdown(velocity),
+        }
+    }
+
+    /// Vanilla `AbstractMinecart.applyNaturalSlowdown`.
+    fn base_slowdown(&self, velocity: Vector3<f64>) -> Vector3<f64> {
+        let entity = &self.vehicle.entity;
+        // `getSlowdownFactor` of the behaviour
+        let factor = match (&self.behavior, entity.has_passengers()) {
+            (_, true) => 0.997,
+            (MinecartBehavior::Old, false) => 0.96,
+            (MinecartBehavior::New(_), false) => 0.975,
+        };
+        let slowed = velocity.multiply(factor, 0.0, factor);
+        if entity.is_in_water() {
+            slowed * WATER_SLOWDOWN_FACTOR
+        } else {
+            slowed
+        }
+    }
+
+    /// Vanilla `getMotionDirection`: old movement rides sideways, a flipped cart backwards.
+    fn motion_direction(&self) -> BlockDirection {
+        let facing = self
             .vehicle
             .entity
-            .passengers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(player) = passengers
-            .first()
-            .and_then(|passenger| passenger.get_player())
-        else {
-            return Vector3::default();
-        };
-        let input = player.last_input.load(Ordering::Relaxed);
-        let axis = |positive: i8, negative: i8| match (input & positive != 0, input & negative != 0)
-        {
-            (true, false) => 1.0,
-            (false, true) => -1.0,
-            _ => 0.0,
-        };
-        let intent = Vector3::new(
-            axis(SPlayerInput::LEFT, SPlayerInput::RIGHT),
-            0.0,
-            axis(SPlayerInput::FORWARD, SPlayerInput::BACKWARD),
-        );
-        // Vanilla `Entity.getInputVector` with speed 1.
-        let length = intent.length_squared();
-        if length < 1.0E-7 {
-            return Vector3::default();
+            .get_horizontal_facing()
+            .to_block_direction();
+        match self.behavior {
+            MinecartBehavior::Old if self.flipped.load(Ordering::Relaxed) => {
+                facing.opposite().rotate_clockwise()
+            }
+            MinecartBehavior::Old => facing.rotate_clockwise(),
+            MinecartBehavior::New(_) => facing,
         }
-        let intent = if length > 1.0 {
-            intent.normalize()
-        } else {
-            intent
+    }
+
+    /// Vanilla `activateMinecart`: the cart is on an activator rail.
+    fn activate(&self, powered: bool) {
+        let entity = &self.vehicle.entity;
+        match &self.kind {
+            MinecartKind::Rideable(_) if powered => {
+                RideableMinecart::eject_passengers(entity);
+                if self.vehicle.get_hurt_time() == 0 {
+                    self.vehicle.wobble(50.0);
+                }
+            }
+            MinecartKind::CommandBlock(minecart) if powered => minecart.activate(entity),
+            MinecartKind::Tnt(minecart) if powered && !minecart.is_primed() => {
+                minecart.prime_fuse(entity);
+            }
+            MinecartKind::Hopper(minecart) => minecart.set_enabled(!powered),
+            _ => {}
+        }
+    }
+
+    /// Subclass `tick` after `super.tick()`.
+    fn tick_subclass(&self) {
+        let entity = &self.vehicle.entity;
+        match &self.kind {
+            MinecartKind::Furnace(minecart) => minecart.tick(entity),
+            MinecartKind::Hopper(minecart) => minecart.tick(entity),
+            MinecartKind::Spawner(minecart) => minecart.tick(entity),
+            MinecartKind::Tnt(minecart) => minecart.tick(self),
+            MinecartKind::Rideable(_) | MinecartKind::Chest(_) | MinecartKind::CommandBlock(_) => {}
+        }
+    }
+
+    fn set_custom_display_block(&self, state: Option<BlockStateId>) {
+        self.custom_display_block.store(state);
+        let value = state.map_or(VarInt(0), |id| VarInt(i32::from(id.as_u16())));
+        self.vehicle.entity.set_synced_data(
+            tracked_data::abstract_minecart::DATA_ID_CUSTOM_DISPLAY_BLOCK,
+            value,
+        );
+    }
+
+    fn set_display_offset(&self, offset: i32) {
+        self.display_offset.store(offset, Ordering::Relaxed);
+        self.vehicle.entity.set_synced_data(
+            tracked_data::abstract_minecart::DATA_ID_DISPLAY_OFFSET,
+            VarInt(offset),
+        );
+    }
+
+    /// Vanilla `AbstractMinecartContainer.remove` with a destroying reason: a container cart
+    /// spills its items, whatever `doEntityDrops` says (MC-312690).
+    fn spill_contents(&self) {
+        let Some(container) = self.container() else {
+            return;
         };
-        let yaw = player.get_entity().yaw.load().to_radians();
-        let (sin, cos) = (f64::from(yaw.sin()), f64::from(yaw.cos()));
-        Vector3::new(
-            intent.x * cos - intent.z * sin,
-            0.0,
-            intent.z * cos + intent.x * sin,
+        if !container.claim_drops() {
+            return;
+        }
+        let entity = &self.vehicle.entity;
+        let world = entity.world.load();
+        container.unpack_loot(&crate::world::loot::LootContextParameters {
+            world: Some(&world),
+            position: Some(entity.pos.load()),
+            ..Default::default()
+        });
+        let inventory: Arc<dyn Inventory> = container.clone();
+        world.scatter_inventory(&entity.block_pos.load(), &inventory);
+    }
+
+    /// Vanilla `discard`.
+    fn discard(&self) {
+        self.spill_contents();
+        self.vehicle.entity.remove();
+    }
+
+    /// Vanilla `VehicleEntity.destroy(level, source)` and the `MinecartTNT` override.
+    fn destroy(&self, damage_type: &DamageType, source: Option<&dyn EntityBase>) {
+        let entity = &self.vehicle.entity;
+        if let MinecartKind::Tnt(minecart) = &self.kind
+            && (tnt::damage_source_ignites_tnt(damage_type, source)
+                || entity.velocity.load().horizontal_length_squared() >= tnt::IGNITE_SPEED_SQUARED)
+        {
+            if !minecart.is_primed() {
+                minecart.prime_fuse(entity);
+                let mut rng = rand::rng();
+                minecart.set_fuse(rng.random_range(0..20) + rng.random_range(0..20));
+            }
+            return;
+        }
+
+        // `destroy(level, dropItem)`
+        if !self.vehicle.destroy_event_allows(source) {
+            return;
+        }
+        self.spill_contents();
+        self.vehicle.kill();
+        if !entity
+            .world
+            .load()
+            .level_info
+            .load()
+            .game_rules
+            .entity_drops
+        {
+            return;
+        }
+        let mut stack = ItemStack::new(1, self.minecart_type().drop_item());
+        if let Some(custom_name) = entity.custom_name.load().as_ref() {
+            stack.set_data_component(pumpkin_data::data_component_impl::CustomNameImpl {
+                name: custom_name.clone(),
+            });
+        }
+        // Vanilla `spawnAtLocation`; `spawn_item_at` also keeps firing `ItemSpawnEvent`.
+        entity.world.load().spawn_item_at(entity.pos.load(), stack);
+    }
+}
+
+impl EntityBase for AbstractMinecart {
+    /// Vanilla `AbstractMinecart.getDefaultGravity`.
+    fn get_gravity(&self) -> f64 {
+        if self.vehicle.entity.is_in_water() {
+            IN_WATER_GRAVITY
+        } else {
+            super::DEFAULT_GRAVITY
+        }
+    }
+
+    fn passenger_attachment_point(
+        &self,
+        passenger: &dyn EntityBase,
+        _index: usize,
+    ) -> Option<Vector3<f64>> {
+        let passenger_type = passenger.get_entity().entity_type;
+        (passenger_type == &EntityType::VILLAGER || passenger_type == &EntityType::WANDERING_TRADER)
+            .then_some(LOWERED_PASSENGER_ATTACHMENT)
+    }
+
+    fn dismount_location_for_passenger(&self, passenger: &dyn EntityBase) -> Vector3<f64> {
+        crate::entity::dismount_helper::minecart_dismount_location(
+            &self.vehicle.entity,
+            self.motion_direction(),
+            passenger,
         )
     }
 
-    /// Vanilla `OldMinecartBehavior.moveAlongTrack`.
-    fn move_along_track(
-        &self,
-        caller: &dyn EntityBase,
-        world: &World,
-        pos: BlockPos,
-        shape: RailShape,
-        power_track: bool,
-        mut halt_track: bool,
-    ) {
-        let entity = &self.vehicle.entity;
-        let start = entity.pos.load();
-        let old_rail_pos = rail_pos(world, start);
-        let in_water = entity.touching_water.load(Ordering::Relaxed);
-        let mut movement = entity.velocity.load();
-
-        let slide = if in_water { 0.0078125 * 0.2 } else { 0.0078125 };
-        match shape {
-            RailShape::AscendingEast => movement.x -= slide,
-            RailShape::AscendingWest => movement.x += slide,
-            RailShape::AscendingNorth => movement.z += slide,
-            RailShape::AscendingSouth => movement.z -= slide,
-            _ => {}
-        }
-        let y = f64::from(pos.0.y) + if shape.is_ascending() { 1.0 } else { 0.0 };
-
-        // Redirect along the rail.
-        let (exit0, exit1) = get_exits(shape);
-        let (mut xd, mut zd) = (exit1.x - exit0.x, exit1.z - exit0.z);
-        let length = xd.hypot(zd);
-        if movement.x * xd + movement.z * zd < 0.0 {
-            (xd, zd) = (-xd, -zd);
-        }
-        let pow = movement.horizontal_length().min(2.0);
-        movement = Vector3::new(pow * xd / length, movement.y, pow * zd / length);
-
-        // A rider only nudges a (nearly) standing cart.
-        let move_intent = self.rider_move_intent();
-        if move_intent.length_squared() > 0.0 && movement.horizontal_length_squared() < 0.01 {
-            movement.x += move_intent.x * 0.001;
-            movement.z += move_intent.z * 0.001;
-            halt_track = false;
-        }
-        if halt_track {
-            movement = if movement.horizontal_length() < 0.03 {
-                Vector3::default()
-            } else {
-                movement.multiply(0.5, 0.0, 0.5)
-            };
-        }
-
-        // Snap onto the rail line.
-        let (block_x, block_z) = (f64::from(pos.0.x), f64::from(pos.0.z));
-        let x0 = block_x + 0.5 + exit0.x * 0.5;
-        let z0 = block_z + 0.5 + exit0.z * 0.5;
-        let (xd, zd) = (
-            block_x + 0.5 + exit1.x * 0.5 - x0,
-            block_z + 0.5 + exit1.z * 0.5 - z0,
-        );
-        let progress = rail_progress(start, block_x, block_z, x0, z0, xd, zd);
-        entity.set_pos(Vector3::new(x0 + xd * progress, y, z0 + zd * progress));
-
-        // The step is capped, `deltaMovement` is not: an overspeed cart keeps its speed.
-        let scale = if entity.has_passengers() { 0.75 } else { 1.0 };
-        let max_speed = self.max_speed();
-        let step = Vector3::new(
-            (scale * movement.x).clamp(-max_speed, max_speed),
-            0.0,
-            (scale * movement.z).clamp(-max_speed, max_speed),
-        );
-        if step.length_squared() > 0.0 {
-            self.move_entity(caller, step);
-        }
-
-        // Climb onto the higher end of a slope.
-        let moved = entity.pos.load();
-        let cell = |exit: Vector3<f64>| {
-            exit.y != 0.0
-                && moved.x.floor() as i32 - pos.0.x == exit.x as i32
-                && moved.z.floor() as i32 - pos.0.z == exit.z as i32
-        };
-        if let Some(exit) = [exit0, exit1].into_iter().find(|exit| cell(*exit)) {
-            entity.set_pos(Vector3::new(moved.x, moved.y + exit.y, moved.z));
-        }
-
-        movement = self.apply_natural_slowdown(movement);
-
-        // Height lost on the rail becomes speed.
-        let moved = entity.pos.load();
-        if let (Some(old), Some(new)) = (old_rail_pos, rail_pos(world, moved)) {
-            let speed = (old.y - new.y) * 0.05;
-            let other_pow = movement.horizontal_length();
-            if other_pow > 0.0 {
-                let factor = (other_pow + speed) / other_pow;
-                movement = movement.multiply(factor, 1.0, factor);
-            }
-            entity.set_pos(Vector3::new(moved.x, new.y, moved.z));
-        }
-
-        // Entering the next cell: head straight into it.
-        let moved = entity.pos.load();
-        let (xn, zn) = (moved.x.floor() as i32, moved.z.floor() as i32);
-        if xn != pos.0.x || zn != pos.0.z {
-            let other_pow = movement.horizontal_length();
-            movement = Vector3::new(
-                other_pow * f64::from(xn - pos.0.x),
-                movement.y,
-                other_pow * f64::from(zn - pos.0.z),
-            );
-        }
-
-        if power_track {
-            movement = boost(world, pos, shape, movement);
-        }
-        self.store_movement(movement);
-    }
-
-    /// Vanilla `AbstractMinecart.comeOffTrack`.
-    fn come_off_track(&self, caller: &dyn EntityBase, world: &World, pos: BlockPos) {
-        let entity = &self.vehicle.entity;
-        let mut movement = entity.velocity.load();
-        if !entity.on_ground.load(Ordering::Relaxed) {
-            movement.y -= GRAVITY;
-        }
-        let max_speed = self.max_speed();
-        movement.x = movement.x.clamp(-max_speed, max_speed);
-        movement.z = movement.z.clamp(-max_speed, max_speed);
-        if self.grounded(world, pos) {
-            movement = movement * 0.5;
-        }
-        if movement.length_squared() > 0.0 {
-            self.move_entity(caller, movement);
-            // Pumpkin `move_entity` leaves the collided step as velocity.
-            movement = entity.velocity.load();
-        }
-        if !self.grounded(world, pos) {
-            movement = movement * f64::from(AIR_DRAG);
-        }
-        self.store_movement(movement);
-    }
-
-    /// `onGround`, or resting on a block the flag missed.
-    fn grounded(&self, world: &World, pos: BlockPos) -> bool {
-        let below = world.get_block(&BlockPos(Vector3::new(pos.0.x, pos.0.y - 1, pos.0.z)));
-        self.vehicle.entity.on_ground.load(Ordering::Relaxed)
-            || (below.id != Block::AIR.id
-                && below.id != Block::WATER.id
-                && below.id != Block::LAVA.id)
-    }
-
-    /// Vanilla `applyNaturalSlowdown` of each minecart kind. Drops vertical speed.
-    fn apply_natural_slowdown(&self, movement: Vector3<f64>) -> Vector3<f64> {
-        let entity = &self.vehicle.entity;
-        match &self.kind {
-            MinecartKind::Furnace(minecart) => minecart.velocity(entity, movement),
-            _ if let Some(inventory) = self.container() => {
-                container::velocity(entity, inventory, movement)
-            }
-            _ => {
-                // Vanilla `getSlowdownFactor`
-                let mut factor = if entity.has_passengers() { 0.997 } else { 0.96 };
-                if entity.touching_water.load(Ordering::Relaxed) {
-                    factor *= f64::from(0.95f32);
-                }
-                movement.multiply(factor, 0.0, factor)
-            }
-        }
-    }
-
-    fn store_movement(&self, mut movement: Vector3<f64>) {
-        if movement.length() < STOP_SPEED {
-            movement = Vector3::default();
-        }
-        self.vehicle.entity.velocity.store(movement);
-    }
-
-    /// face the movement, flip on reversal
-    fn update_rotation(&self, start: Vector3<f64>, start_yaw: f32) {
-        let entity = &self.vehicle.entity;
-        let pos = entity.pos.load();
-        let (x_diff, z_diff) = (start.x - pos.x, start.z - pos.z);
-        let mut yaw = entity.yaw.load();
-        if x_diff * x_diff + z_diff * z_diff > 0.001 {
-            yaw = z_diff.atan2(x_diff).to_degrees() as f32;
-            if self.flipped.load(Ordering::Relaxed) {
-                yaw += 180.0;
-            }
-        }
-        let rot_diff = wrap_degrees(yaw - start_yaw);
-        if !(-170.0..170.0).contains(&rot_diff) {
-            yaw += 180.0;
-            self.flipped.fetch_xor(true, Ordering::Relaxed);
-        }
-        entity.pitch.store(0.0);
-        entity.yaw.store(yaw % 360.0);
-    }
-
-    /// Vanilla `OldMinecartBehavior.pushAndPickupEntities`.
-    fn push_and_pickup_entities(&self, caller: &dyn EntityBase) {
-        let entity = &self.vehicle.entity;
-        let world = entity.world.load();
-        let hitbox = entity.bounding_box.load().expand(0.2, 0.0, 0.2);
-        let is_minecart = |other: &dyn EntityBase| other.cast_any().is::<Self>();
-
-        if !(matches!(self.kind, MinecartKind::Rideable(_))
-            && entity.velocity.load().horizontal_length_squared() >= 0.01)
-        {
-            for other in world.get_all_at_box(&hitbox) {
-                if other.get_entity().entity_id != entity.entity_id
-                    && !entity.has_passenger(other.get_entity().entity_id)
-                    && other.is_pushable()
-                    && is_minecart(other.as_ref())
-                {
-                    other.push(caller);
-                }
-            }
-            return;
-        }
-
-        let pushable = velocity::pushable_entities(caller, &hitbox);
-        for other in &pushable {
-            let other_entity = other.get_entity();
-            if other.get_player().is_none()
-                && other_entity.entity_type.id != EntityType::IRON_GOLEM.id
-                && !is_minecart(other.as_ref())
-                && !entity.has_passengers()
-                && !other.is_passenger()
-            {
-                // `startRiding` fails on boarding cooldown, and then nothing happens.
-                if other_entity.riding_cooldown.load(Ordering::Relaxed) == 0
-                    && self.vehicle.collide_entity(other_entity.entity_id)
-                    && let Some(this) = world.get_entity_by_id(entity.entity_id)
-                {
-                    entity.add_passenger(this, other.clone());
-                }
-            } else if is_minecart(other.as_ref())
-                || self.vehicle.collide_entity(other_entity.entity_id)
-            {
-                // A minecart fires the collision event in its own `push`.
-                other.push(caller);
-            }
-        }
-    }
-
-    /// Vanilla `AbstractMinecart.pushOtherMinecart`, old movement.
-    fn push_other_minecart(&self, other: &Self, xa: f64, za: f64) {
-        let this = &self.vehicle.entity;
-        let that = &other.vehicle.entity;
-        let (pos, other_pos) = (this.pos.load(), that.pos.load());
-        let dir = Vector3::new(other_pos.x - pos.x, 0.0, other_pos.z - pos.z).normalize();
-        let yaw = this.yaw.load().to_radians();
-        let facing = Vector3::new(f64::from(yaw.cos()), 0.0, f64::from(yaw.sin())).normalize();
-        if dir.dot(&facing).abs() < f64::from(0.8f32) {
-            return;
-        }
-
-        let movement = this.velocity.load();
-        let other_movement = that.velocity.load();
-        let slow_down = |entity: &Entity, velocity: Vector3<f64>, factor: f64| {
-            entity
-                .velocity
-                .store(velocity.multiply(factor, 1.0, factor));
-        };
-        match (
-            matches!(self.kind, MinecartKind::Furnace(_)),
-            matches!(other.kind, MinecartKind::Furnace(_)),
-        ) {
-            (false, true) => {
-                slow_down(this, movement, 0.2);
-                this.push_velocity(other_movement.x - xa, other_movement.z - za);
-                slow_down(that, other_movement, 0.95);
-            }
-            (true, false) => {
-                slow_down(that, other_movement, 0.2);
-                that.push_velocity(movement.x + xa, movement.z + za);
-                slow_down(this, movement, 0.95);
-            }
-            _ => {
-                #[expect(clippy::manual_midpoint, reason = "vanilla rounding")]
-                let (xdd, zdd) = (
-                    (other_movement.x + movement.x) / 2.0,
-                    (other_movement.z + movement.z) / 2.0,
-                );
-                slow_down(this, movement, 0.2);
-                this.push_velocity(xdd - xa, zdd - za);
-                slow_down(that, other_movement, 0.2);
-                that.push_velocity(xdd + xa, zdd + za);
-            }
-        }
-    }
-
-    const fn drop_item(&self) -> Option<&'static Item> {
-        match &self.kind {
-            MinecartKind::Chest(_) => Some(&Item::CHEST_MINECART),
-            MinecartKind::Furnace(_) => Some(&Item::FURNACE_MINECART),
-            MinecartKind::Hopper(_) => Some(&Item::HOPPER_MINECART),
-            MinecartKind::Tnt(_) => Some(&Item::TNT_MINECART),
-            _ => None,
-        }
-    }
-}
-
-impl EntityBase for MinecartEntity {
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
+        if let Some(state) = self.custom_display_block.load() {
+            nbt.put_compound("DisplayState", BlockStateCodec::state_to_nbt(state));
+        }
+        let offset = self.display_offset.load(Ordering::Relaxed);
+        if offset != self.minecart_type().default_display_offset() {
+            nbt.put_int("DisplayOffset", offset);
+        }
+        nbt.put_bool("FlippedRotation", self.flipped.load(Ordering::Relaxed));
+        // Vanilla stores `firstTick` under this name.
+        nbt.put_bool(
+            "HasTicked",
+            self.vehicle.entity.first_tick.load(Ordering::Relaxed),
+        );
+
         match &self.kind {
             MinecartKind::Chest(minecart) => minecart.write_nbt(nbt),
+            MinecartKind::CommandBlock(minecart) => minecart.write_nbt(nbt),
             MinecartKind::Furnace(minecart) => minecart.write_nbt(nbt),
             MinecartKind::Hopper(minecart) => minecart.write_nbt(nbt),
+            MinecartKind::Spawner(minecart) => minecart.write_nbt(nbt),
             MinecartKind::Tnt(minecart) => minecart.write_nbt(nbt),
-            MinecartKind::Rideable(_) | MinecartKind::Other => {}
+            MinecartKind::Rideable(_) => {}
         }
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
+        let display = nbt
+            .get_compound("DisplayState")
+            .and_then(BlockStateCodec::state_from_nbt);
+        if display.is_some() || self.custom_display_block.load().is_some() {
+            self.set_custom_display_block(display);
+        }
+        let default_offset = self.minecart_type().default_display_offset();
+        let offset = nbt.get_int("DisplayOffset").unwrap_or(default_offset);
+        if offset != self.display_offset.load(Ordering::Relaxed) {
+            self.set_display_offset(offset);
+        }
+        self.flipped.store(
+            nbt.get_bool("FlippedRotation").unwrap_or(false),
+            Ordering::Relaxed,
+        );
+        self.vehicle.entity.first_tick.store(
+            nbt.get_bool("HasTicked").unwrap_or(false),
+            Ordering::Relaxed,
+        );
+
+        let entity = &self.vehicle.entity;
         match &self.kind {
             MinecartKind::Chest(minecart) => minecart.read_nbt(nbt),
+            MinecartKind::CommandBlock(minecart) => minecart.read_nbt(entity, nbt),
             MinecartKind::Furnace(minecart) => minecart.read_nbt(nbt),
             MinecartKind::Hopper(minecart) => minecart.read_nbt(nbt),
+            MinecartKind::Spawner(minecart) => minecart.read_nbt(nbt),
             MinecartKind::Tnt(minecart) => minecart.read_nbt(nbt),
-            MinecartKind::Rideable(_) | MinecartKind::Other => {}
+            MinecartKind::Rideable(_) => {}
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Vanilla `AbstractMinecart.tick`, then the subclass tick.
     fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
+        let entity = &self.vehicle.entity;
+        if let MinecartKind::CommandBlock(minecart) = &self.kind {
+            minecart.step_tick();
+        }
+        entity.update_last_pos();
+        let last_yaw = entity.yaw.load();
+
         self.vehicle.tick();
-        if let MinecartKind::Furnace(minecart) = &self.kind {
-            minecart.tick(&self.vehicle.entity);
-        }
-
-        let world = self.vehicle.entity.world.load();
-        let start = self.vehicle.entity.pos.load();
-        let start_yaw = self.vehicle.entity.yaw.load();
-        let block_pos = rail_block_pos(&world, self.vehicle.entity.pos.load());
-        let (block, state_id) = world.get_block_and_state_id(&block_pos);
-        let is_powered_rail = block.id == Block::POWERED_RAIL.id;
-        let is_activator_rail = block.id == Block::ACTIVATOR_RAIL.id;
-        let rail_shape = rail_shape_of(block, state_id);
-
-        if is_powered_rail || is_activator_rail {
-            let props = PoweredRailLikeProperties::from_state_id(state_id);
-            let powered = props.powered;
-
-            if is_activator_rail && let MinecartKind::Hopper(minecart) = &self.kind {
-                minecart.set_enabled(!powered);
-            }
-        } else if block.id == Block::DETECTOR_RAIL.id
-            && let Some(server) = world.server.upgrade()
-        {
-            world.block_registry.on_entity_collision(
-                block,
-                &world,
-                self,
-                &block_pos,
-                world.get_block_state(&block_pos),
-                &server,
-            );
-        }
-
-        let mut power_track = false;
-        let mut halt_track = false;
-        if is_powered_rail || is_activator_rail {
-            let props = PoweredRailLikeProperties::from_state_id(state_id);
-            let powered = props.powered;
-
-            if is_powered_rail {
-                // Vanilla `moveAlongTrack`: brake before the move, boost after it.
-                power_track = powered;
-                halt_track = !powered;
-            } else if powered {
-                match &self.kind {
-                    MinecartKind::Tnt(minecart) => {
-                        minecart.prime(&self.vehicle.entity, 80);
-                    }
-                    MinecartKind::Rideable(_) => {
-                        if let Ok(passengers) = self.vehicle.entity.passengers.try_lock() {
-                            let p_ids: Vec<i32> = passengers
-                                .iter()
-                                .map(|p| p.get_entity().entity_id)
-                                .collect();
-                            if !p_ids.is_empty() {
-                                let world = self.vehicle.entity.world.load();
-                                let vid = self.vehicle.entity.entity_id;
-                                if let Some(v) = world.get_entity_by_id(vid) {
-                                    for pid in p_ids {
-                                        v.get_entity().remove_passenger_sync(pid);
-                                    }
-                                }
-                            }
-                        }
-                        if self.vehicle.get_hurt_time() == 0 {
-                            self.vehicle.set_hurt_dir(-self.vehicle.get_hurt_dir());
-                            self.vehicle.set_hurt_time(10);
-                            self.vehicle.set_damage(50.0);
-                            self.vehicle.send_wobble_metadata();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if let MinecartKind::Tnt(minecart) = &self.kind
-            && minecart.tick(&self.vehicle.entity)
-        {
+        entity.check_out_of_world(caller);
+        if entity.is_removed() {
             return;
         }
-
-        match rail_shape {
-            Some(shape) => {
-                self.move_along_track(caller, &world, block_pos, shape, power_track, halt_track);
-            }
-            None => self.come_off_track(caller, &world, block_pos),
+        entity.tick_portal(caller);
+        match &self.behavior {
+            MinecartBehavior::Old => self.tick_old(caller, last_yaw),
+            MinecartBehavior::New(behavior) => self.tick_new(caller, behavior),
         }
+        // Lava's ignite, hurt and fall distance halving run in `update_fluid_state`.
+        entity.update_fluid_state(caller);
+        entity.first_tick.store(false, Ordering::Relaxed);
 
-        {
-            let pos = self.vehicle.entity.pos.load();
-            let passengers = self
-                .vehicle
-                .entity
-                .passengers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for passenger in passengers.iter() {
-                passenger.get_entity().set_pos(pos);
-            }
-        }
-
-        self.update_rotation(start, start_yaw);
-        self.push_and_pickup_entities(caller);
-
-        // Vanilla `MinecartTNT.tick`, after the pushes.
-        let velocity = self.vehicle.entity.velocity.load();
-        if let MinecartKind::Tnt(minecart) = &self.kind
-            && self
-                .vehicle
-                .entity
-                .horizontal_collision
-                .load(Ordering::Relaxed)
-            && velocity.horizontal_length_squared() >= 0.01
-        {
-            minecart.explode(&self.vehicle.entity, velocity.horizontal_length_squared());
+        if entity.is_removed() {
             return;
         }
+        self.tick_subclass();
+    }
 
-        if let MinecartKind::Hopper(minecart) = &self.kind {
-            minecart.tick(&self.vehicle.entity);
+    /// Vanilla `MinecartTNT.causeFallDamage`: a long fall sets the cart off.
+    fn cause_fall_damage(
+        &self,
+        caller: &dyn EntityBase,
+        fall_distance: f64,
+        damage_modifier: f32,
+    ) -> bool {
+        if let MinecartKind::Tnt(minecart) = &self.kind
+            && fall_distance >= tnt::FALL_EXPLODE_DISTANCE
+        {
+            let power = fall_distance / 10.0;
+            minecart.explode(caller, power * power, None);
         }
+        // Passengers take the fall too, even when the cart lands off the rails (MC-275743).
+        self.vehicle
+            .entity
+            .cause_fall_damage(fall_distance, damage_modifier)
     }
 
     fn get_entity(&self) -> &Entity {
@@ -748,51 +772,76 @@ impl EntityBase for MinecartEntity {
         None
     }
 
+    fn has_container_inventory(&self) -> bool {
+        self.container().is_some()
+    }
+
+    fn get_container_inventory(&self) -> Option<Arc<dyn Inventory>> {
+        let container = self.container()?;
+        self.unpack_container_loot(container);
+        Some(container.clone() as Arc<dyn Inventory>)
+    }
+
     fn is_pushable(&self) -> bool {
         true
     }
 
-    /// Bedrock minecart origin sits 0.35 above the Java one.
-    fn bedrock_y_offset(&self) -> f64 {
-        0.35
+    fn is_on_rails(&self) -> bool {
+        self.on_rails.load(Ordering::Relaxed)
+    }
+
+    /// Vanilla `AbstractMinecart.getBlockSpeedFactor`: rails never slow a cart.
+    fn get_block_speed_factor(&self) -> f32 {
+        let entity = &self.vehicle.entity;
+        if entity
+            .world
+            .load()
+            .get_block(&entity.block_pos.load())
+            .has_tag(&tag::Block::MINECRAFT_RAILS)
+        {
+            1.0
+        } else {
+            entity.get_block_speed_factor()
+        }
     }
 
     /// Vanilla `AbstractMinecart.push`.
-    fn push(&self, entity: &dyn EntityBase) {
-        let self_entity = self.get_entity();
-        let other_entity = entity.get_entity();
-
-        if self_entity.no_physics.load(Ordering::Relaxed)
+    fn push(&self, other: &dyn EntityBase) {
+        let this = &self.vehicle.entity;
+        let other_entity = other.get_entity();
+        if this.no_physics.load(Ordering::Relaxed)
             || other_entity.no_physics.load(Ordering::Relaxed)
-            || self_entity.has_passenger(other_entity.entity_id)
+            || this.has_passenger(other_entity.entity_id)
         {
             return;
         }
 
-        let mut xa = other_entity.pos.load().x - self_entity.pos.load().x;
-        let mut za = other_entity.pos.load().z - self_entity.pos.load().z;
-        let mut dd = xa * xa + za * za;
-        // Plugin hook: only for pushes that happen.
-        if dd < f64::from(1.0E-4f32) || !self.vehicle.collide_entity(other_entity.entity_id) {
+        let this_motion = Motion::of(this);
+        let other_motion = Motion::of(other_entity);
+        let Some(push) = velocity_transfer::minecart_push(&this_motion, &other_motion) else {
             return;
-        }
-        dd = dd.sqrt();
-        xa /= dd;
-        za /= dd;
-        let pow = (1.0 / dd).min(1.0);
-        xa = xa * pow * f64::from(0.1f32) * 0.5;
-        za = za * pow * f64::from(0.1f32) * 0.5;
+        };
 
-        if let Some(other) = entity.cast_any().downcast_ref::<Self>() {
-            self.push_other_minecart(other, xa, za);
+        if let Some(other_type) = MinecartType::of(other_entity.entity_type) {
+            let rule = match self.behavior {
+                MinecartBehavior::Old => ExchangeRule::HeadOn {
+                    this_yaw: this.yaw.load(),
+                },
+                MinecartBehavior::New(_) => ExchangeRule::Always,
+            };
+            if let Some((mine, theirs)) = velocity_transfer::minecart_exchange(
+                (&this_motion, self.minecart_type().cart_class()),
+                (&other_motion, other_type.cart_class()),
+                rule,
+                push,
+            ) {
+                mine.apply(this);
+                theirs.apply(other_entity);
+            }
         } else {
-            self_entity.push_velocity(-xa, -za);
-            other_entity.push_velocity(xa / 4.0, za / 4.0);
+            this.push_by(push * -1.0);
+            other_entity.push_by(push * 0.25);
         }
-    }
-
-    fn is_collidable(&self, _entity: Option<Box<dyn EntityBase>>) -> bool {
-        true
     }
 
     fn has_entity_collisions(&self) -> bool {
@@ -809,14 +858,17 @@ impl EntityBase for MinecartEntity {
     }
 
     fn init_data_tracker(&self) {
-        self.vehicle.send_wobble_metadata();
-        if let MinecartKind::Furnace(minecart) = &self.kind {
-            minecart.init_data_tracker(&self.vehicle.entity);
+        let entity = &self.vehicle.entity;
+        match &self.kind {
+            MinecartKind::CommandBlock(minecart) => minecart.init_data_tracker(entity),
+            MinecartKind::Furnace(minecart) => minecart.init_data_tracker(entity),
+            _ => {}
         }
     }
 
+    /// Vanilla `isPickable`.
     fn can_hit(&self) -> bool {
-        self.vehicle.entity.is_alive()
+        !self.vehicle.entity.is_removed()
     }
 
     fn damage_with_context(
@@ -828,101 +880,225 @@ impl EntityBase for MinecartEntity {
         source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
-        let creative = source
-            .and_then(EntityBase::get_player)
-            .is_some_and(|player| player.gamemode.load() == GameMode::Creative);
-
+        let entity = &self.vehicle.entity;
+        if !entity.is_alive() {
+            return true;
+        }
+        // Plugins cancel the hit before a TNT cart can prime or explode.
+        if !self.vehicle.damage_event_allows(amount, source) {
+            return false;
+        }
+        // Vanilla `MinecartTNT.hurtServer`: a burning arrow sets the cart off even before the
+        // invulnerability check. Only arrows do (MC-119000), whatever `mobGriefing` says
+        // (MC-312790), and the arrow's speed powers the blast (MC-312963).
         if let MinecartKind::Tnt(minecart) = &self.kind
-            && damage_type == DamageType::ARROW
-            && self.vehicle.entity.fire_ticks.load(Ordering::Relaxed) > 0
+            && let Some(arrow) = source.filter(|source| {
+                is_abstract_arrow(source.get_entity().entity_type) && source.is_on_fire()
+            })
         {
-            let projectile_speed_squared = cause
-                .map(|entity| entity.get_entity().velocity.load().length_squared())
-                .unwrap_or_default();
-            minecart.explode(&self.vehicle.entity, projectile_speed_squared);
-            if self.vehicle.entity.is_removed() {
+            let world = entity.world.load();
+            let credit =
+                cause.and_then(|cause| world.get_entity_by_id(cause.get_entity().entity_id));
+            minecart.explode(
+                self,
+                arrow.get_entity().velocity.load().length_squared(),
+                credit,
+            );
+            if entity.is_removed() {
                 return true;
             }
         }
-
-        let will_break = self.vehicle.entity.is_alive()
-            && (creative || self.vehicle.get_damage() + amount * 10.0 > 40.0);
-
-        if let MinecartKind::Tnt(minecart) = &self.kind
-            && will_break
-            && !creative
-        {
-            let velocity = self.vehicle.entity.velocity.load();
-            let speed_squared = velocity.x.mul_add(velocity.x, velocity.z * velocity.z);
-            let ignites = damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_FIRE)
-                || damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION)
-                || self.vehicle.entity.fire_ticks.load(Ordering::Relaxed) > 0;
-            if ignites || speed_squared >= 0.01 {
-                self.vehicle.apply_damage_wobble(amount);
-                let fuse = rand::rng().random_range(0..20) + rand::rng().random_range(0..20);
-                if self
-                    .vehicle
-                    .entity
-                    .world
-                    .load()
-                    .level_info
-                    .load()
-                    .game_rules
-                    .tnt_explodes
-                {
-                    minecart.prime(&self.vehicle.entity, fuse);
-                } else {
-                    minecart.set_fuse(fuse);
-                }
-                return true;
-            }
+        if entity.is_invulnerable_to(&damage_type, cause) {
+            return false;
         }
 
-        let damaged = self.vehicle.damage_with_context(amount, source);
-
-        if will_break && !creative && self.vehicle.entity.is_removed() {
-            let world = self.vehicle.entity.world.load();
-            if world.level_info.load().game_rules.entity_drops {
-                let position = self.vehicle.entity.block_pos.load();
-                if let Some(container) = self.container()
-                    && container.claim_drops()
-                {
-                    container.unpack_loot(&crate::world::loot::LootContextParameters {
-                        world: Some(&world),
-                        position: Some(self.vehicle.entity.pos.load()),
-                        ..Default::default()
-                    });
-                    let inventory: Arc<dyn Inventory> = container.clone();
-                    world.scatter_inventory(&position, &inventory);
-                }
-                if let Some(item) = self.drop_item() {
-                    world.drop_stack(&position, ItemStack::new(1, item));
-                }
-            }
+        // `MinecartTNT.shouldSourceDestroy`
+        let should_source_destroy = matches!(self.kind, MinecartKind::Tnt(_))
+            && tnt::damage_source_ignites_tnt(&damage_type, source);
+        if self.vehicle.hurt(amount, cause, should_source_destroy) {
+            self.destroy(&damage_type, source);
+        } else if creative_attacker(cause) && self.vehicle.destroy_event_allows(source) {
+            // A creative player's projectile discards the cart too (MC-21098).
+            self.discard();
         }
+        true
+    }
 
-        damaged
+    /// Vanilla `Entity.kill`, which a container cart's `remove` spills.
+    fn kill(&self, _caller: &dyn EntityBase) {
+        self.spill_contents();
+        self.vehicle.kill();
     }
 
     fn interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
+        let entity = &self.vehicle.entity;
         match &self.kind {
             MinecartKind::Chest(minecart) => {
-                minecart.interact(&self.vehicle.entity, player);
+                minecart.interact(entity, player);
                 true
             }
-            MinecartKind::Furnace(minecart) => {
-                minecart.interact(&self.vehicle.entity, player, item_stack)
-            }
+            MinecartKind::CommandBlock(_) => CommandBlockMinecart::interact(player),
+            MinecartKind::Furnace(minecart) => minecart.interact(entity, player, item_stack),
             MinecartKind::Hopper(minecart) => {
-                minecart.interact(&self.vehicle.entity, player);
+                minecart.interact(entity, player);
                 true
             }
-            MinecartKind::Rideable(_) => RideableMinecart::interact(&self.vehicle.entity, player),
-            MinecartKind::Tnt(_) | MinecartKind::Other => false,
+            MinecartKind::Rideable(_) => RideableMinecart::interact(entity, player),
+            // Flint and steel can't light a TNT cart (MC-108558).
+            MinecartKind::Spawner(_) | MinecartKind::Tnt(_) => false,
         }
+    }
+
+    /// Vanilla `AbstractMinecart.move`.
+    fn move_entity(&self, caller: &dyn EntityBase, motion: Vector3<f64>) {
+        let entity = &self.vehicle.entity;
+        match self.behavior {
+            // Old movement: block effects follow every move.
+            MinecartBehavior::Old => {
+                entity.move_entity(caller, motion);
+                entity.tick_block_collisions(caller);
+            }
+            // TODO: vanilla clears `onRails` after a `MoverType.PISTON` move; needs piston
+            // entity moves to tell their mover type apart.
+            MinecartBehavior::New(_) => self.move_new(caller, motion),
+        }
+    }
+
+    /// Vanilla `AbstractMinecart.getKnownMovement`.
+    fn known_movement(&self) -> Vector3<f64> {
+        let velocity = self.vehicle.entity.velocity.load();
+        match self.behavior {
+            MinecartBehavior::Old => old_behavior::known_movement(velocity),
+            MinecartBehavior::New(_) => velocity,
+        }
+    }
+
+    fn ignored_block_collisions(&self) -> Option<(BlockPos, Option<BlockPos>)> {
+        self.behavior.new_behavior()?;
+        self.ignored_collisions()
+    }
+
+    fn minecart_lerp_steps(&self) -> Option<&std::sync::Mutex<Vec<MinecartStep>>> {
+        self.behavior
+            .new_behavior()
+            .map(|behavior| &behavior.lerp_steps)
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support::world;
+    use pumpkin_util::text::TextComponent;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn command_block_minecart_nbt_and_activation_cooldown() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let cart = AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            MinecartType::CommandBlock,
+        );
+
+        let mut nbt = NbtCompound::new();
+        nbt.put_string("Command", "Searge".to_string());
+        nbt.put_bool("TrackOutput", true);
+        nbt.put_long("LastExecution", 12);
+        cart.read_nbt_non_mut(&nbt);
+
+        let Some(cb) = cart.command_block() else {
+            return Err("expected CommandBlockMinecart".into());
+        };
+        assert_eq!(cb.get_command(), "Searge");
+        assert_eq!(cb.get_success_count(), 0);
+
+        // Fewer than 4 ticks elapsed since `last_activated` (0): must not activate.
+        for _ in 0..3 {
+            cb.step_tick();
+            cb.activate(&cart.vehicle.entity);
+        }
+        assert_eq!(cb.get_success_count(), 0);
+
+        // Tick 4 reaches ACTIVATION_DELAY (4) and triggers the command.
+        cb.step_tick();
+        cb.activate(&cart.vehicle.entity);
+        assert_eq!(cb.get_success_count(), 1);
+        assert_eq!(
+            cb.get_last_output_or_empty(),
+            TextComponent::text("#itzlipofutzli")
+        );
+
+        let mut saved = NbtCompound::new();
+        cart.write_nbt(&mut saved);
+        assert_eq!(saved.get_string("Command"), Some("Searge"));
+        assert_eq!(saved.get_int("SuccessCount"), Some(1));
+        assert_eq!(saved.get_bool("TrackOutput"), Some(true));
+        assert!(saved.get("LastOutput").is_some());
+
+        // Setting TrackOutput=false clears LastOutput on load and omits it on save.
+        let mut no_track = saved.clone();
+        no_track.put_bool("TrackOutput", false);
+        cart.read_nbt_non_mut(&no_track);
+        let mut saved_no_track = NbtCompound::new();
+        cart.write_nbt(&mut saved_no_track);
+        assert!(saved_no_track.get("LastOutput").is_none());
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spawner_minecart_nbt_roundtrip() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let cart = AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            MinecartType::Spawner,
+        );
+
+        let mut spawn_entity = NbtCompound::new();
+        spawn_entity.put_string("id", "minecraft:pig".to_string());
+        let mut spawn_data = NbtCompound::new();
+        spawn_data.put_compound("entity", spawn_entity);
+
+        let mut nbt = NbtCompound::new();
+        nbt.put_short("Delay", 45);
+        nbt.put_short("MinSpawnDelay", 100);
+        nbt.put_short("MaxSpawnDelay", 300);
+        nbt.put_short("SpawnCount", 2);
+        nbt.put_short("SpawnRange", 3);
+        nbt.put_short("MaxNearbyEntities", 5);
+        nbt.put_short("RequiredPlayerRange", 12);
+        nbt.put_compound("SpawnData", spawn_data);
+
+        cart.read_nbt_non_mut(&nbt);
+
+        let mut saved = NbtCompound::new();
+        cart.write_nbt(&mut saved);
+        assert_eq!(saved.get_short("Delay"), Some(45));
+        assert_eq!(saved.get_short("MinSpawnDelay"), Some(100));
+        assert_eq!(saved.get_short("MaxSpawnDelay"), Some(300));
+        assert_eq!(saved.get_short("SpawnCount"), Some(2));
+        assert_eq!(saved.get_short("SpawnRange"), Some(3));
+        assert_eq!(saved.get_short("MaxNearbyEntities"), Some(5));
+        assert_eq!(saved.get_short("RequiredPlayerRange"), Some(12));
+        assert_eq!(
+            saved
+                .get_compound("SpawnData")
+                .and_then(|d| d.get_compound("entity"))
+                .and_then(|e| e.get_string("id")),
+            Some("minecraft:pig")
+        );
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

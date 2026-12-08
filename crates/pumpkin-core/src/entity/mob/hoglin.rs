@@ -1,15 +1,18 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
+use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use rand::RngExt;
 
+use crate::entity::mob::spawn::SpawnGroupData;
 use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
@@ -36,6 +39,7 @@ pub struct HoglinEntity {
 impl HoglinEntity {
     pub const CONVERSION_TIME: i32 = 300;
     pub const XP_REWARD: u32 = 5;
+    pub const BABY_XP_REWARD: u32 = 3;
 
     pub fn new(entity: Entity) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
@@ -174,46 +178,23 @@ impl AgeableMob for HoglinEntity {
     fn get_ageable_data(&self) -> &AgeableData {
         &self.ageable_data
     }
-}
 
-impl Animal for HoglinEntity {
-    /// Vanilla `Hoglin.isFood`: the `hoglin_food` tag (crimson fungus).
-    fn is_food(&self, item_stack: &ItemStack) -> bool {
-        item_stack.item.has_tag(&tag::Item::MINECRAFT_HOGLIN_FOOD)
+    fn age_boundary_reached(&self) {
+        let damage = if self.is_baby() { 0.5 } else { 6.0 };
+        self.mob_entity
+            .living_entity
+            .set_attribute_base(&Attributes::ATTACK_DAMAGE, damage);
     }
 }
 
+// TODO: vanilla hoglins are `Animal`s: crimson fungus breeds adults and grows babies.
 impl Mob for HoglinEntity {
-    /// Vanilla `Hoglin.finalizeSpawn`: one hoglin in five spawns as a baby, before the
-    /// `AgeableMob` roll.
-    fn finalize_spawn(
-        &self,
-        _world: &std::sync::Arc<crate::world::World>,
-        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
-    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
-        self.mob_entity.finalize_spawn_base();
-        if rand::random::<f32>() < 0.2 {
-            self.set_baby(true);
-        }
-        group_data
+    fn can_be_leashed(&self) -> bool {
+        true
     }
 
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        // Vanilla `HoglinAi.getSoundForActivity`; PEX hoglins run goals, so fighting is having a
-        // target. Avoiding piglins and repellents is not simulated.
-        Some(
-            if self.is_converting(&self.get_mob_entity().living_entity.entity.world.load()) {
-                pumpkin_data::sound::Sound::EntityHoglinRetreat
-            } else if self.get_mob_entity().get_target().is_some() {
-                pumpkin_data::sound::Sound::EntityHoglinAngry
-            } else {
-                pumpkin_data::sound::Sound::EntityHoglinAmbient
-            },
-        )
-    }
-
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityHoglinStep, 0.15)
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityHoglinStep, 0.15, 1.0);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
@@ -224,23 +205,33 @@ impl Mob for HoglinEntity {
         Some(self)
     }
 
-    fn as_animal(&self) -> Option<&dyn Animal> {
-        Some(self)
+    /// Vanilla `Animal.getDismountLocationForPassenger`, until hoglins become [`Mob::as_animal`].
+    fn mob_dismount_location_for_passenger(&self, passenger: &dyn EntityBase) -> Vector3<f64> {
+        crate::entity::dismount_helper::animal_dismount_location(self.get_entity(), passenger)
     }
 
-    /// Vanilla `Hoglin.mobInteract`: `Animal.mobInteract`, and a hoglin that took the item stays.
-    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
-        let consumed = self.animal_interact(player, item_stack);
-        if consumed {
-            self.mob_entity
-                .persistence_required
-                .store(true, Ordering::Relaxed);
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: crate::entity::mob::spawn::EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        if self.get_random().random::<f32>() < 0.2 {
+            self.set_baby(true);
         }
-        consumed
+        self.default_finalize_spawn(world, group_data)
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
+    fn should_drop_experience(&self) -> bool {
+        true
+    }
+
+    fn get_base_experience_reward(&self) -> u32 {
+        if self.is_baby() {
+            Self::BABY_XP_REWARD
+        } else {
+            Self::XP_REWARD
+        }
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -306,7 +297,7 @@ impl Mob for HoglinEntity {
         if self.is_baby() {
             return;
         }
-        throw_target(&self.mob_entity.living_entity, target);
+        throw_target(&self.mob_entity.living_entity.entity, target);
     }
 }
 

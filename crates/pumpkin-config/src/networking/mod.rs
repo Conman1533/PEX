@@ -30,38 +30,34 @@ pub mod query;
 pub mod packet_limiter;
 pub use packet_limiter::PacketLimiterConfig;
 
-/// Reads a view distance, which must be from 2 to 64.
-fn deserialize_view_distance<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<NonZero<u8>, D::Error> {
-    let distance = u8::deserialize(deserializer)?;
-    NonZero::new(distance)
-        .filter(|distance| (2..=64).contains(&distance.get()))
-        .ok_or_else(|| {
-            D::Error::invalid_value(
-                Unexpected::Unsigned(distance.into()),
-                &"a view distance from 2 to 64",
-            )
-        })
-}
+/// Book size limit configuration.
+pub mod book_size;
+pub use book_size::BookSizeConfig;
 
 /// Configuration for server networking features.
 ///
 /// Covers authentication, query, management protocol, proxying, packet compression,
 /// and LAN broadcast behaviour.
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Deserialize, Serialize, Default, toml_spanner::Toml)]
 #[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
 pub struct NetworkingConfig {
     /// Query protocol settings for server status requests.
+    #[toml(default = Self::default().query)]
     pub query: QueryConfig,
     /// Management server (MSMP) configuration.
+    #[toml(default = Self::default().management)]
     pub management: ManagementServerConfig,
     /// Proxy-related networking settings.
+    #[toml(default = Self::default().proxy)]
     pub proxy: ProxyConfig,
     /// LAN broadcast settings.
+    #[toml(default = Self::default().lan_broadcast)]
     pub lan_broadcast: LANBroadcastConfig,
     /// Java Edition configuration settings.
+    #[toml(default = Self::default().java, with = java)]
     pub java: JavaConfig,
     /// Bedrock Edition configuration settings.
+    #[toml(default = Self::default().bedrock)]
     pub bedrock: BedrockConfig,
 }

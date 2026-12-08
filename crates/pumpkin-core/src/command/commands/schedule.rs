@@ -4,6 +4,8 @@ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry
 use pumpkin_util::text::TextComponent;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+use crate::command::argument_types::client_parsed::IdStringArgumentType;
+use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::function::FunctionArgumentType;
 use crate::command::argument_types::time::TimeArgumentType;
 use crate::command::context::command_context::CommandContext;
@@ -188,7 +190,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             )
             .then(
                 literal("clear").then(
-                    argument("function", FunctionArgumentType)
+                    argument("function", IdStringArgumentType)
                         .suggests(ScheduleSuggestionProvider)
                         .executes(ClearExecutor),
                 ),

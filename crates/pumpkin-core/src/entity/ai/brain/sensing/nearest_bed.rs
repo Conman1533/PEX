@@ -1,27 +1,24 @@
-//! Vanilla `NearestBedSensor`.
+use std::cell::{Cell, RefCell};
 
+use pumpkin_data::poi_type::PoiType;
+use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::poi::Occupancy;
 use rand::RngExt;
 use rustc_hash::FxHashMap;
 
 use super::super::BrainTick;
-use super::super::behavior::acquire_poi::find_path_to_pois;
-use super::super::behavior::utils::is_baby;
+use super::super::behavior::job_site::acquire_poi::{SCAN_RANGE, find_path_to_pois};
 use super::super::memory::{MemoryModuleId, types};
 use super::Sensor;
-use crate::world::villager_poi::{self, Occupancy, PoiKind};
+use crate::entity::ai::pathfinder::path::Path;
 
-/// Vanilla `NearestBedSensor.CACHE_TIMEOUT`.
 const CACHE_TIMEOUT: i64 = 40;
-/// Vanilla `NearestBedSensor.BATCH_SIZE`.
-const BATCH_SIZE: usize = 5;
-/// Vanilla `AcquirePoi.SCAN_RANGE`.
-const SCAN_RANGE: i32 = 48;
-
+const BATCH_SIZE: i32 = 5;
 const REQUIRES: [MemoryModuleId; 1] = [types::NEAREST_BED.id()];
 
 #[derive(Default)]
 pub struct NearestBedSensor {
-    batch_cache: FxHashMap<pumpkin_util::math::position::BlockPos, i64>,
+    batch_cache: FxHashMap<i64, i64>,
     last_update: i64,
 }
 
@@ -31,41 +28,54 @@ impl Sensor for NearestBedSensor {
     }
 
     fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
-        if !is_baby(tick.mob) {
+        if !tick.mob.get_mob_entity().living_entity.is_baby() {
             return;
         }
+        let tried_count = Cell::new(0);
         self.last_update = tick.time + i64::from(tick.mob.get_random().random_range(0..20));
-        let origin = tick.mob.get_entity().block_pos.load();
-        villager_poi::ensure_scanned(tick.world, origin, SCAN_RANGE);
-        let candidates = tick
-            .world
-            .villager_poi
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .find_all_closest_first(
-                origin,
-                SCAN_RANGE,
-                |kind| kind == PoiKind::Home,
-                Occupancy::Any,
-            );
-        let mut tried = 0;
-        let mut batch = Vec::new();
-        for (pos, kind) in candidates {
-            if self.batch_cache.contains_key(&pos) {
-                continue;
+        let last_update = self.last_update;
+        let pois = {
+            let cache = RefCell::new(&mut self.batch_cache);
+            let cache_test = |pos: BlockPos| -> bool {
+                let key = pos.as_long();
+                let mut cache = cache.borrow_mut();
+                if cache.contains_key(&key) {
+                    return false;
+                }
+                tried_count.set(tried_count.get() + 1);
+                if tried_count.get() >= BATCH_SIZE {
+                    return false;
+                }
+                cache.insert(key, last_update + CACHE_TIMEOUT);
+                true
+            };
+            let center = tick.mob.get_entity().block_pos.load();
+            tick.world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .find_all_closest_first_with_type(
+                    &|poi| poi == PoiType::Home,
+                    &cache_test,
+                    center,
+                    SCAN_RANGE,
+                    Occupancy::Any,
+                )
+        };
+        let path = find_path_to_pois(tick.mob, &pois).filter(Path::can_reach);
+        if let Some(path) = path {
+            let target = path.get_target();
+            let has_type = tick
+                .world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_type(&target)
+                .is_some();
+            if has_type {
+                tick.state.set(types::NEAREST_BED, target);
             }
-            tried += 1;
-            if tried >= BATCH_SIZE {
-                break;
-            }
-            self.batch_cache
-                .insert(pos, self.last_update + CACHE_TIMEOUT);
-            batch.push((pos, kind));
-        }
-        if let Some(target) = find_path_to_pois(tick, &batch) {
-            tick.state.set(types::NEAREST_BED, target);
-        } else if tried < BATCH_SIZE {
-            let last_update = self.last_update;
+        } else if tried_count.get() < BATCH_SIZE {
             self.batch_cache.retain(|_, expiry| *expiry >= last_update);
         }
     }

@@ -83,12 +83,7 @@ pub trait WorldPortalExt: Send + Sync {
         chunk_z: i32,
     );
 
-    fn spawn_structure_entities(&self, _entities: Vec<NbtCompound>) {}
-
-    /// Called on the chunk scheduler thread right before a full chunk is unloaded and handed to
-    /// the save queue. State kept outside the chunk while it is loaded (block entities) has to be
-    /// written back into `chunk` here, or it is lost: the chunk is no longer reachable afterwards.
-    fn before_chunk_unload(&self, _chunk: &ChunkData) {}
+    fn spawn_structure_entities(&self, _entities: Vec<(NbtCompound, &'static Biome)>) {}
 }
 
 pub trait BlockAccessor: Send + Sync {

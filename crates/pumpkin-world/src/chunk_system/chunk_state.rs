@@ -290,7 +290,8 @@ impl Chunk {
                 change_count: std::sync::atomic::AtomicU64::new(0),
                 inhabited_time: AtomicU64::new(0),
                 custom_data: Mutex::new(NbtCompound::new()),
-                passthrough: NbtCompound::new(),
+                preserved_tags: Mutex::new(NbtCompound::new()),
+                structure_spawn_bounds: std::sync::OnceLock::new(),
             })),
         ) {
             Self::Proto(proto) => proto,
@@ -341,6 +342,36 @@ impl Chunk {
             }
         }
 
+        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
+            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+                proto_chunk.x,
+                proto_chunk.z,
+                proto_chunk
+                    .structure_starts
+                    .iter()
+                    .map(|(k, inst)| {
+                        let col = match inst {
+                            crate::generation::structure::structures::StructureInstance::Start(
+                                pos,
+                            ) => pos.collector.as_ref(),
+                            crate::generation::structure::structures::StructureInstance::Reference(
+                                col,
+                            ) => col.as_ref(),
+                        };
+                        (*k, col)
+                    })
+                    .chain(
+                        proto_chunk
+                            .structure_references
+                            .iter()
+                            .map(|(k, col)| (*k, col.as_ref())),
+                    ),
+            );
+            std::sync::OnceLock::from(bounds)
+        } else {
+            std::sync::OnceLock::new()
+        };
+
         let chunk = ChunkData {
             light_engine: Mutex::new(light_data),
             light_populated: AtomicBool::new(is_lit),
@@ -357,7 +388,8 @@ impl Chunk {
             change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: AtomicU64::new(0),
             custom_data: Mutex::new(NbtCompound::new()),
-            passthrough: proto_chunk.passthrough,
+            preserved_tags: Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds,
         };
 
         *self = Self::Level(Arc::new(chunk));

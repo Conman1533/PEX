@@ -3,19 +3,22 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
+use crate::entity::ai::behavior::hunting::{self, Hunt};
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::attributes::Modifier;
 use crate::entity::attributes::ModifierOperation;
-use crate::world::{World, game_event::GameEventContext, loot::LootContextParameters};
-use pumpkin_data::{Block, BlockState, BlockStateId, attributes::Attributes};
+use crate::entity::mob::spawn::SpawnRuleLevel;
+use pumpkin_data::{BlockStateId, attributes::Attributes};
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::{
     Enchantment,
     damage::DamageType,
     data_component_impl::EquipmentSlot,
-    entity::{EntityStatus, EntityType},
+    enchantment_provider::EnchantmentProvider,
+    entity::EntityType,
+    game_event::GameEvent,
     item::Item,
-    item_stack::ItemStack,
     sound::{Sound, SoundCategory},
     tag,
     tag::Taggable,
@@ -24,18 +27,18 @@ use pumpkin_data::{
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+use pumpkin_world::block::BlockStateCodec;
 use rand::RngExt;
 
 use crate::entity::{
     Entity, EntityBase,
     ai::{
         goal::{
-            active_target::ActiveTargetGoal, chase_player::ChasePlayerGoal,
-            look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
-            melee_attack::MeleeAttackGoal, pick_up_block::PickUpBlockGoal,
-            place_block::PlaceBlockGoal, reset_universal_anger::ResetUniversalAngerGoal,
-            revenge::RevengeGoal, swim::SwimGoal,
+            chase_player::ChasePlayerGoal, look_around::RandomLookAroundGoal,
+            look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal,
+            pick_up_block::PickUpBlockGoal, place_block::PlaceBlockGoal,
+            reset_universal_anger::ResetUniversalAngerGoal, revenge::RevengeGoal, swim::SwimGoal,
             teleport_towards_player::TeleportTowardsPlayerGoal, wander_around::WanderAroundGoal,
         },
         pathfinder::node::PathType,
@@ -45,19 +48,36 @@ use crate::entity::{
         neutral::{NeutralData, NeutralMob},
     },
     player::Player,
+    projectile::{
+        lingering_potion::LingeringPotionEntity,
+        splash_potion::{SplashPotionEntity, hurts_water_sensitive_entities},
+    },
 };
+use crate::world::World;
+use crate::world::game_event::GameEventContext;
 
 const SPEED_BOOST: f64 = 0.15;
 const ENDERMAN_SPEED_BOOST_ID: &str = "minecraft:attacking";
 
-pub const ENDERMAN_EYE_HEIGHT: f64 = 2.55;
-pub const ENDERMAN_BODY_Y_OFFSET: f64 = 1.45;
-pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
+pub const MAX_TELEPORT_RADIUS: i32 = 32;
+pub const MAX_TELEPORT_DIAMETER: i32 = 64;
+const MIN_DEAGGRESSION_TIME: i32 = 600;
+const TELEPORT_ATTEMPTS: usize = 64;
+/// Largest per-axis offset level event 2018 can carry.
+const MAX_PACKED_OFFSET: i32 = 127;
+const STARE_CONE_SIZE: f64 = 0.025;
+const LINE_OF_SIGHT_RANGE: f64 = 128.0;
 
 fn is_projectile_damage(dt: DamageType) -> bool {
     let (names, _) = pumpkin_data::tag::DamageType::MINECRAFT_IS_PROJECTILE;
     names.contains(&dt.message_id)
 }
+
+const ENDERMAN_HUNTS: &[Hunt] = &[Hunt::new(
+    3,
+    TargetMatch::Type(&EntityType::ENDERMITE),
+    true,
+)];
 
 pub struct EndermanEntity {
     pub mob_entity: MobEntity,
@@ -67,7 +87,6 @@ pub struct EndermanEntity {
     creepy: AtomicBool,
     provoked: AtomicBool,
     speed_boosted: AtomicBool,
-    /// Vanilla `targetChangeTime`: the tick the current target was set, 0 without one.
     target_change_time: AtomicI32,
 }
 
@@ -102,42 +121,42 @@ impl EndermanEntity {
             let target_selector = &mob_arc.mob_entity.target_selector;
 
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
-            goal_selector.add_goal(1, Box::new(ChasePlayerGoal::new(&mob_arc)));
+            goal_selector.add_goal(1, Box::new(ChasePlayerGoal::new(Arc::downgrade(&mob_arc))));
             goal_selector.add_goal(2, Box::new(MeleeAttackGoal::new(1.0, false)));
-            goal_selector.add_goal(7, Box::new(WanderAroundGoal::new(1.0)));
+            goal_selector.add_goal(
+                7,
+                Box::new(WanderAroundGoal::water_avoiding_with_probability(1.0, 0.0)),
+            );
             goal_selector.add_goal(
                 8,
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
             );
             goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
-            goal_selector.add_goal(10, Box::new(PlaceBlockGoal::new(&mob_arc)));
-            goal_selector.add_goal(11, Box::new(PickUpBlockGoal::new(&mob_arc)));
+            goal_selector.add_goal(10, Box::new(PlaceBlockGoal::new(Arc::downgrade(&mob_arc))));
+            goal_selector.add_goal(11, Box::new(PickUpBlockGoal::new(Arc::downgrade(&mob_arc))));
 
             target_selector.add_goal(1, Box::new(TeleportTowardsPlayerGoal::new(&mob_arc)));
             target_selector.add_goal(2, Box::new(RevengeGoal::new(true)));
-            target_selector.add_goal(
-                3,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::ENDERMITE, true),
-            );
+            hunting::apply(target_selector, &mob_arc.mob_entity, ENDERMAN_HUNTS);
             target_selector.add_goal(4, ResetUniversalAngerGoal::new(false));
         };
 
         mob_arc
     }
 
-    /// Vanilla `Enderman.teleport()`.
+    /// Picks a random spot within [`MAX_TELEPORT_RADIUS`] blocks and tries to teleport there.
     pub fn teleport_randomly(&self) -> bool {
-        let entity = &self.mob_entity.living_entity.entity;
-        if !entity.is_alive() {
+        if !self.mob_entity.living_entity.is_alive() {
             return false;
         }
-        let pos = entity.pos.load();
+        let pos = self.mob_entity.living_entity.entity.pos.load();
+        let diameter = f64::from(MAX_TELEPORT_DIAMETER);
         let (x, y, z) = {
             let mut rng = self.get_random();
             (
-                pos.x + (rng.random_range(0.0..1.0) - 0.5) * 64.0,
-                pos.y + (rng.random_range(0i32..64) - 32) as f64,
-                pos.z + (rng.random_range(0.0..1.0) - 0.5) * 64.0,
+                pos.x + (rng.random::<f64>() - 0.5) * diameter,
+                pos.y + f64::from(rng.random_range(0..MAX_TELEPORT_DIAMETER) - MAX_TELEPORT_RADIUS),
+                pos.z + (rng.random::<f64>() - 0.5) * diameter,
             )
         };
 
@@ -147,26 +166,24 @@ impl EndermanEntity {
     pub fn teleport_towards(&self, target: &dyn EntityBase) -> bool {
         let entity = &self.mob_entity.living_entity.entity;
         let pos = entity.pos.load();
-        let target_pos = target.get_entity().pos.load();
+        let target_entity = target.get_entity();
+        let target_pos = target_entity.pos.load();
 
         let dx = pos.x - target_pos.x;
-        let dy = (pos.y + ENDERMAN_BODY_Y_OFFSET) - target.get_entity().get_eye_y();
+        let dy = entity.get_y(0.5) - target_entity.get_eye_y();
         let dz = pos.z - target_pos.z;
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-
-        if dist < 1e-6 {
-            return false;
-        }
-
-        let nx = dx / dist;
-        let ny = dy / dist;
-        let nz = dz / dist;
+        let (nx, ny, nz) = if dist < f64::from(1.0E-5f32) {
+            (0.0, 0.0, 0.0)
+        } else {
+            (dx / dist, dy / dist, dz / dist)
+        };
         let (x, y, z) = {
             let mut rng = self.get_random();
             (
-                pos.x + (rng.random_range(0.0..1.0) - 0.5) * 8.0 - nx * 16.0,
-                pos.y + (rng.random_range(0i32..16) - 8) as f64 - ny * 16.0,
-                pos.z + (rng.random_range(0.0..1.0) - 0.5) * 8.0 - nz * 16.0,
+                pos.x + (rng.random::<f64>() - 0.5) * 8.0 - nx * 16.0,
+                pos.y + f64::from(rng.random_range(0..16) - 8) - ny * 16.0,
+                pos.z + (rng.random::<f64>() - 0.5) * 8.0 - nz * 16.0,
             )
         };
 
@@ -179,136 +196,74 @@ impl EndermanEntity {
             return false;
         }
         let entity = &self.mob_entity.living_entity.entity;
+        if entity.has_vehicle() {
+            return false;
+        }
         let origin = entity.pos.load();
+        let origin_block_pos = entity.block_pos.load();
         let world = entity.world.load();
 
-        let Some(new_pos) = self.find_teleport_spot(&world, x, y, z) else {
+        if !self.mob_entity.living_entity.random_teleport(
+            self,
+            Vector3::new(x, y, z),
+            true,
+            |block| block.has_tag(&tag::Block::MINECRAFT_ENDERMAN_DOES_NOT_TELEPORT_TO),
+        ) {
             return false;
-        };
-
-        if let Some(server) = world.server.upgrade() {
-            let mut event =
-                crate::plugin::api::events::entity::entity_teleport::EntityTeleportEvent::new(
-                    entity.entity_id,
-                    origin,
-                    new_pos,
-                );
-            server.plugin_manager.fire_blocking(&server, &mut event);
-            if event.cancelled {
-                return false;
-            }
         }
+        let new_pos = entity.pos.load();
+        self.play_teleport_effects(&world, origin, origin_block_pos, new_pos);
+        true
+    }
 
-        entity.teleport(new_pos, None, None, &world);
-        // Entity event 46: the client draws the portal particles at both ends.
-        world.send_entity_status(entity, EntityStatus::Teleport, ActorEventID::None);
-        self.mob_entity.steered().navigator().stop();
-
+    fn play_teleport_effects(
+        &self,
+        world: &World,
+        origin: Vector3<f64>,
+        origin_block_pos: BlockPos,
+        new_pos: Vector3<f64>,
+    ) {
+        let entity = &self.mob_entity.living_entity.entity;
         world.emit_game_event_with_context(
-            "teleport",
+            GameEvent::Teleport.name(),
             origin,
             &GameEventContext {
                 source_entity: Some(self),
             },
         );
         if !entity.is_silent() {
-            let old_block = BlockPos::floored_v(origin);
-            let new_block = entity.block_pos.load();
-            let clamped = BlockPos::new(
-                old_block.0.x + (new_block.0.x - old_block.0.x).clamp(-127, 127),
-                old_block.0.y + (new_block.0.y - old_block.0.y).clamp(-127, 127),
-                old_block.0.z + (new_block.0.z - old_block.0.z).clamp(-127, 127),
+            let destination_block_pos = entity.block_pos.load();
+            let packed_difference = |from: i32, to: i32| {
+                ((to - from).clamp(-MAX_PACKED_OFFSET, MAX_PACKED_OFFSET) + MAX_PACKED_OFFSET)
+                    & 0xFF
+            };
+            world.sync_world_event(
+                WorldEvent::ParticlesEndermanTeleport,
+                origin_block_pos,
+                packed_difference(origin_block_pos.0.x, destination_block_pos.0.x) << 16
+                    | packed_difference(origin_block_pos.0.y, destination_block_pos.0.y) << 8
+                    | packed_difference(origin_block_pos.0.z, destination_block_pos.0.z),
             );
-            let packed = old_block.pack_difference_in_position(&clamped, 127, 127, 127);
-            world.sync_world_event(WorldEvent::ParticlesEndermanTeleport, old_block, packed);
             for pos in &[origin, new_pos] {
                 world.play_sound(Sound::EntityEndermanTeleport, SoundCategory::Hostile, pos);
             }
         }
-
-        true
     }
 
-    /// Vanilla `LivingEntity.randomTeleport`: clamp into the border, walk down to the first block
-    /// entities can teleport onto, then check that block, the space and the block below.
-    fn find_teleport_spot(&self, world: &World, x: f64, y: f64, z: f64) -> Option<Vector3<f64>> {
-        let (x, z) = {
-            let border = world
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let half = border.new_diameter / 2.0;
-            (
-                x.clamp(
-                    border.center_x - half,
-                    (border.center_x + half - 1.0e-5).max(border.center_x - half),
-                ),
-                z.clamp(
-                    border.center_z - half,
-                    (border.center_z + half - 1.0e-5).max(border.center_z - half),
-                ),
-            )
-        };
-        let min_y = world.dimension.min_y;
-        let max_y = min_y + world.dimension.height - 1;
-        let mut pos = BlockPos::floored(x, y, z);
-        // Vanilla `hasChunkAt` only looks at the column.
-        let column = BlockPos::new(pos.0.x, pos.0.y.clamp(min_y, max_y), pos.0.z);
-        world.get_block_state_if_loaded(&column)?;
-
-        let mut y = y;
-        while pos.0.y > min_y {
-            pos = pos.down();
-            let state = if pos.0.y > max_y {
-                BlockState::from_id(Block::AIR.default_state.id)
-            } else {
-                world.get_block_state_if_loaded(&pos)?
-            };
-            let block = Block::from_state_id(state.id);
-            if block.has_tag(&tag::Block::MINECRAFT_ENTITIES_CAN_TELEPORT_TO) {
-                return self
-                    .can_teleport_onto(world, block, x, y, z)
-                    .then(|| Vector3::new(x, y, z));
-            }
-            y -= 1.0;
-        }
-        None
-    }
-
-    /// Vanilla `checkPositionAndTeleport` with the enderman's avoidance tag and
-    /// `canRandomlyTeleportTo` (no water right below).
-    fn can_teleport_onto(&self, world: &World, ground: &Block, x: f64, y: f64, z: f64) -> bool {
-        let avoid = &tag::Block::MINECRAFT_ENDERMAN_DOES_NOT_TELEPORT_TO;
-        if ground.has_tag(avoid) {
-            return false;
-        }
-        let entity = &self.mob_entity.living_entity.entity;
-        let bb = BoundingBox::new_from_pos(x, y, z, &entity.entity_dimension.load());
-        if !world.is_space_empty(bb) || world.contains_any_liquid(bb) {
-            return false;
-        }
-        if BlockPos::iterate(bb.min_block_pos(), bb.max_block_pos())
-            .any(|pos| world.get_block(&pos).has_tag(avoid))
-        {
-            return false;
-        }
-        !world
-            .get_fluid(&BlockPos::floored(x, y, z).down())
-            .has_tag(&tag::Fluid::MINECRAFT_WATER)
-    }
-
-    /// Vanilla `repeatedlyTryToTeleport`.
     fn repeatedly_try_to_teleport(&self) {
-        if self.is_passenger() {
-            return;
-        }
-        for _ in 0..64 {
-            if self.teleport_randomly() {
-                return;
+        if !self.mob_entity.living_entity.entity.has_vehicle() {
+            for _ in 0..TELEPORT_ATTEMPTS {
+                if self.teleport_randomly() {
+                    return;
+                }
             }
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches Mob::apply_mob_target signature"
+    )]
     pub fn set_target(&self, target: Option<Arc<dyn EntityBase>>) {
         let is_some = target.is_some();
         let mut mob_target = self
@@ -316,7 +271,26 @@ impl EndermanEntity {
             .target
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *mob_target = target;
+        let target_id = target.as_ref().map(|target| target.get_entity().entity_id);
+        let current_target_id = mob_target
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|target| target.get_entity().entity_id);
+        // `set_mob_target` refreshes an unchanged target, which must not restart the timer.
+        if current_target_id != target_id {
+            let target_change_time = if is_some {
+                self.mob_entity
+                    .living_entity
+                    .entity
+                    .tick_count
+                    .load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            self.target_change_time
+                .store(target_change_time, Ordering::Relaxed);
+        }
+        *mob_target = target.as_ref().map(Arc::downgrade);
         drop(mob_target);
 
         let entity = &self.mob_entity.living_entity.entity;
@@ -414,54 +388,41 @@ impl EndermanEntity {
 
         // Vanilla `isLookingAtMe(player, 0.025, true, false, getEyeY())`.
         let entity = &self.mob_entity.living_entity.entity;
-        let enderman_pos = entity.pos.load();
-        let enderman_eye_y = entity.get_eye_y();
-
+        let pos = entity.pos.load();
+        let gaze_y = entity.get_eye_y();
         let player_entity = player.get_entity();
         let player_pos = player_entity.pos.load();
         let player_eye_y = player_entity.get_eye_y();
 
-        let pitch = player_entity.pitch.load().to_radians();
-        let yaw = -player_entity.yaw.load().to_radians();
-
-        let cos_pitch = pitch.cos();
-        let look_dir = Vector3::new(
-            (yaw.sin() * cos_pitch) as f64,
-            (-pitch.sin()) as f64,
-            (yaw.cos() * cos_pitch) as f64,
+        let rotation = player_entity.rotation();
+        let look = Vector3::new(
+            f64::from(rotation.x),
+            f64::from(rotation.y),
+            f64::from(rotation.z),
+        )
+        .normalize();
+        let dir = Vector3::new(
+            pos.x - player_pos.x,
+            gaze_y - player_eye_y,
+            pos.z - player_pos.z,
         );
-
-        let dx = enderman_pos.x - player_pos.x;
-        let dy = enderman_eye_y - player_eye_y;
-        let dz = enderman_pos.z - player_pos.z;
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-
-        if distance < 0.1 {
+        let dist = dir.length();
+        let in_stare_cone = look.dot(&dir.normalize()) > 1.0 - STARE_CONE_SIZE / dist;
+        if !in_stare_cone {
             return false;
         }
 
-        let dir_x = dx / distance;
-        let dir_y = dy / distance;
-        let dir_z = dz / distance;
-
-        let dot = look_dir.x * dir_x + look_dir.y * dir_y + look_dir.z * dir_z;
-
-        if dot <= 1.0 - 0.025 / distance {
+        let from = Vector3::new(player_pos.x, player_eye_y, player_pos.z);
+        let to = Vector3::new(pos.x, gaze_y, pos.z);
+        if from.squared_distance_to_vec(&to) > LINE_OF_SIGHT_RANGE * LINE_OF_SIGHT_RANGE {
             return false;
         }
-
-        // Vanilla `hasLineOfSight(enderman, COLLIDER, NONE, eyeY)` from the player's eyes:
-        // glass and other see-through blocks still hide the stare.
-        let enderman_eye_pos = Vector3::new(enderman_pos.x, enderman_eye_y, enderman_pos.z);
-        let player_eye_pos = Vector3::new(player_pos.x, player_eye_y, player_pos.z);
-        if enderman_eye_pos.squared_distance_to_vec(&player_eye_pos) > 128.0 * 128.0 {
-            return false;
-        }
-        let world = entity.world.load();
-        world
+        entity
+            .world
+            .load()
             .clip(&pumpkin_world::clip::ClipContext::new(
-                player_eye_pos,
-                enderman_eye_pos,
+                from,
+                to,
                 pumpkin_world::clip::ClipBlock::Collider,
                 pumpkin_world::clip::ClipFluid::None,
             ))
@@ -476,12 +437,20 @@ impl NeutralMob for EndermanEntity {
 }
 
 impl Mob for EndermanEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(if self.creepy.load(std::sync::atomic::Ordering::Relaxed) {
-            pumpkin_data::sound::Sound::EntityEndermanScream
-        } else {
-            pumpkin_data::sound::Sound::EntityEndermanAmbient
-        })
+    fn get_walk_target_value_in(
+        &self,
+        _pos: &pumpkin_util::math::position::BlockPos,
+        _level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        0.0
+    }
+
+    fn is_sensitive_to_water(&self) -> bool {
+        true
+    }
+
+    fn projectile_receives_side_effects_on_hit(&self, was_hurt: bool) -> bool {
+        was_hurt
     }
 
     fn as_neutral(&self) -> Option<&dyn NeutralMob> {
@@ -490,57 +459,101 @@ impl Mob for EndermanEntity {
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
         if let Some(block_state) = self.carried_block.load() {
-            nbt.put(
+            nbt.put_compound(
                 "carriedBlockState",
-                pumpkin_world::chunk::format::block_state_tag(block_state),
+                BlockStateCodec::state_to_nbt(block_state),
             );
         }
+        self.write_anger_nbt(nbt);
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        if let Some(block_state) = nbt
-            .get("carriedBlockState")
-            .and_then(pumpkin_world::chunk::format::block_state_from_tag)
+        let carried = nbt
+            .get_compound("carriedBlockState")
+            .and_then(BlockStateCodec::state_from_nbt)
+            // Older Pumpkin saves stored the raw state id.
+            .or_else(|| {
+                nbt.get_int("carriedBlockState")
+                    .and_then(|id| u16::try_from(id).ok())
+                    .and_then(BlockStateId::new)
+            });
+        self.set_carried_block(carried.filter(|id| !pumpkin_data::block_properties::is_air(*id)));
+        self.read_anger_nbt(nbt);
+    }
+
+    fn mob_remove_nbt(&self, removed: &[Box<str>]) {
+        if removed
+            .iter()
+            .any(|key| key.as_ref() == "carriedBlockState")
         {
-            self.set_carried_block(BlockStateId::new(block_state.as_u16()));
+            self.set_carried_block(None);
         }
     }
 
-    fn get_mob_entity(&self) -> &MobEntity {
-        &self.mob_entity
-    }
-
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
-    fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {
-        self.is_creepy()
-            .then(|| crate::entity::mob::MobMetadata::new().screaming(true))
-    }
-
-    fn set_mob_target(&self, target: Option<Arc<dyn EntityBase>>) {
-        self.set_target(self.as_valid_target(target));
-    }
-
-    /// Vanilla `requiresCustomPersistence`: an enderman holding a block never despawns.
     fn requires_custom_persistence(&self) -> bool {
-        self.carried_block.load().is_some()
+        self.get_carried_block().is_some()
     }
 
-    /// Vanilla `Enderman.customServerAiStep`: in daylight, ten seconds after its last target
-    /// change, an enderman under open sky may drop its target and teleport away.
+    fn on_die(&self, _source: Option<&dyn EntityBase>) {
+        let Some(block_state_id) = self.get_carried_block() else {
+            return;
+        };
+        let entity = &self.mob_entity.living_entity.entity;
+        let world = entity.world.load();
+        if !world.level_info.load().game_rules.mob_drops {
+            return;
+        }
+
+        let (block, state) = pumpkin_data::BlockState::from_id_with_block(block_state_id);
+        let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
+            return;
+        };
+        let mut tool = pumpkin_data::item_stack::ItemStack::new(1, &Item::DIAMOND_AXE);
+        EnchantmentProvider::ENDERMAN_LOOT_DROP.apply_to_stack(&mut tool, 0.0);
+        let params = crate::world::loot::LootContextParameters {
+            world: Some(&world),
+            block_state: Some(state),
+            this_entity: Some(self),
+            position: Some(entity.pos.load()),
+            world_time: world.level_info.load().day_time as u64,
+            tool: Some(tool),
+            ..Default::default()
+        };
+        for stack in crate::world::loot::generate_loot_from_handle(
+            &loot_table,
+            self.get_random().random(),
+            &params,
+        ) {
+            entity.spawn_at_location(stack);
+        }
+    }
+
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        Some(if self.is_creepy() {
+            Sound::EntityEndermanScream
+        } else {
+            Sound::EntityEndermanAmbient
+        })
+    }
+
+    fn mob_ai_step(&self) {
+        self.mob_entity
+            .living_entity
+            .jumping
+            .store(false, Ordering::Relaxed);
+    }
+
     fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
         let entity = &self.mob_entity.living_entity.entity;
         let world = entity.world.load();
         if !world.is_bright_outside()
             || entity.tick_count.load(Ordering::Relaxed)
-                < self.target_change_time.load(Ordering::Relaxed) + 600
+                < self.target_change_time.load(Ordering::Relaxed) + MIN_DEAGGRESSION_TIME
         {
             return;
         }
         let brightness =
-            world.get_light_level_dependent_magic_value(&BlockPos::floored_v(entity.get_eye_pos()));
+            world.get_light_level_dependent_magic_value(&entity.get_eye_pos().to_block_pos());
         if brightness > 0.5
             && world.can_see_sky(&entity.block_pos.load())
             && self.get_random().random::<f32>() * 30.0 < (brightness - 0.4) * 2.0
@@ -550,37 +563,71 @@ impl Mob for EndermanEntity {
         }
     }
 
-    // TODO: angerable system, ambient sound override
-    fn mob_tick(&self, caller: &dyn EntityBase) {
-        let entity = &self.mob_entity.living_entity.entity;
-        if !entity.is_alive() {
-            return;
-        }
-
-        let world = entity.world.load();
-        let raining_at_feet = world.is_raining_at(&entity.block_pos.load());
-        let raining_at_head = world.is_raining_at(&entity.bounding_box.load().max_block_pos());
-        if entity.touching_water.load(Ordering::SeqCst) || raining_at_feet || raining_at_head {
-            caller.damage(caller, 1.0, DamageType::DROWN);
-        }
+    fn get_mob_entity(&self) -> &MobEntity {
+        &self.mob_entity
     }
 
-    /// Vanilla `Enderman.hurtServer`: projectiles never hurt an enderman that is not riding
-    /// anything, even when all 64 teleport attempts fail.
-    fn pre_damage(&self, damage_type: DamageType, _source: Option<&dyn EntityBase>) -> bool {
-        if is_projectile_damage(damage_type) && !self.is_passenger() {
+    fn can_randomly_teleport_to(&self, x: f64, y: f64, z: f64) -> bool {
+        let below = BlockPos::floored(x, y, z).down();
+        !self
+            .get_entity()
+            .world
+            .load()
+            .get_fluid(&below)
+            .has_tag(&tag::Fluid::MINECRAFT_WATER)
+    }
+
+    fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {
+        self.is_creepy()
+            .then(|| crate::entity::mob::MobMetadata::new().screaming(true))
+    }
+
+    fn apply_mob_target(&self, target: Option<Arc<dyn EntityBase>>) {
+        self.set_target(target);
+    }
+
+    fn pre_damage_with_context(
+        &self,
+        damage_type: DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        let entity = &self.mob_entity.living_entity.entity;
+        if entity.is_invulnerable_to(&damage_type, cause) {
+            return false;
+        }
+        if is_projectile_damage(damage_type) && !entity.has_vehicle() {
+            self.repeatedly_try_to_teleport();
+            return false;
+        }
+        if source.and_then(thrown_potion_hurts_water_sensitive) == Some(false) {
             self.repeatedly_try_to_teleport();
             return false;
         }
         true
     }
 
-    fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {
-        if source.is_some_and(|s| s.get_living_entity().is_some()) {
+    /// Runs after the damage attempt even when it was blocked.
+    fn post_damage_with_context(
+        &self,
+        _damage_type: DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) {
+        if source
+            .and_then(thrown_potion_hurts_water_sensitive)
+            .is_some()
+        {
+            self.repeatedly_try_to_teleport();
             return;
         }
-        let should_teleport = self.get_random().random_range(0..10) != 0;
-        if should_teleport {
+        if cause
+            .or(source)
+            .is_some_and(|entity| entity.get_living_entity().is_some())
+        {
+            return;
+        }
+        if self.get_random().random_range(0..10) != 0 {
             self.teleport_randomly();
         }
     }
@@ -615,4 +662,17 @@ impl Mob for EndermanEntity {
             entity.spawn_at_location(stack);
         }
     }
+}
+
+/// `None` unless `entity` is a thrown splash or lingering potion.
+fn thrown_potion_hurts_water_sensitive(entity: &dyn EntityBase) -> Option<bool> {
+    let any = entity.cast_any();
+    let stack = match any.downcast_ref::<SplashPotionEntity>() {
+        Some(potion) => &potion.item_stack,
+        None => &any.downcast_ref::<LingeringPotionEntity>()?.item_stack,
+    };
+    let stack = stack
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(hurts_water_sensitive_entities(&stack))
 }

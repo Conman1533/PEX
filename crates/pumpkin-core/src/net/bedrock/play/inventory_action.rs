@@ -44,11 +44,12 @@ impl BedrockClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for legacy_slot in &packet.legacy_set_item_slots {
-                let mapped_window_id = match legacy_slot.container_id {
-                    28 | 29 => 0,    // HotBar or Inventory
-                    6 | 120 => 120,  // Armor
-                    34 | 119 => 119, // Offhand
-                    other => other as i32,
+                // Legacy slots may name the container instead of its id
+                let mapped_window_id = match i32::from(legacy_slot.container_id) {
+                    28 | 29 => WINDOW_ID_INVENTORY, // HotBar or Inventory
+                    6 | WINDOW_ID_ARMOUR => WINDOW_ID_ARMOUR,
+                    34 | WINDOW_ID_OFF_HAND => WINDOW_ID_OFF_HAND,
+                    other => other,
                 };
                 for &slot_id in &legacy_slot.slots {
                     if let Some(screen_slot) =
@@ -58,7 +59,7 @@ impl BedrockClient {
                             .get_slot(screen_slot)
                             .get_cloned_stack();
                         if !current_stack.is_empty() {
-                            player.drop_item(current_stack.clone());
+                            player.drop_item(current_stack);
 
                             player_screen_handler
                                 .get_slot(screen_slot)
@@ -121,24 +122,7 @@ impl BedrockClient {
                         .are_equal(&item_stack);
 
                     if !is_armor_equipped {
-                        if (5..9).contains(&screen_slot) {
-                            player.enqueue_equipment_change(
-                                &match screen_slot {
-                                    5 => EquipmentSlot::HEAD,
-                                    6 => EquipmentSlot::CHEST,
-                                    7 => EquipmentSlot::LEGS,
-                                    8 => EquipmentSlot::FEET,
-                                    _ => unreachable!(),
-                                },
-                                &item_stack,
-                            );
-                        } else if (36..45).contains(&screen_slot) {
-                            let hotbar_slot = screen_slot - 36;
-                            if player.inventory().get_selected_slot() == hotbar_slot as u8 {
-                                let equipment = &[(EquipmentSlot::MAIN_HAND, item_stack.clone())];
-                                player.living_entity.send_equipment_changes(equipment);
-                            }
-                        }
+                        player.sync_screen_slot_equipment(screen_slot, &item_stack);
                     }
 
                     player_screen_handler
@@ -199,7 +183,132 @@ impl BedrockClient {
                 }
 
                 if data.action_type.0 == 0 {
-                    self.use_item_on_block(player, &server, &world, &data, face);
+                    // Click block
+                    let client_stack = descriptor_to_stack(&data.item_in_hand);
+
+                    let mut held_item = player.inventory().held_item();
+                    if !client_stack.is_empty()
+                        && (held_item.is_empty() || held_item.item.id != client_stack.item.id)
+                    {
+                        held_item = client_stack;
+                    }
+
+                    let before_use = held_item.clone();
+                    let result = server.block_registry.use_with_item(
+                        block,
+                        player,
+                        &data.block_position,
+                        &BlockHitResult {
+                            face: &face,
+                            cursor_pos: &data.click_position,
+                        },
+                        &mut held_item,
+                        &EquipmentSlot::MAIN_HAND,
+                        &server,
+                        &world,
+                    );
+
+                    if result.consumes_action() {
+                        if !held_item.are_equal(&before_use) {
+                            if before_use.is_damageable() && held_item.is_empty() {
+                                player.increment_stat(
+                                    pumpkin_data::statistic::StatisticCategory::Broken,
+                                    i32::from(before_use.item.id),
+                                    1,
+                                );
+                                player.world().send_entity_status(
+                                    player.get_entity(),
+                                    crate::entity::equipment_break_status(
+                                        &EquipmentSlot::MAIN_HAND,
+                                    ),
+                                    ActorEventID::None,
+                                );
+                            }
+                            let selected = player.inventory().get_selected_slot() as usize;
+                            player.inventory().set_held_item(held_item.clone());
+                            player.sync_hand_slot(selected, held_item);
+                        }
+                        return;
+                    }
+
+                    if matches!(result, BlockActionResult::PassToDefaultBlockAction) {
+                        let result = server.block_registry.on_use(
+                            block,
+                            player,
+                            &data.block_position,
+                            &BlockHitResult {
+                                face: &face,
+                                cursor_pos: &data.click_position,
+                            },
+                            &server,
+                            &world,
+                        );
+
+                        if result.consumes_action() {
+                            return;
+                        }
+                    }
+
+                    let mut stack = held_item;
+                    if !stack.is_empty() {
+                        let item_id = stack.item.id;
+                        let before = stack.clone();
+                        player.increment_stat(
+                            pumpkin_data::statistic::StatisticCategory::Used,
+                            item_id as i32,
+                            1,
+                        );
+                        let item_result = server.item_registry.use_on_block(
+                            &mut stack,
+                            player,
+                            data.block_position,
+                            face,
+                            data.click_position,
+                            block,
+                            &server,
+                        );
+
+                        if should_try_block_placement(&item_result) {
+                            let item_id = stack.item.id;
+                            if let Some(placed_block) = pumpkin_data::Block::from_item_id(item_id) {
+                                let dummy_use_item_on =
+                                    pumpkin_protocol::java::server::play::SUseItemOn {
+                                        hand: VarInt(0),
+                                        position: data.block_position,
+                                        face: VarInt(i32::from(data.block_face)),
+                                        cursor_pos: data.click_position,
+                                        inside_block: false,
+                                        is_against_world_border: false,
+                                        sequence: VarInt(0),
+                                    };
+
+                                if let Ok(Some(_)) = server.block_registry.place_block(
+                                    player,
+                                    placed_block,
+                                    &server,
+                                    &dummy_use_item_on,
+                                    data.block_position,
+                                    face,
+                                ) && player.gamemode.load() != GameMode::Creative
+                                {
+                                    stack.decrement(1);
+                                }
+                            }
+                        }
+                        if before.is_damageable() && stack.is_empty() {
+                            player.increment_stat(
+                                pumpkin_data::statistic::StatisticCategory::Broken,
+                                item_id as i32,
+                                1,
+                            );
+                            player.world().send_entity_status(
+                                player.get_entity(),
+                                crate::entity::equipment_break_status(&EquipmentSlot::MAIN_HAND),
+                                ActorEventID::None,
+                            );
+                        }
+                        player.inventory().set_held_item(stack);
+                    }
                 } else if data.action_type.0 == 1 {
                     let hand = match data.hand {
                         HandSlot::Mainhand => Hand::Right,
@@ -215,6 +324,111 @@ impl BedrockClient {
                     if !just_used {
                         self.use_item_in_air(player, &server, hand);
                     }
+                    if !held.is_empty() {
+                        player.increment_stat(
+                            pumpkin_data::statistic::StatisticCategory::Used,
+                            held.item.id as i32,
+                            1,
+                        );
+                    }
+
+                    let event = PlayerInteractEvent::new(
+                        player,
+                        InteractAction::RightClickAir,
+                        &pumpkin_data::Block::AIR,
+                        None,
+                    );
+
+                    let stack_for_use = held.clone();
+
+                    {
+                        let mut cooldown_active = false;
+                        if let Some(cooldown) = held.get_use_cooldown() {
+                            let group = cooldown
+                                .cooldown_group
+                                .clone()
+                                .unwrap_or_else(|| held.item.registry_key.to_string());
+                            if player.is_on_cooldown(&group) {
+                                cooldown_active = true;
+                            }
+                        }
+
+                        if !cooldown_active {
+                            // Bedrock can repeat click-air while using an item. Do not
+                            // restart its server-side use timer on these timed inputs.
+                            let already_using =
+                                player.living_entity.item_use_time.load(Ordering::Relaxed) > 0
+                                    && player
+                                        .living_entity
+                                        .item_in_use
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .as_ref()
+                                        .is_some_and(|item| {
+                                            item.are_items_and_components_equal(&held)
+                                        });
+                            if !already_using
+                                && held.get_data_component::<ConsumableImpl>().is_some()
+                            {
+                                if held
+                                    .get_data_component::<FoodImpl>()
+                                    .is_none_or(|food| player.can_eat(food.can_always_eat))
+                                {
+                                    player.living_entity.set_active_hand(
+                                        hand,
+                                        held.clone(),
+                                        held.get_max_use_time(),
+                                    );
+                                } else {
+                                    // Correct predicted eating when the server's food
+                                    // level is already full, even if it has not changed.
+                                    self.correct_rejected_food_use(player);
+                                }
+                            }
+                            if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
+                                let should_change = {
+                                    let inventory = player.inventory();
+                                    let equipment_guard = inventory
+                                        .entity_equipment
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let current_equipped = equipment_guard.get(equippable.slot);
+                                    !current_equipped.are_items_and_components_equal(&held)
+                                };
+                                if should_change {
+                                    player.enqueue_equipment_change(equippable.slot, &held);
+
+                                    let inventory = player.inventory();
+                                    let mut equipment_guard = inventory
+                                        .entity_equipment
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let equip_item = equipment_guard
+                                        .equipment
+                                        .entry(equippable.slot.clone())
+                                        .or_insert_with(|| ItemStack::EMPTY.clone());
+                                    if equip_item.is_empty() {
+                                        *equip_item = held.clone();
+                                        held.decrement_unless_creative(player.gamemode.load(), 1);
+                                    } else {
+                                        let old_held = held.clone();
+                                        held = equip_item.clone();
+                                        *equip_item = old_held;
+                                    }
+                                    drop(equipment_guard);
+                                    player.inventory().set_stack_in_hand(hand, held.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    send_cancellable_blocking! {{
+                        &server;
+                        event;
+                        'after: {
+                            server.item_registry.on_use(&stack_for_use, player, hand);
+                        }
+                    }}
                 }
             }
             TransactionData::UseItemOnEntity(data) => {
@@ -240,18 +454,7 @@ impl BedrockClient {
                 let Some(target) = world.get_entity_by_id(target_runtime_id) else {
                     return;
                 };
-                // Same reach checks as the Java handlers, before the event fires.
-                let in_reach = if action == ActionType::Attack {
-                    player.can_attack_entity(target.get_entity())
-                } else {
-                    player.can_interact_with_entity(target.get_entity())
-                };
-                if !in_reach {
-                    return;
-                }
-                // A Java spectator who clicks an entity looks through its eyes instead; Bedrock
-                // has no camera packet for that, but a spectator still never hits or uses it.
-                if player.gamemode.load() == GameMode::Spectator {
+                if !player.can_interact_with_entity(target.as_ref(), 1.0) {
                     return;
                 }
                 let Some(server) = world.server.upgrade() else {
@@ -265,7 +468,7 @@ impl BedrockClient {
                     None,
                     player.get_entity().is_sneaking(),
                 );
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
                 if event.cancelled {
                     return;
                 }

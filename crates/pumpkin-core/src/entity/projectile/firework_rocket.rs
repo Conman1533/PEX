@@ -1,3 +1,4 @@
+use crate::entity::projectile::owner::ProjectileOwner;
 use crate::{
     entity::{Entity, EntityBase, projectile::ThrownItemEntity},
     server::Server,
@@ -56,10 +57,7 @@ impl FireworkRocketEntity {
         Self {
             entity: ThrownItemEntity {
                 entity,
-                owner_id: None,
-                collides_with_projectiles: false,
-                has_hit: AtomicBool::new(false),
-                left_owner: AtomicBool::new(false),
+                owner: ProjectileOwner::none(),
                 gravity: GRAVITY,
             },
             life: 0.into(),
@@ -68,6 +66,12 @@ impl FireworkRocketEntity {
             attached_to_entity: None,
             shot_at_angle: AtomicBool::new(false),
         }
+    }
+
+    pub fn new_with_owner(entity: Entity, owner: &Entity, stack: ItemStack) -> Self {
+        let mut rocket = Self::new_with_stack(entity, stack);
+        rocket.entity.owner = ProjectileOwner::new(Some(owner));
+        rocket
     }
 
     pub fn new_shot(entity: Entity, shooter: &Entity) -> Self {
@@ -122,7 +126,7 @@ impl FireworkRocketEntity {
                     entity_id: entity.entity_id,
                     cancelled: false,
                 };
-            server.plugin_manager.fire_blocking(&server, &mut event);
+            event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
             }
@@ -131,18 +135,6 @@ impl FireworkRocketEntity {
             entity,
             EntityStatus::FireworksExplode,
             ActorEventID::FireworksExplode,
-        );
-        let owner = self.entity.owner_id.and_then(|id| {
-            world.get_entity_by_id(id).or_else(|| {
-                world
-                    .get_player_by_id(id)
-                    .map(|p| p as std::sync::Arc<dyn EntityBase>)
-            })
-        });
-        world.game_event(
-            pumpkin_data::game_event::GameEvent::Explode,
-            entity.pos.load(),
-            crate::world::vibration::GameEventContext::of(owner, None),
         );
         self.deal_explosion_damage(world);
 
@@ -174,10 +166,7 @@ impl FireworkRocketEntity {
 
         let damage_amount = 5.0 + (explosion_count as f32) * 2.0;
         let entity = self.get_entity();
-        let owner = self
-            .entity
-            .owner_id
-            .and_then(|id| world.get_entity_by_id(id));
+        let owner = self.entity.owner.get(world);
 
         if let Some(attached_id) = self.attached_to_entity
             && let Some(attached) = world.get_entity_by_id(attached_id)
@@ -229,8 +218,12 @@ impl FireworkRocketEntity {
 }
 
 impl EntityBase for FireworkRocketEntity {
-    fn get_owner_id(&self) -> Option<i32> {
-        self.entity.owner_id
+    fn hurt_knockback_direction(&self, hurt: &Entity) -> Option<(f64, f64)> {
+        super::knockback_away_from(self.get_entity(), hurt)
+    }
+
+    fn get_projectile_owner(&self) -> Option<&ProjectileOwner> {
+        Some(&self.entity.owner)
     }
 
     /// Vanilla `FireworkRocketEntity.addAdditionalSaveData`.
@@ -297,8 +290,8 @@ impl EntityBase for FireworkRocketEntity {
         }
     }
 
-    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
-        self.entity.process_tick(caller);
+    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        self.entity.process_tick(caller, server);
 
         let entity = self.get_entity();
         let world = entity.world.load();
@@ -310,7 +303,7 @@ impl EntityBase for FireworkRocketEntity {
 
                 if shooter.is_fall_flying() {
                     let mut boost_cancelled = false;
-                    if let Some(player) = world.get_player_by_id(shooter_id)
+                    if let Some(player) = self.entity.owner.get_player(&world)
                         && let Some(server) = world.server.upgrade()
                     {
                         let mut event = crate::plugin::api::events::player::player_elytra_boost::PlayerElytraBoostEvent {
@@ -318,14 +311,15 @@ impl EntityBase for FireworkRocketEntity {
                             firework_id: entity.entity_id,
                             cancelled: false,
                         };
-                        server.plugin_manager.fire_blocking(&server, &mut event);
+                        event = server.plugin_manager.fire_blocking(&server, event);
                         if event.cancelled {
                             boost_cancelled = true;
                         }
                     }
                     if !boost_cancelled {
                         let rotation = shooter.rotation().to_f64();
-                        let shooter_vel = shooter.velocity.load();
+                        // Boost from the client motion, the server doesn't simulate player flight
+                        let shooter_vel = shooter.known_movement();
 
                         let new_shooter_vel =
                             shooter_vel + (rotation * 0.1 + (rotation * 1.5 - shooter_vel) * 0.5);

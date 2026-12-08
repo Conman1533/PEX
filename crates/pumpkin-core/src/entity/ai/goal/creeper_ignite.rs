@@ -1,3 +1,4 @@
+use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
@@ -10,12 +11,12 @@ use crate::entity::mob::creeper::CreeperEntity;
 pub struct CreeperIgniteGoal {
     goal_control: Controls,
     creeper: Weak<CreeperEntity>,
-    target: Option<Arc<dyn EntityBase>>,
+    target: Option<Weak<dyn EntityBase>>,
 }
 
 impl CreeperIgniteGoal {
     #[must_use]
-    pub fn new(creeper: &Arc<CreeperEntity>) -> Self {
+    pub const fn new(creeper: Weak<CreeperEntity>) -> Self {
         Self {
             goal_control: Controls::MOVE,
             creeper: Arc::downgrade(creeper),
@@ -47,7 +48,11 @@ impl Goal for CreeperIgniteGoal {
 
     fn start(&mut self, mob: &dyn Mob) {
         mob.get_mob_entity().steered().navigator().stop();
-        self.target = mob.get_mob_entity().get_target();
+        self.target = mob
+            .get_mob_entity()
+            .get_target()
+            .as_ref()
+            .map(std::sync::Arc::downgrade);
     }
 
     fn stop(&mut self, _mob: &dyn Mob) {
@@ -58,7 +63,12 @@ impl Goal for CreeperIgniteGoal {
         let Some(creeper) = self.creeper.upgrade() else {
             return;
         };
-        let Some(target) = self.target.as_ref().filter(|t| t.get_entity().is_alive()) else {
+        let Some(target) = self
+            .target
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|t| t.get_entity().is_alive())
+        else {
             creeper.set_fuse_speed(-1);
             return;
         };

@@ -207,6 +207,14 @@ pub fn snbt_colorful_display(tag: &NbtTag, _depth: usize) -> TextComponent {
 
 pub trait DataAccessor: Send + Sync {
     fn set_data(&self, data: &NbtCompound) -> Result<(), CommandSyntaxError>;
+    /// `data` is the full snapshot without the `removed` top-level keys.
+    fn remove_data(
+        &self,
+        data: &NbtCompound,
+        _removed: &[Box<str>],
+    ) -> Result<(), CommandSyntaxError> {
+        self.set_data(data)
+    }
     fn get_data(&self) -> Result<NbtCompound, CommandSyntaxError>;
     fn get_modified_success(&self) -> TextComponent;
     fn get_print_success(&self, data: &NbtTag) -> TextComponent;
@@ -231,6 +239,16 @@ impl DataAccessor for EntityDataAccessor {
         }
         self.entity.read_nbt_non_mut(tag);
         crate::entity::Entity::keep_unmodelled_nbt(self.entity.as_ref(), tag);
+        Ok(())
+    }
+
+    fn remove_data(
+        &self,
+        data: &NbtCompound,
+        removed: &[Box<str>],
+    ) -> Result<(), CommandSyntaxError> {
+        self.set_data(data)?;
+        self.entity.remove_nbt(removed);
         Ok(())
     }
 
@@ -291,15 +309,8 @@ impl DataAccessor for BlockDataAccessor {
     /// Vanilla `BlockDataAccessor.setData` loads the new data into the block entity there, keeping
     /// its id and position. The data is the whole compound, so keys left out are cleared.
     fn set_data(&self, tag: &NbtCompound) -> Result<(), CommandSyntaxError> {
-        let Some(block_entity) = self.world.get_block_entity(&self.pos) else {
-            return Err(ERROR_BLOCK_INVALID.create_without_context());
-        };
-        let mut nbt = tag.clone();
-        nbt.put_string("id", block_entity.resource_location().to_string());
-        nbt.put_int("x", self.pos.0.x);
-        nbt.put_int("y", self.pos.0.y);
-        nbt.put_int("z", self.pos.0.z);
-        if self.world.load_block_entity_from_nbt(&nbt) {
+        if self.world.load_block_entity_nbt(self.pos, tag).is_some() {
+            self.world.flush_block_updates();
             Ok(())
         } else {
             Err(ERROR_BLOCK_INVALID.create_without_context())
@@ -501,20 +512,17 @@ impl TargetKind {
     ) -> Result<Box<dyn DataAccessor>, CommandSyntaxError> {
         match self {
             Self::Entity => {
-                let entity = EntityArgumentType::get_entity(context, &format!("{prefix}_target"))?;
+                let entity = EntityArgumentType::get_entity(context, prefix)?;
                 Ok(Box::new(EntityDataAccessor::new(entity)))
             }
             Self::Block => {
-                let pos =
-                    BlockPosArgumentType::get_block_pos(context, &format!("{prefix}_target"))?;
+                let pos = BlockPosArgumentType::get_loaded_block_pos(context, prefix)?;
                 let world = context.world().clone();
                 let accessor = BlockDataAccessor::new(pos, world)?;
                 Ok(Box::new(accessor))
             }
             Self::Storage => {
-                let id = context.get_argument::<pumpkin_util::identifier::Identifier>(&format!(
-                    "{prefix}_target"
-                ))?;
+                let id = context.get_argument::<pumpkin_util::identifier::Identifier>(prefix)?;
                 let server = context.server().clone();
                 Ok(Box::new(StorageDataAccessor::new(id.to_string(), server)))
             }
@@ -613,16 +621,21 @@ fn execute_merge(context: &CommandContext, target_kind: TargetKind) -> CommandEx
 fn execute_remove(context: &CommandContext, target_kind: TargetKind) -> CommandExecutorResult {
     let accessor = target_kind.access(context, "target")?;
     let path = context.get_argument::<NbtPath>("path")?;
-    let mut data = accessor.get_data()?;
-    let mut root = NbtTag::Compound(data.clone());
+    let old = accessor.get_data()?;
+    let mut root = NbtTag::Compound(old.clone());
     let count = path.remove(&mut root);
     if count == 0 {
         return Err(ERROR_MERGE_UNCHANGED.create_without_context());
     }
-    if let NbtTag::Compound(new_compound) = root {
-        data = new_compound;
-    }
-    accessor.set_data(&data)?;
+    let NbtTag::Compound(data) = root else {
+        return Err(ERROR_MERGE_UNCHANGED.create_without_context());
+    };
+    let removed: Vec<Box<str>> = old
+        .child_tags
+        .into_keys()
+        .filter(|key| !data.has(key))
+        .collect();
+    accessor.remove_data(&data, &removed)?;
     context
         .source
         .send_feedback(accessor.get_modified_success(), true);
@@ -860,7 +873,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     for &(target_kind, name) in &all_target_kinds {
         // data merge <target> <nbt>
         merge_node = merge_node.then(literal(name).then(
-            make_target_arg(target_kind, "target_target").then(
+            make_target_arg(target_kind, "target").then(
                 argument("nbt", NbtCompoundArgumentType).executes(MergeExecutor { target_kind }),
             ),
         ));
@@ -868,7 +881,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         // data get <target> [<path>] [<scale>]
         get_node = get_node.then(
             literal(name).then(
-                make_target_arg(target_kind, "target_target")
+                make_target_arg(target_kind, "target")
                     .executes(GetExecutor {
                         target_kind,
                         has_path: false,
@@ -894,7 +907,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
 
         // data remove <target> <path>
         remove_node = remove_node.then(literal(name).then(
-            make_target_arg(target_kind, "target_target").then(
+            make_target_arg(target_kind, "target").then(
                 argument("path", NbtPathArgumentType).executes(RemoveExecutor { target_kind }),
             ),
         ));
@@ -937,7 +950,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 mod_node = mod_node.then(
                     literal("from").then(
                         literal(source_name).then(
-                            make_target_arg(source_kind, "source_target")
+                            make_target_arg(source_kind, "source")
                                 .executes(ModifyExecutor {
                                     target_kind,
                                     modify_mode: mod_mode,
@@ -960,7 +973,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 mod_node = mod_node.then(
                     literal("string").then(
                         literal(source_name).then(
-                            make_target_arg(source_kind, "source_target")
+                            make_target_arg(source_kind, "source")
                                 .executes(ModifyExecutor {
                                     target_kind,
                                     modify_mode: mod_mode,
@@ -1019,8 +1032,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         }
 
         modify_node = modify_node.then(
-            literal(target_name)
-                .then(make_target_arg(target_kind, "target_target").then(target_path_arg)),
+            literal(target_name).then(make_target_arg(target_kind, "target").then(target_path_arg)),
         );
     }
     data_cmd = data_cmd.then(modify_node);

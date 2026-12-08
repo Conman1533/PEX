@@ -41,14 +41,14 @@ impl BlockBehaviour for SugarCaneBlock {
                 args.world.set_block_state(
                     args.position,
                     props.to_state_id(args.block),
-                    BlockFlags::NOTIFY_LISTENERS,
+                    BlockFlags::NOTIFY_ALL,
                 );
             } else {
                 let props = CactusLikeProperties { age: age + 1 };
                 args.world.set_block_state(
                     args.position,
                     props.to_state_id(args.block),
-                    BlockFlags::NOTIFY_LISTENERS,
+                    BlockFlags::NOTIFY_ALL,
                 );
             }
         }
@@ -78,14 +78,13 @@ fn can_place_at(block_accessor: &dyn BlockAccessor, block_pos: &BlockPos) -> boo
     }
 
     if block_below.has_tag(&tag::Block::MINECRAFT_SUPPORTS_SUGAR_CANE) {
+        let below = block_pos.down();
         for direction in HorizontalFacing::all() {
-            let state_id =
-                block_accessor.get_block_state_id(&block_pos.down().offset(direction.to_offset()));
-            if World::get_fluid_type_from_state_id(state_id)
-                .has_tag(&tag::Fluid::MINECRAFT_SUPPORTS_SUGAR_CANE_ADJACENTLY)
-                || state_id
-                    .to_block()
-                    .has_tag(&tag::Block::MINECRAFT_SUPPORTS_SUGAR_CANE_ADJACENTLY)
+            let neighbor_pos = below.offset(direction.to_offset());
+            let (block, state) = block_accessor.get_block_and_state(&neighbor_pos);
+            let fluid = pumpkin_data::fluid::Fluid::of_block_state(state.id);
+            if fluid.has_tag(&tag::Fluid::MINECRAFT_SUPPORTS_SUGAR_CANE_ADJACENTLY)
+                || block.has_tag(&tag::Block::MINECRAFT_SUPPORTS_SUGAR_CANE_ADJACENTLY)
             {
                 return true;
             }

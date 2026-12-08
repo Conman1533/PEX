@@ -7,13 +7,14 @@ use std::{
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::trace;
 
 use super::discovery::{
     Packet as DiscoveryPacket, decode_packet, encode_discovery_response, encode_message,
 };
 use super::ice_socket::IceSocket;
-use crate::{STOP_INTERRUPT, server::Server};
+use crate::server::Server;
 
 enum Command {
     Register {
@@ -60,12 +61,13 @@ impl IceRouter {
         public: IceSocket,
         server: Weak<Server>,
         server_guid: u64,
+        stop: CancellationToken,
     ) -> Result<Self, Error> {
         let public_addr = public.local_addr()?;
         let internal = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let internal_addr = internal.local_addr()?;
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(public, internal, receiver, server, server_guid));
+        tokio::spawn(run(public, internal, receiver, server, server_guid, stop));
         Ok(Self {
             internal_addr,
             public_addr,
@@ -106,6 +108,7 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     server: Weak<Server>,
     server_guid: u64,
+    stop: CancellationToken,
 ) {
     let advertisement_id: u64 = rand::random();
     let mut routes = HashMap::<SocketAddr, Route>::new();
@@ -116,7 +119,7 @@ async fn run(
 
     loop {
         tokio::select! {
-            () = STOP_INTERRUPT.cancelled() => break,
+            () = stop.cancelled() => break,
             Some(command) = commands.recv() => match command {
                 Command::Register { ufrag, internal, candidates } => {
                     if let Some(old) = routes.insert(internal, Route {

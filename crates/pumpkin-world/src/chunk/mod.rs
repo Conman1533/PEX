@@ -65,6 +65,78 @@ pub enum CompressionError {
     ZstdError(std::io::Error),
 }
 
+/// Cached structure and piece bounding boxes for structures with `spawn_overrides` intersecting a chunk.
+#[derive(Clone, Debug)]
+pub struct ChunkStructureBounds {
+    pub structure: pumpkin_data::structures::StructureKeys,
+    pub bounding_box: pumpkin_util::math::block_box::BlockBox,
+    pub pieces: Box<[pumpkin_util::math::block_box::BlockBox]>,
+}
+
+impl ChunkStructureBounds {
+    #[must_use]
+    pub fn from_collectors<'a>(
+        chunk_x: i32,
+        chunk_z: i32,
+        collectors: impl IntoIterator<
+            Item = (
+                pumpkin_data::structures::StructureKeys,
+                &'a std::sync::Mutex<
+                    crate::generation::structure::structures::StructurePiecesCollector,
+                >,
+            ),
+        >,
+    ) -> Box<[Self]> {
+        let start_x = crate::generation::positions::chunk_pos::start_block_x(chunk_x);
+        let start_z = crate::generation::positions::chunk_pos::start_block_z(chunk_z);
+        let end_x = start_x + 15;
+        let end_z = start_z + 15;
+
+        let mut result: Vec<Self> = Vec::new();
+        for (structure, collector) in collectors {
+            if pumpkin_data::structures::Structure::get(&structure)
+                .spawn_overrides
+                .is_empty()
+            {
+                continue;
+            }
+            let mut guard = collector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.pieces.is_empty() {
+                continue;
+            }
+            let bounding_box = guard.get_adjusted_bounding_box(&structure);
+            if bounding_box.max.x < start_x
+                || bounding_box.min.x > end_x
+                || bounding_box.max.z < start_z
+                || bounding_box.min.z > end_z
+            {
+                continue;
+            }
+            if result.iter().any(|existing| {
+                existing.structure == structure && existing.bounding_box == bounding_box
+            }) {
+                continue;
+            }
+            let pieces: Box<[pumpkin_util::math::block_box::BlockBox]> = guard
+                .pieces
+                .iter()
+                .map(|p| p.bounding_box())
+                .filter(|b| {
+                    b.max.x >= start_x && b.min.x <= end_x && b.max.z >= start_z && b.min.z <= end_z
+                })
+                .collect();
+            result.push(Self {
+                structure,
+                bounding_box,
+                pieces,
+            });
+        }
+        result.into_boxed_slice()
+    }
+}
+
 // Clone here cause we want to clone a snapshot of the chunk so we don't block writing for too long
 pub struct ChunkData {
     pub section: ChunkSections,
@@ -85,57 +157,12 @@ pub struct ChunkData {
     pub change_count: AtomicU64,
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
-    /// Top-level keys of the saved chunk that PEX doesn't model (`structures`, `PostProcessing`,
-    /// `blending_data`, `UpgradeData`, `LastUpdate`, a proto-chunk's `entities`, ...), written
-    /// back unchanged (D7-1).
-    pub passthrough: NbtCompound,
-}
-
-impl ChunkData {
-    /// Call after the edit, so an encoder that read the old count encodes again.
-    pub fn mark_changed(&self) {
-        self.change_count
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Read before encoding: a later edit makes the encoded copy stale.
-    #[must_use]
-    pub fn change_count(&self) -> u64 {
-        self.change_count.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Positions of every block whose state has a block entity type. Sections whose palette has
-    /// no such state are skipped.
-    #[must_use]
-    pub fn block_entity_block_positions(&self) -> Vec<BlockPos> {
-        let has_block_entity = |id: BlockStateId| id.to_state().block_entity_type != u16::MAX;
-        let sections = self
-            .section
-            .block_sections
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut positions = Vec::new();
-        for (index, section) in sections.iter().enumerate() {
-            if !section.palette_contains(has_block_entity) {
-                continue;
-            }
-            let base_y = self.section.min_y + index as i32 * 16;
-            for y in 0..16 {
-                for z in 0..16 {
-                    for x in 0..16 {
-                        if has_block_entity(section.get(x, y, z)) {
-                            positions.push(BlockPos::new(
-                                (self.x << 4) + x as i32,
-                                base_y + y as i32,
-                                (self.z << 4) + z as i32,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        positions
-    }
+    /// Root tags this server does not model, kept verbatim so a save does not
+    /// strip them. A vanilla chunk carries `structures`, `PostProcessing`,
+    /// `carving_mask` and others; writing the chunk back without them loses
+    /// map data that nothing here can regenerate.
+    pub preserved_tags: std::sync::Mutex<NbtCompound>,
+    pub structure_spawn_bounds: std::sync::OnceLock<Box<[ChunkStructureBounds]>>,
 }
 
 pub struct ChunkEntityData {
@@ -144,8 +171,8 @@ pub struct ChunkEntityData {
     /// Chunk Z
     pub z: i32,
     pub data: std::sync::Mutex<Vec<NbtCompound>>,
-    /// Set once the serialized entities have been consumed and spawned. From then on the
-    /// live entity list is the source of truth and `data` is rebuilt from it on every save.
+    /// Whether the live entity list is authoritative. Activation consumes `data`, and
+    /// unloading restores the saved records and clears this flag.
     pub live: AtomicBool,
 
     pub dirty: AtomicBool,
@@ -709,7 +736,8 @@ impl ChunkData {
             change_count: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
-            passthrough: NbtCompound::new(),
+            preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         }
     }
 
@@ -897,7 +925,7 @@ impl ChunkData {
             ChunkHeightmapType::MotionBlocking,
             ChunkHeightmapType::MotionBlockingNoLeaves,
         ] {
-            heightmap.update(hm_type, x, z, y, block_state, min_y, |y_at| {
+            heightmap.update(hm_type, x, y, z, block_state, min_y, |y_at| {
                 let id = self
                     .section
                     .get_block_absolute_y(relative_x, y_at, relative_z)
@@ -1111,6 +1139,33 @@ mod tests {
             let cache = cache.as_ref().unwrap();
             assert!(cache[0].random_ticking_fluid_count > 0);
             assert!(cache[0].is_randomly_ticking());
+        }
+    }
+
+    #[test]
+    fn placed_blocks_update_only_their_heightmap_column() {
+        use super::{ChunkData, ChunkHeightmapType};
+
+        let chunk = ChunkData::empty(0, 0);
+        let min_y = chunk.section.min_y;
+        let heightmap_types = [
+            ChunkHeightmapType::WorldSurface,
+            ChunkHeightmapType::MotionBlocking,
+            ChunkHeightmapType::MotionBlockingNoLeaves,
+        ];
+
+        for (block, y, expected_height) in [
+            (&Block::STONE, 64, 64),
+            (&Block::STONE, 200, 200),
+            (&Block::AIR, 200, 64),
+            (&Block::AIR, 64, min_y - 1),
+        ] {
+            chunk.set_block_absolute_y(3, y, 7, block.default_state.id);
+            let heightmap = chunk.heightmap.lock().unwrap();
+            for kind in heightmap_types {
+                assert_eq!(heightmap.get(kind, 3, 7, min_y), expected_height);
+                assert_eq!(heightmap.get(kind, 3, y & 15, min_y), min_y - 1);
+            }
         }
     }
 

@@ -1,64 +1,67 @@
 use std::sync::Arc;
 
-use pumpkin_util::math::{boundingbox::BoundingBox, vector2::Vector2};
+use pumpkin_data::entity::EntityType;
+use pumpkin_util::math::boundingbox::BoundingBox;
+use rand::RngExt;
 
 use crate::entity::{EntityBase, player::Player};
 
-/// One player's touch state, taken once per tick after players move.
-pub(super) struct PlayerTouch<'a> {
-    player: &'a Arc<Player>,
-    area: BoundingBox,
-    chunk: Vector2<i32>,
-}
+use super::World;
 
-impl<'a> PlayerTouch<'a> {
-    /// `None` for dead or spectating players
-    pub(super) fn new(player: &'a Arc<Player>) -> Option<Self> {
-        if player.living_entity.health.load() <= 0.0 || player.is_spectator() {
-            return None;
-        }
-        let entity = player.get_entity();
-        let hitbox = entity.bounding_box.load();
-        // Vanilla `Player.aiStep` pickup volume. Push uses stored hitboxes elsewhere.
-        let area = match entity.get_vehicle() {
-            Some(vehicle) if !vehicle.get_entity().is_removed() => hitbox
-                .minmax(&vehicle.get_entity().bounding_box.load())
-                .expand(1.0, 0.0, 1.0),
-            _ => hitbox.expand(1.0, 0.5, 1.0),
-        };
-        Some(Self {
-            player,
-            area,
-            chunk: entity.chunk_pos.load(),
-        })
-    }
-
-    fn touches(&self, entity_bb: &BoundingBox, chunk: Vector2<i32>) -> bool {
-        (self.chunk.x - chunk.x).abs() <= 1
-            && (self.chunk.y - chunk.y).abs() <= 1
-            && self.area.intersects(entity_bb)
+/// Player box, joined with a live vehicle's box; `true` when mounted.
+pub(super) fn pickup_body(player: &Player) -> (BoundingBox, bool) {
+    let entity = player.get_entity();
+    let hitbox = entity.bounding_box.load();
+    match entity.get_vehicle() {
+        Some(vehicle) if !vehicle.get_entity().is_removed() => (
+            hitbox.minmax(&vehicle.get_entity().bounding_box.load()),
+            true,
+        ),
+        _ => (hitbox, false),
     }
 }
 
-/// Vanilla `Entity.playerTouch` for each overlapping player, in list order, until removed.
-pub(super) fn touch_players(
-    entity: &Arc<dyn EntityBase>,
-    entity_chunk: Vector2<i32>,
-    players: &[PlayerTouch<'_>],
-) {
-    if players.is_empty() || !entity.receives_player_touch() {
+pub fn pickup_area(player: &Player) -> BoundingBox {
+    let (body, mounted) = pickup_body(player);
+    if mounted {
+        body.expand(1.0, 0.0, 1.0)
+    } else {
+        body.expand(1.0, 0.5, 1.0)
+    }
+}
+
+/// Vanilla `Player.aiStep` pickup: touches every entity in the area, then one random orb.
+/// Runs after the player moved and before entities tick, like `doTick` after the level tick.
+pub(super) fn touch_entities(world: &World, player: &Arc<Player>) {
+    if player.living_entity.health.load() <= 0.0
+        || player.is_spectator()
+        || player.world().uuid != world.uuid
+    {
         return;
     }
-    let entity_inner = entity.get_entity();
-    let entity_bb = entity_inner.bounding_box.load();
-
-    // A player can reject the touch (full inventory), so the next one gets it.
-    for touch in players {
-        if entity_inner.is_removed() {
-            return;
+    let area = pickup_area(player);
+    let mut orbs = Vec::new();
+    // Removed entities may still be indexed; vanilla's section lookup no longer has them
+    for entity in world.get_entities_at_box(&area) {
+        if !entity.receives_player_touch() || entity.get_entity().is_removed() {
+            continue;
         }
-        if touch.touches(&entity_bb, entity_chunk) {
-            entity.on_player_collision(touch.player);
+        if entity.get_entity().entity_type == &EntityType::EXPERIENCE_ORB {
+            orbs.push(entity);
+        } else {
+            if !pickup_area(player).intersects(&entity.get_entity().bounding_box.load()) {
+                continue;
+            }
+            entity.on_player_collision(player);
+            if player.world().uuid != world.uuid {
+                return;
+            }
+        }
+    }
+    if !orbs.is_empty() {
+        let orb = &orbs[rand::rng().random_range(0..orbs.len())];
+        if pickup_area(player).intersects(&orb.get_entity().bounding_box.load()) {
+            orb.on_player_collision(player);
         }
     }
 }

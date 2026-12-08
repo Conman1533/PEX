@@ -1,166 +1,148 @@
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, Ordering::Relaxed},
+};
 
-use pumpkin_data::sound::Sound;
+use pumpkin_data::{
+    data_component::DataComponent,
+    data_component_impl::{DataComponentImpl, SalmonSizeImpl},
+    entity_variant::SalmonSize,
+    item::Item,
+    item_stack::ItemStack,
+    sound::Sound,
+};
 use pumpkin_nbt::compound::NbtCompound;
+use rand::RngExt;
 
 use super::{
     abstract_fish::{AbstractFish, FishData},
     abstract_schooling_fish::{AbstractSchoolingFish, SchoolingFishData},
-    water_animal::{AMBIENT_SOUND_INTERVAL, WaterAnimal},
 };
 use crate::entity::{
     Entity, EntityBase,
+    ai::goal::follow_flock_leader::FollowFlockLeaderGoal,
     bucketable::Bucketable,
-    mob::{Mob, MobEntity, StepSound},
+    mob::{Mob, MobEntity},
 };
 
-/// Represents a Salmon, a schooling fish of rivers and cold oceans.
-///
-/// Wiki: <https://minecraft.wiki/w/Salmon>
+const SMALL_WEIGHT: u32 = 30;
+const MEDIUM_WEIGHT: u32 = 50;
+const LARGE_WEIGHT: u32 = 15;
+
 pub struct SalmonEntity {
     pub mob_entity: MobEntity,
     fish_data: FishData,
     schooling_data: SchoolingFishData,
+    variant: AtomicI32,
 }
 
 impl SalmonEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
         let mut mob_entity = MobEntity::new(entity);
         super::abstract_fish::initialize_fish_movement(&mut mob_entity);
-        let fish = Arc::new_cyclic(|weak: &Weak<Self>| Self {
+        let mob_arc = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| Self {
             mob_entity,
             fish_data: FishData::default(),
             schooling_data: SchoolingFishData::new(weak.clone()),
+            variant: AtomicI32::new(SalmonSize::DEFAULT.id()),
         });
-        super::abstract_schooling_fish::register_schooling_fish_goals(&fish.mob_entity);
-        fish
+        super::abstract_fish::register_fish_goals(&mob_arc.mob_entity);
+        mob_arc
+            .mob_entity
+            .goals_selector
+            .add_goal(5, Box::new(FollowFlockLeaderGoal::default()));
+
+        mob_arc
+    }
+
+    pub fn get_variant(&self) -> SalmonSize {
+        SalmonSize::by_id(self.variant.load(Relaxed))
+    }
+
+    pub fn set_variant(&self, variant: SalmonSize) {
+        self.variant.store(variant.id(), Relaxed);
+        self.get_entity()
+            .set_synced_data(pumpkin_data::tracked_data::salmon::DATA_TYPE, variant.id());
+        self.set_dimension_scale(variant.bounding_box_scale());
+    }
+
+    fn random_spawn_variant(&self) -> SalmonSize {
+        let roll = self
+            .get_random()
+            .random_range(0..SMALL_WEIGHT + MEDIUM_WEIGHT + LARGE_WEIGHT);
+        if roll < SMALL_WEIGHT {
+            SalmonSize::Small
+        } else if roll < SMALL_WEIGHT + MEDIUM_WEIGHT {
+            SalmonSize::Medium
+        } else {
+            SalmonSize::Large
+        }
+    }
+
+    fn size_component(&self) -> SalmonSizeImpl {
+        SalmonSizeImpl {
+            value: self.get_variant().name().into(),
+        }
     }
 }
 
 impl Mob for SalmonEntity {
-    fn mob_step_sound(&self) -> StepSound {
-        StepSound::Silent
-    }
-
-    fn swim_sound(&self) -> Sound {
-        Sound::EntityFishSwim
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntitySalmonAmbient)
-    }
-
-    fn get_ambient_sound_interval(&self) -> i32 {
-        AMBIENT_SOUND_INTERVAL
-    }
-
-    fn as_schooling_fish(&self) -> Option<&dyn AbstractSchoolingFish> {
-        Some(self)
-    }
-
-    fn post_tick(&self) {
-        self.schooling_tick();
-    }
+    crate::fish_mob_hooks!();
+    crate::schooling_fish_mob_hooks!();
 
     fn finalize_spawn(
         &self,
         _world: &Arc<crate::world::World>,
+        _reason: crate::entity::mob::spawn::EntitySpawnReason,
         group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
     ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
+        self.set_variant(self.random_spawn_variant());
         self.finalize_school_spawn(group_data)
-    }
-
-    fn before_mob_ai_step(&self) {
-        self.fish_ai_step();
-    }
-
-    fn travel_in_water(&self, caller: &dyn EntityBase, _gravity: f64, _falling: bool) {
-        self.fish_travel_in_water(caller);
-    }
-
-    fn as_fish(&self) -> Option<&dyn AbstractFish> {
-        Some(self)
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
         self.fish_write_nbt(nbt);
+        nbt.put_string("type", self.get_variant().name().to_string());
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
         self.fish_read_nbt(nbt);
+        self.set_variant(
+            nbt.get_string("type")
+                .and_then(SalmonSize::from_name)
+                .unwrap_or(SalmonSize::DEFAULT),
+        );
     }
 
     fn mob_init_data_tracker(&self) {
         self.set_from_bucket(self.is_from_bucket());
+        self.set_variant(self.get_variant());
     }
 
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
-        self.fish_remove_when_far_away()
+    fn mob_get_component(&self, component: DataComponent) -> Option<Box<dyn DataComponentImpl>> {
+        match component {
+            DataComponent::SalmonSize => Some(Box::new(self.size_component())),
+            _ => None,
+        }
     }
 
-    fn requires_custom_persistence(&self) -> bool {
-        self.fish_requires_custom_persistence()
-    }
-
-    fn check_spawn_obstruction(&self, world: &crate::world::World) -> bool {
-        self.water_animal_spawn_obstruction(world)
-    }
-
-    fn mob_is_pushed_by_fluids(&self) -> bool {
-        false
-    }
-
-    fn can_be_leashed(&self) -> bool {
-        false
-    }
-
-    fn get_base_experience_reward(&self) -> u32 {
-        self.water_animal_experience_reward()
-    }
-
-    fn base_tick(&self) {
-        self.fish_base_tick(self);
-    }
-
-    fn get_mob_entity(&self) -> &MobEntity {
-        &self.mob_entity
+    fn mob_set_variant_name(&self, name: &str) {
+        if let Some(variant) = SalmonSize::from_name(name) {
+            self.set_variant(variant);
+        }
     }
 }
 
-impl WaterAnimal for SalmonEntity {}
-
-impl AbstractFish for SalmonEntity {
-    fn flop_sound(&self) -> Sound {
-        Sound::EntitySalmonFlop
+crate::impl_abstract_fish!(
+    SalmonEntity,
+    bucket: &Item::SALMON_BUCKET,
+    flop: Sound::EntitySalmonFlop,
+    ambient: Some(Sound::EntitySalmonAmbient),
+    bucket_extra: {
+        fn save_to_bucket_tag(&self, bucket: &mut ItemStack) {
+            self.save_default_data_to_bucket_tag(bucket);
+            bucket.set_data_component(self.size_component());
+        }
     }
-
-    fn fish_data(&self) -> &FishData {
-        &self.fish_data
-    }
-}
-
-impl AbstractSchoolingFish for SalmonEntity {
-    fn schooling_data(&self) -> &SchoolingFishData {
-        &self.schooling_data
-    }
-}
-
-/// Keeps vanilla's `FromBucket` flag. Bucket pickup still goes through the water
-/// bucket's own path, which keeps the variant, so `as_bucketable` stays unset.
-impl Bucketable for SalmonEntity {
-    fn is_from_bucket(&self) -> bool {
-        self.fish_is_from_bucket()
-    }
-
-    fn set_from_bucket(&self, from_bucket: bool) {
-        self.fish_set_from_bucket(from_bucket);
-    }
-
-    fn bucket_item(&self) -> &'static pumpkin_data::item::Item {
-        &pumpkin_data::item::Item::SALMON_BUCKET
-    }
-
-    fn pickup_sound(&self) -> Sound {
-        Sound::ItemBucketFillFish
-    }
-}
+);
+crate::impl_schooling_fish!(SalmonEntity);

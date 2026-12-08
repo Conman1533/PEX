@@ -4,17 +4,14 @@ use std::sync::{
 };
 
 use pumpkin_data::Block;
+use pumpkin_data::BlockState;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 
-use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::EquipmentSlot;
-use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack;
-
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::{
     Entity, EntityBase,
     ai::brain::{Brain, memory::PackedMemories},
@@ -40,7 +37,39 @@ impl PiglinBruteEntity {
             mob_entity: MobEntity::new(entity),
             immune_to_zombification: AtomicBool::new(false),
             time_in_overworld: AtomicI32::new(0),
-        })
+        };
+        let mob_arc = Arc::new(piglin);
+        let mob_weak: Weak<dyn Mob> = {
+            let mob_arc: Arc<dyn Mob> = mob_arc.clone();
+            Arc::downgrade(&mob_arc)
+        };
+
+        {
+            let goal_selector = &mob_arc.mob_entity.goals_selector;
+
+            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            goal_selector.add_goal(1, Box::new(OpenDoorGoal::new(true)));
+            goal_selector.add_goal(2, Box::new(MeleeAttackGoal::new(1.0, true)));
+            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(1.0)));
+            goal_selector.add_goal(
+                6,
+                LookAtEntityGoal::with_default(mob_weak.clone(), &EntityType::PLAYER, 8.0),
+            );
+            goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
+
+            let target_selector = &mob_arc.mob_entity.target_selector;
+            target_selector.add_goal(1, Box::new(RevengeGoal::new(true)));
+            target_selector.add_goal(
+                2,
+                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::PLAYER, true),
+            );
+            target_selector.add_goal(
+                3,
+                ActiveTargetGoal::with_default(&mob_arc.mob_entity, TargetMatch::WITHER_LIKE, true),
+            );
+        };
+
+        mob_arc
     }
 
     #[must_use]
@@ -128,20 +157,12 @@ impl PiglinBruteEntity {
 }
 
 impl Mob for PiglinBruteEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        // Vanilla `AbstractPiglin.playAmbientSound` plays only while idle, which for a brute
-        // means not fighting.
-        self.get_mob_entity()
-            .get_target()
-            .is_none()
-            .then_some(pumpkin_data::sound::Sound::EntityPiglinBruteAmbient)
+    fn wants_to_pick_up(&self, stack: &pumpkin_data::item_stack::ItemStack) -> bool {
+        stack.item.id == pumpkin_data::item::Item::GOLDEN_AXE.id && self.can_hold_item(stack)
     }
 
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(
-            pumpkin_data::sound::Sound::EntityPiglinBruteStep,
-            0.15,
-        )
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityPiglinBruteStep, 0.15, 1.0);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
@@ -199,7 +220,7 @@ impl Mob for PiglinBruteEntity {
         }
     }
 
-    fn get_base_experience_reward(&self) -> u32 {
+    fn xp_reward(&self) -> u32 {
         Self::XP_REWARD
     }
 

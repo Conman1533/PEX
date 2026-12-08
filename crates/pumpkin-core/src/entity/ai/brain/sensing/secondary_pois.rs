@@ -1,21 +1,12 @@
-//! Vanilla `SecondaryPoiSensor`.
+use pumpkin_data::dimension::Dimension;
 
-use pumpkin_data::Block;
-use pumpkin_data::villager::VillagerProfession;
-use pumpkin_util::math::position::BlockPos;
+use crate::entity::passive::villager::VillagerEntity;
 
 use super::super::BrainTick;
-use super::super::memory::global_pos::GlobalPos;
-use super::super::memory::{MemoryModuleId, types};
+use super::super::memory::{GlobalPos, MemoryModuleId, types};
 use super::Sensor;
 
 const REQUIRES: [MemoryModuleId; 1] = [types::SECONDARY_JOB_SITE.id()];
-
-/// Vanilla `VillagerProfession.secondaryPoi`: only the farmer has one, farmland.
-#[must_use]
-pub fn is_secondary_poi(profession: VillagerProfession, block: &Block) -> bool {
-    profession == VillagerProfession::Farmer && block == &Block::FARMLAND
-}
 
 pub struct SecondaryPoiSensor;
 
@@ -25,21 +16,27 @@ impl Sensor for SecondaryPoiSensor {
     }
 
     fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
-        let Some(profession) = tick.mob.villager_profession() else {
+        let Some(villager) = tick.mob.cast_any().downcast_ref::<VillagerEntity>() else {
+            return;
+        };
+        let profession = villager
+            .villager_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .profession_enum();
+        let secondary_poi = profession.secondary_poi();
+        let Some(dimension) = Dimension::from_name(tick.world.dimension.minecraft_name) else {
             return;
         };
         let center = tick.mob.get_entity().block_pos.load();
         let mut job_sites = Vec::new();
-        if profession == VillagerProfession::Farmer {
-            for x in -4..=4 {
-                for y in -2..=2 {
-                    for z in -4..=4 {
-                        let test = BlockPos::new(center.0.x + x, center.0.y + y, center.0.z + z);
-                        if is_secondary_poi(profession, tick.world.get_block(&test))
-                            && let Some(pos) = GlobalPos::in_world(tick.world, test)
-                        {
-                            job_sites.push(pos);
-                        }
+        for x in -4..=4 {
+            for y in -2..=2 {
+                for z in -4..=4 {
+                    let pos = center.add(x, y, z);
+                    let block = tick.world.get_block(&pos);
+                    if secondary_poi.contains(&block) {
+                        job_sites.push(GlobalPos::new(dimension, pos));
                     }
                 }
             }
@@ -49,5 +46,21 @@ impl Sensor for SecondaryPoiSensor {
         } else {
             tick.state.set(types::SECONDARY_JOB_SITE, job_sites);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_data::Block;
+    use pumpkin_data::villager::VillagerProfession;
+
+    #[test]
+    fn professions_expose_their_secondary_poi_blocks() {
+        assert!(
+            VillagerProfession::Farmer
+                .secondary_poi()
+                .contains(&&Block::FARMLAND)
+        );
+        assert!(VillagerProfession::Armorer.secondary_poi().is_empty());
     }
 }

@@ -3,8 +3,9 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use pumpkin_auth::p384::ecdsa::SigningKey;
-use tokio::sync::mpsc;
+use pumpkin_auth::{jwt::Jwks, p384::ecdsa::SigningKey};
+use tokio::sync::{OnceCell, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::{net::bedrock::oidc_keys::OidcKeys, server::Server};
 
@@ -21,4 +22,6 @@ pub(super) struct NetherNetState {
     pub(super) ice_local_addr: SocketAddr,
     pub(super) external_ip: Option<IpAddr>,
     pub(super) ice_router: Arc<IceRouter>,
+    /// The server's own stop token, so `NetherNet` ends with an embedded server too.
+    pub(super) stop_token: CancellationToken,
 }

@@ -143,13 +143,18 @@ pub trait BlockBehaviour: Send + Sync {
     fn player_placed(&self, _args: PlayerPlacedArgs<'_>) {}
 
     fn on_landed_upon(&self, args: OnLandedUponArgs<'_>) {
-        if let Some(living) = args.entity.get_living_entity() {
-            living.handle_fall_damage(args.entity, args.fall_distance, 1.0);
-        }
+        let reduced_fall_distance =
+            args.fall_distance * f64::from(1.0 - args.block.fall_distance_reduction);
+        args.entity
+            .cause_fall_damage(args.entity, reduced_fall_distance, 1.0);
     }
 
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
-        stop_vertical_movement_after_fall(args.entity);
+        if args.block.bounce_restitution > 0.0 {
+            bounce_entity_after_fall(args.entity, f64::from(args.block.bounce_restitution));
+        } else {
+            stop_vertical_movement_after_fall(args.entity);
+        }
     }
 
     /// Called when a player starts digging this block, except in creative.
@@ -221,9 +226,8 @@ pub trait BlockBehaviour: Send + Sync {
 
     fn is_pathfindable(&self, state: &BlockState, computation_type: PathComputationType) -> bool {
         match computation_type {
-            PathComputationType::Water => {
-                World::get_fluid_from_state_id(state.id).has_tag(&tag::Fluid::MINECRAFT_WATER)
-            }
+            PathComputationType::Water => pumpkin_data::fluid::Fluid::of_block_state(state.id)
+                .has_tag(&tag::Fluid::MINECRAFT_WATER),
             PathComputationType::Land | PathComputationType::Air => !state.is_full_cube(),
         }
     }
@@ -271,6 +275,40 @@ pub struct BlockHitResult<'a> {
     pub cursor_pos: &'a Vector3<f32>,
 }
 
+impl BlockHitResult<'_> {
+    /// Vanilla `SelectableSlotContainer.getHitSlot`.
+    #[must_use]
+    pub fn get_hit_slot(
+        &self,
+        block_facing: pumpkin_data::block_properties::HorizontalFacing,
+        rows: usize,
+        columns: usize,
+    ) -> Option<usize> {
+        use pumpkin_data::block_properties::HorizontalFacing;
+
+        let hit_direction = self.face.to_horizontal_facing()?;
+        if block_facing != hit_direction {
+            return None;
+        }
+        let (rel_x, rel_y) = match hit_direction {
+            HorizontalFacing::North => (1.0 - self.cursor_pos.x, self.cursor_pos.y),
+            HorizontalFacing::South => (self.cursor_pos.x, self.cursor_pos.y),
+            HorizontalFacing::West => (self.cursor_pos.z, self.cursor_pos.y),
+            HorizontalFacing::East => (1.0 - self.cursor_pos.z, self.cursor_pos.y),
+        };
+        let row = Self::selectable_slot_section(1.0 - rel_y, rows);
+        let column = Self::selectable_slot_section(rel_x, columns);
+        Some(column + row * columns)
+    }
+
+    fn selectable_slot_section(relative_coordinate: f32, max_sections: usize) -> usize {
+        let targeted_pixel = relative_coordinate * 16.0;
+        let section_size = 16.0 / (max_sections as f32);
+        ((targeted_pixel / section_size).floor() as isize).clamp(0, max_sections as isize - 1)
+            as usize
+    }
+}
+
 pub struct OnEntityCollisionArgs<'a> {
     pub server: &'a Server,
     pub world: &'a Arc<World>,
@@ -303,6 +341,7 @@ pub struct ExplodeArgs<'a> {
     pub world: &'a Arc<World>,
     pub block: &'a Block,
     pub position: &'a BlockPos,
+    pub explosion: &'a crate::world::Explosion<'a>,
 }
 
 pub struct OnSyncedBlockEventArgs<'a> {
@@ -372,12 +411,13 @@ pub struct PlayerPlacedArgs<'a> {
 
 pub struct OnLandedUponArgs<'a> {
     pub world: &'a Arc<World>,
-    pub position: &'a BlockPos,
-    pub fall_distance: f32,
+    pub block: &'a Block,
+    pub fall_distance: f64,
     pub entity: &'a dyn EntityBase,
 }
 
 pub struct UpdateEntityMovementAfterFallOnArgs<'a> {
+    pub block: &'a Block,
     pub entity: &'a dyn EntityBase,
 }
 
@@ -436,6 +476,8 @@ pub struct OnStateReplacedArgs<'a> {
     pub old_state_id: BlockStateId,
     pub position: &'a BlockPos,
     pub moved: bool,
+    /// The flags of the change that removed the block.
+    pub flags: BlockFlags,
 }
 
 pub struct EmitsRedstonePowerArgs<'a> {
@@ -478,55 +520,57 @@ pub struct BlockEvent {
     pub data: u8,
 }
 
-/// Vanilla `Block.pushEntitiesUp`: lifts entities out of the space `new_state` fills but `old_state` didn't.
-///
-/// The `ONLY_SECOND` shape difference is approximated by clipping `new_state`'s boxes to above
-/// `old_state`'s top, which is exact for the vanilla callers (farmland, dirt path) that grow upwards.
-pub fn push_entities_up(
-    world: &World,
-    old_state: &BlockState,
-    new_state: &BlockState,
+/// Rolls the block's loot table and fires `BlockDropItemEvent`, without spawning anything.
+pub fn collect_loot(
+    world: &Arc<World>,
+    block: &Block,
     pos: &BlockPos,
-) {
-    let old_top = old_state
-        .get_block_collision_shapes_at(pos)
-        .map(|shape| shape.max.y)
-        .fold(0.0, f64::max);
-    let block_origin = pos.0.to_f64();
-    for shape in new_state.get_block_collision_shapes_at(pos) {
-        if shape.max.y <= old_top {
-            continue;
-        }
-        let mut min = shape.min;
-        min.y = min.y.max(old_top);
-        let region = BoundingBox::new(min + block_origin, shape.max + block_origin);
-        let top = region.max.y;
+    params: &LootContextParameters,
+) -> Vec<ItemStack> {
+    let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
+        return Vec::new();
+    };
+    // TODO: vanilla rolls from the loot table's `random_sequence`, which is seeded per world.
+    let seed: i64 = rand::random();
+    let params = LootContextParameters {
+        world: Some(world),
+        tool: Some(
+            params
+                .tool
+                .clone()
+                .unwrap_or_else(|| ItemStack::EMPTY.clone()),
+        ),
+        ..params.clone()
+    };
+    let items = crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params);
+    if items.is_empty() {
+        return items;
+    }
 
-        for player in world.get_players_at_box(&region) {
-            let entity = &player.living_entity.entity;
-            let current = entity.pos.load();
-            let lifted = top - entity.bounding_box.load().min.y;
-            let (yaw, pitch) = (entity.yaw.load(), entity.pitch.load());
-            player.request_teleport(current.add_raw(0.0, lifted, 0.0), yaw, pitch);
-        }
-        for entity in world.get_entities_at_box(&region) {
-            let entity = entity.get_entity();
-            let current = entity.pos.load();
-            let lifted = top - entity.bounding_box.load().min.y;
-            entity.teleport(current.add_raw(0.0, lifted, 0.0), None, None, world);
+    let mut event = crate::plugin::block::block_drop_item::BlockDropItemEvent {
+        block_pos: *pos,
+        world: world.clone(),
+        player: None,
+        items,
+        cancelled: false,
+    };
+    if let Some(server) = world.server.upgrade() {
+        event = server.plugin_manager.fire_blocking(&server, event);
+    }
+    if event.cancelled {
+        return Vec::new();
+    }
+
+    let block_entity = world.get_block_entity(pos);
+    let mut items = event.items;
+    if let Some(block_entity) = &block_entity {
+        for stack in &mut items {
+            if Block::from_item_id(stack.item.id) == Some(block) {
+                block_entity.collect_item_components(stack);
+            }
         }
     }
-}
-
-/// Vanilla wall variants (`wall_torch`, `red_wall_banner`, `oak_wall_sign`, ...) are built with
-/// `dropsLike` and have no loot table of their own; they drop like the standing block.
-pub(crate) fn standing_variant(block: &Block) -> Option<&'static Block> {
-    let i = block.name.find("wall_")?;
-    Block::from_name(&format!(
-        "{}{}",
-        &block.name[..i],
-        &block.name[i + "wall_".len()..]
-    ))
+    items
 }
 
 pub fn drop_loot(
@@ -536,52 +580,8 @@ pub fn drop_loot(
     experience: bool,
     params: &LootContextParameters,
 ) {
-    let mut loot_block = block;
-    let mut loot_table = block.loot_table.and_then(|key| world.get_loot_table(key));
-    if loot_table.is_none()
-        && let Some(standing) = standing_variant(block)
-    {
-        loot_block = standing;
-        loot_table = standing
-            .loot_table
-            .and_then(|key| world.get_loot_table(key));
-    }
-    if let Some(loot_table) = loot_table {
-        let seed: i64 = rand::random();
-        let params = LootContextParameters {
-            world: Some(world),
-            tool: Some(
-                params
-                    .tool
-                    .clone()
-                    .unwrap_or_else(|| ItemStack::EMPTY.clone()),
-            ),
-            ..params.clone()
-        };
-        let items = crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params);
-        if !items.is_empty() {
-            let mut event = crate::plugin::block::block_drop_item::BlockDropItemEvent {
-                block_pos: *pos,
-                world: world.clone(),
-                player: None,
-                items,
-                cancelled: false,
-            };
-            if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
-            }
-            if !event.cancelled {
-                let block_entity = world.get_block_entity(pos);
-                for mut stack in event.items {
-                    if let Some(block_entity) = &block_entity
-                        && Block::from_item_id(stack.item.id) == Some(loot_block)
-                    {
-                        block_entity.collect_item_components(&mut stack);
-                    }
-                    world.drop_stack(pos, stack);
-                }
-            }
-        }
+    for stack in collect_loot(world, block, pos, params) {
+        world.drop_stack(pos, stack);
     }
 
     let has_silk_touch = params.tool.as_ref().is_some_and(|tool| {
@@ -602,7 +602,7 @@ pub fn drop_loot(
                 exp: amount,
             };
             if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
+                event = server.plugin_manager.fire_blocking(&server, event);
             }
             if event.exp > 0 {
                 ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
@@ -647,34 +647,32 @@ impl BlockIsReplacing {
     }
 }
 
-/// Where a block item places its block, like vanilla's `BlockPlaceContext`.
-pub struct BlockPlaceContext {
-    /// `getClickedPos`: the position the block is placed at.
-    pub position: BlockPos,
-    pub clicked_face: BlockDirection,
-    /// `isInside`: the click came from inside the clicked block.
-    pub inside: bool,
-    pub replacing: BlockIsReplacing,
+/// Vanilla `Block.isExceptionForConnection`.
+#[must_use]
+pub fn is_exception_for_connection(block: &Block) -> bool {
+    block.has_tag(&tag::Block::MINECRAFT_LEAVES)
+        || block == &Block::BARRIER
+        || block == &Block::CARVED_PUMPKIN
+        || block == &Block::JACK_O_LANTERN
+        || block == &Block::MELON
+        || block == &Block::PUMPKIN
+        || block.has_tag(&tag::Block::MINECRAFT_SHULKER_BOXES)
 }
 
-impl BlockPlaceContext {
-    /// `BlockPlaceContext.at`: places into the replaceable block at `position` as if its
-    /// `direction` face was clicked.
-    #[must_use]
-    pub fn at(world: &World, position: BlockPos, direction: BlockDirection) -> Self {
-        let state_id = world.get_block_state_id(&position);
-        let replacing = if Block::from_state_id(state_id) == &Block::WATER {
-            BlockIsReplacing::Water(WaterLikeProperties::from_state_id(state_id).level)
-        } else {
-            BlockIsReplacing::Other
-        };
-        Self {
-            position,
-            clicked_face: direction,
-            inside: false,
-            replacing,
-        }
+/// Vanilla `Block.canSupportCenter`.
+#[must_use]
+pub fn can_support_center(
+    block_accessor: &dyn BlockAccessor,
+    pos: &BlockPos,
+    direction: BlockDirection,
+) -> bool {
+    let (block, state) = block_accessor.get_block_and_state(pos);
+    if direction == BlockDirection::Down
+        && block.has_tag(&tag::Block::MINECRAFT_UNSTABLE_BOTTOM_CENTER)
+    {
+        return false;
     }
+    state.is_center_solid(direction)
 }
 
 /// Vanilla `AbstractContainerMenu.getRedstoneSignalFromBlockEntity`: read a block

@@ -67,19 +67,30 @@ pub fn take_ingredients(
         .main_inventory
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let templates: Vec<ItemStack> = {
-        let groups = group_stacks(main_inventory.as_slice());
-        pick_groups(&groups, ingredients, u32::from(amount))?
-            .into_iter()
-            .map(|idx| groups[idx].0.clone())
-            .collect()
-    };
+    for stack in main_inventory.iter_mut() {
+        if !stack.is_empty() && ingredient.match_item(stack.item) {
+            if let Some(existing) = &result
+                && !existing.are_items_and_components_equal(stack)
+            {
+                continue;
+            }
+            let max_stack = result
+                .as_ref()
+                .map_or_else(|| stack.get_max_stack_size(), ItemStack::get_max_stack_size);
+            let target_count = count.min(max_stack);
+            if taken >= target_count {
+                break;
+            }
+            let to_take = (target_count - taken).min(stack.item_count);
+            let sub_stack = stack.split(to_take);
+            taken += sub_stack.item_count;
 
-    let mut taken_stacks = Vec::with_capacity(templates.len());
-    for template in &templates {
-        let mut result = ItemStack::EMPTY.clone();
-        for stack in main_inventory.iter_mut() {
-            if result.item_count >= amount {
+            match &mut result {
+                None => result = Some(sub_stack),
+                Some(r) => r.item_count += sub_stack.item_count,
+            }
+
+            if taken >= target_count {
                 break;
             }
             if !stack.is_empty() && stack.are_items_and_components_equal(template) {
@@ -100,13 +111,36 @@ pub fn compute_biggest_craftable(
     ingredients: &[GenericIngredient<'_>],
     inventory: &PlayerInventory,
 ) -> u8 {
+    let mut available: Vec<(&'static Item, u8, u32)> = Vec::new();
     let main_inventory = inventory
         .main_inventory
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let groups = group_stacks(main_inventory.as_slice());
-    (1u8..=64)
-        .rev()
-        .find(|amount| pick_groups(&groups, ingredients, u32::from(*amount)).is_some())
-        .unwrap_or(0)
+    for stack in main_inventory.iter() {
+        if !stack.is_empty() {
+            let max_stack = stack.get_max_stack_size();
+            if let Some(e) = available
+                .iter_mut()
+                .find(|(i, ms, _)| i.id == stack.item.id && *ms == max_stack)
+            {
+                e.2 += u32::from(stack.item_count);
+            } else {
+                available.push((stack.item, max_stack, u32::from(stack.item_count)));
+            }
+        }
+    }
+
+    'outer: for amount in (1u32..=64).rev() {
+        let mut budget = available.clone();
+        for ing in ingredients {
+            let Some(idx) = budget.iter().position(|(item, max_stack, count)| {
+                *count >= amount && u32::from(*max_stack) >= amount && ing.match_item(item)
+            }) else {
+                continue 'outer;
+            };
+            budget[idx].2 -= amount;
+        }
+        return amount as u8;
+    }
+    0
 }

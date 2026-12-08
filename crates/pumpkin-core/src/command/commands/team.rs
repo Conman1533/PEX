@@ -1,9 +1,10 @@
 use crate::command::argument_builder::{
     ArgumentBuilder, LiteralArgumentBuilder, argument, command, literal,
 };
+use crate::command::argument_types::component::ComponentArgumentType;
 use crate::command::argument_types::core::bool::BoolArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
-use crate::command::argument_types::score_holder::{ResolvedScoreHolder, ScoreHolderArgumentType};
+use crate::command::argument_types::score_holder::ScoreHolderArgumentType;
 use crate::command::argument_types::team::TeamArgumentType;
 use crate::command::argument_types::team_color::TeamColorArgumentType;
 use crate::command::context::command_context::CommandContext;
@@ -92,7 +93,7 @@ impl CommandExecutor for TeamAddExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let team_name = StringArgumentType::get(context, ARG_TEAM_NAME)?;
         let display_name = if self.has_display_name {
-            TextComponent::text(StringArgumentType::get(context, ARG_DISPLAY_NAME)?.to_string())
+            ComponentArgumentType::get(context, ARG_DISPLAY_NAME)?
         } else {
             TextComponent::text(team_name.to_string())
         };
@@ -112,8 +113,9 @@ impl CommandExecutor for TeamAddExecutor {
 
         let new_team = Team {
             name: team_name_owned,
-            display_name: display_name_clone,
-            options: 0,
+            display_name: display_name_clone.clone(),
+            // Vanilla PlayerTeam starts with allowFriendlyFire and seeFriendlyInvisibles enabled.
+            options: Team::ALLOW_FRIENDLY_FIRE | Team::SEE_FRIENDLY_INVISIBLES,
             nametag_visibility: NameTagVisibility::Always,
             collision_rule: CollisionRule::Always,
             color: NamedColor::White,
@@ -230,10 +232,11 @@ impl CommandExecutor for TeamJoinExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let team_name = TeamArgumentType::get(context, ARG_TEAM)?.to_string();
 
-        // Vanilla `TeamCommand.joinTeam`: the members are score holders (names, selectors or `*`),
-        // and without members the source itself joins, which needs an entity.
-        let members = if self.has_members {
+        let entity_names = if self.has_members {
             ScoreHolderArgumentType::get_score_holders(context, ARG_MEMBERS)?
+                .into_iter()
+                .map(|holder| holder.name)
+                .collect::<Vec<_>>()
         } else {
             vec![ResolvedScoreHolder::entity(
                 context.source.entity_or_err()?.as_ref(),
@@ -284,7 +287,17 @@ struct TeamLeaveExecutor;
 
 impl CommandExecutor for TeamLeaveExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let members = ScoreHolderArgumentType::get_score_holders(context, ARG_MEMBERS)?;
+        let entity_names = if self.has_members {
+            ScoreHolderArgumentType::get_score_holders(context, ARG_MEMBERS)?
+                .into_iter()
+                .map(|holder| holder.name)
+                .collect::<Vec<_>>()
+        } else {
+            let sender_name = context.source.name.clone();
+            vec![sender_name]
+        };
+
+        let count = entity_names.len() as i32;
         let world = context.world().clone();
 
         let mut scoreboard = world
@@ -508,11 +521,10 @@ struct TeamModifyDisplayNameExecutor;
 impl CommandExecutor for TeamModifyDisplayNameExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let team_name = TeamArgumentType::get(context, ARG_TEAM)?;
-        let new_name_str = StringArgumentType::get(context, ARG_DISPLAY_NAME)?;
+        let new_display_name = ComponentArgumentType::get(context, ARG_DISPLAY_NAME)?;
 
         let world = context.world().clone();
         let team_name_owned = team_name.to_string();
-        let new_name_owned = new_name_str.to_string();
 
         let mut scoreboard = world
             .scoreboard
@@ -526,7 +538,6 @@ impl CommandExecutor for TeamModifyDisplayNameExecutor {
         };
 
         let mut team = team.clone();
-        let new_display_name = TextComponent::text(new_name_owned);
         if team.display_name == new_display_name {
             return Err(NAME_UNCHANGED_ERROR.create_without_context());
         }
@@ -553,11 +564,10 @@ struct TeamModifyPrefixExecutor;
 impl CommandExecutor for TeamModifyPrefixExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let team_name = TeamArgumentType::get(context, ARG_TEAM)?;
-        let new_prefix_str = StringArgumentType::get(context, ARG_PREFIX)?;
+        let new_prefix = ComponentArgumentType::get(context, ARG_PREFIX)?;
 
         let world = context.world().clone();
         let team_name_owned = team_name.to_string();
-        let new_prefix_owned = new_prefix_str.to_string();
 
         let mut scoreboard = world
             .scoreboard
@@ -571,7 +581,6 @@ impl CommandExecutor for TeamModifyPrefixExecutor {
         };
 
         let mut team = team.clone();
-        let new_prefix = TextComponent::text(new_prefix_owned);
         team.player_prefix = new_prefix.clone();
         let team_display_name = team.formatted_display_name();
         scoreboard.update_team(&world, team);
@@ -594,11 +603,10 @@ struct TeamModifySuffixExecutor;
 impl CommandExecutor for TeamModifySuffixExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let team_name = TeamArgumentType::get(context, ARG_TEAM)?;
-        let new_suffix_str = StringArgumentType::get(context, ARG_SUFFIX)?;
+        let new_suffix = ComponentArgumentType::get(context, ARG_SUFFIX)?;
 
         let world = context.world().clone();
         let team_name_owned = team_name.to_string();
-        let new_suffix_owned = new_suffix_str.to_string();
 
         let mut scoreboard = world
             .scoreboard
@@ -612,7 +620,6 @@ impl CommandExecutor for TeamModifySuffixExecutor {
         };
 
         let mut team = team.clone();
-        let new_suffix = TextComponent::text(new_suffix_owned);
         team.player_suffix = new_suffix.clone();
         let team_display_name = team.formatted_display_name();
         scoreboard.update_team(&world, team);
@@ -652,7 +659,7 @@ impl CommandExecutor for TeamModifyFriendlyFireExecutor {
         };
 
         let mut team = team.clone();
-        let is_enabled = (team.options & 0x01) != 0;
+        let is_enabled = team.is_allow_friendly_fire();
         if value == is_enabled {
             if value {
                 return Err(FRIENDLY_FIRE_ALREADY_ENABLED_ERROR.create_without_context());
@@ -661,9 +668,9 @@ impl CommandExecutor for TeamModifyFriendlyFireExecutor {
         }
 
         if value {
-            team.options |= 0x01;
+            team.options |= Team::ALLOW_FRIENDLY_FIRE;
         } else {
-            team.options &= !0x01;
+            team.options &= !Team::ALLOW_FRIENDLY_FIRE;
         }
 
         let team_display_name = team.formatted_display_name();
@@ -706,7 +713,7 @@ impl CommandExecutor for TeamModifySeeFriendlyInvisiblesExecutor {
         };
 
         let mut team = team.clone();
-        let is_enabled = (team.options & 0x02) != 0;
+        let is_enabled = team.can_see_friendly_invisibles();
         if value == is_enabled {
             if value {
                 return Err(SEE_FRIENDLY_INVISIBLES_ALREADY_ENABLED_ERROR.create_without_context());
@@ -715,9 +722,9 @@ impl CommandExecutor for TeamModifySeeFriendlyInvisiblesExecutor {
         }
 
         if value {
-            team.options |= 0x02;
+            team.options |= Team::SEE_FRIENDLY_INVISIBLES;
         } else {
-            team.options &= !0x02;
+            team.options &= !Team::SEE_FRIENDLY_INVISIBLES;
         }
 
         let team_display_name = team.formatted_display_name();
@@ -912,11 +919,9 @@ fn add_branch() -> LiteralArgumentBuilder {
                 has_display_name: false,
             })
             .then(
-                argument(ARG_DISPLAY_NAME, StringArgumentType::GreedyPhrase).executes(
-                    TeamAddExecutor {
-                        has_display_name: true,
-                    },
-                ),
+                argument(ARG_DISPLAY_NAME, ComponentArgumentType).executes(TeamAddExecutor {
+                    has_display_name: true,
+                }),
             ),
     )
 }
@@ -941,8 +946,10 @@ fn join_branch() -> LiteralArgumentBuilder {
 }
 
 fn leave_branch() -> LiteralArgumentBuilder {
-    literal("leave")
-        .then(argument(ARG_MEMBERS, ScoreHolderArgumentType::Multiple).executes(TeamLeaveExecutor))
+    literal("leave").then(
+        argument(ARG_MEMBERS, ScoreHolderArgumentType::Multiple)
+            .executes(TeamLeaveExecutor { has_members: true }),
+    )
 }
 
 fn list_branch() -> LiteralArgumentBuilder {
@@ -951,7 +958,6 @@ fn list_branch() -> LiteralArgumentBuilder {
         .then(argument(ARG_TEAM, TeamArgumentType).executes(TeamListExecutor { has_team: true }))
 }
 
-#[expect(clippy::too_many_lines)]
 fn modify_branch() -> LiteralArgumentBuilder {
     literal("modify").then(
         argument(ARG_TEAM, TeamArgumentType)
@@ -965,22 +971,16 @@ fn modify_branch() -> LiteralArgumentBuilder {
             )
             .then(
                 literal("displayName").then(
-                    argument(ARG_DISPLAY_NAME, StringArgumentType::GreedyPhrase)
+                    argument(ARG_DISPLAY_NAME, ComponentArgumentType)
                         .executes(TeamModifyDisplayNameExecutor),
                 ),
             )
-            .then(
-                literal("prefix").then(
-                    argument(ARG_PREFIX, StringArgumentType::GreedyPhrase)
-                        .executes(TeamModifyPrefixExecutor),
-                ),
-            )
-            .then(
-                literal("suffix").then(
-                    argument(ARG_SUFFIX, StringArgumentType::GreedyPhrase)
-                        .executes(TeamModifySuffixExecutor),
-                ),
-            )
+            .then(literal("prefix").then(
+                argument(ARG_PREFIX, ComponentArgumentType).executes(TeamModifyPrefixExecutor),
+            ))
+            .then(literal("suffix").then(
+                argument(ARG_SUFFIX, ComponentArgumentType).executes(TeamModifySuffixExecutor),
+            ))
             .then(literal("friendlyFire").then(
                 argument(ARG_ALLOWED, BoolArgumentType).executes(TeamModifyFriendlyFireExecutor),
             ))

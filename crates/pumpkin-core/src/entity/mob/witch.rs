@@ -17,12 +17,14 @@ use pumpkin_data::tracked_data;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use rand::RngExt;
 
+use crate::entity::ai::behavior::hunting::{self, Hunt};
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
-        Controls, Goal, active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, ranged_attack::RangedAttackGoal, revenge::RevengeGoal,
-        swim::SwimGoal, to_goal_ticks, wander_around::WanderAroundGoal,
+        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+        ranged_attack::RangedAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
+        wander_around::WanderAroundGoal,
     },
     attributes::{Modifier, ModifierOperation},
     custom_sound::CustomSound,
@@ -30,7 +32,10 @@ use crate::entity::{
     mob::{
         Mob, MobEntity, RangedAttackMob,
         patrol::{PatrolData, PatrollingMonster},
-        raider::{Raider, RaiderData, register_raider_goals},
+        raider::{
+            PathfindToRaidGoal, Raider, RaiderCelebrationGoal, RaiderData,
+            RaiderMoveThroughVillageGoal, is_raider,
+        },
     },
     projectile::splash_potion::SplashPotionEntity,
 };
@@ -64,6 +69,8 @@ fn create_potion_stack(item: &'static Item, potion: &'static Potion) -> ItemStac
 /// Represents a Witch, a hostile ranged mob that throws splash potions and drinks restorative potions.
 ///
 /// Wiki: <https://minecraft.wiki/w/Witch>
+const WITCH_HUNTS: &[Hunt] = &[Hunt::new(3, TargetMatch::Type(&EntityType::PLAYER), true)];
+
 pub struct WitchEntity {
     pub mob_entity: MobEntity,
     pub raider_data: RaiderData,
@@ -114,28 +121,9 @@ impl WitchEntity {
             );
             goal_selector.add_goal(3, Box::new(RandomLookAroundGoal::default()));
 
-            target_selector.add_goal(
-                1,
-                Box::new(RevengeGoal::new(true).ignoring(|entity_type| {
-                    entity_type.has_tag(&tag::EntityType::MINECRAFT_RAIDERS)
-                })),
-            );
-            target_selector.add_goal(
-                2,
-                Box::new(NearestHealableRaiderTargetGoal::new(&mob_arc.mob_entity)),
-            );
-            target_selector.add_goal(
-                3,
-                Box::new(ActiveTargetGoal::new(
-                    &mob_arc.mob_entity,
-                    &EntityType::PLAYER,
-                    10,
-                    true,
-                    false,
-                    None::<fn(&LivingEntity, &World) -> bool>,
-                ))
-                .gated_by(can_attack_players),
-            );
+            target_selector.add_goal(1, Box::new(RevengeGoal::new(true).ignoring(is_raider)));
+            // TODO: NearestHealableRaiderTargetGoal at 2, attack goal off while healing in a raid.
+            hunting::apply(target_selector, &mob_arc.mob_entity, WITCH_HUNTS);
         };
 
         mob_arc
@@ -462,8 +450,85 @@ impl Mob for WitchEntity {
     /// Vanilla `Witch.aiStep`.
     fn mob_tick(&self, _caller: &dyn EntityBase) {
         let living = &self.mob_entity.living_entity;
-        if !living.is_alive() {
-            return;
+        let world = entity.world.load();
+
+        if self.is_drinking_potion() {
+            let remaining = self.using_time.fetch_sub(1, Ordering::Relaxed) - 1;
+            if remaining <= 0 {
+                self.set_drinking_potion(false);
+                if let Some(witch) = caller.cast_any().downcast_ref::<Self>() {
+                    let living = &witch.mob_entity.living_entity;
+                    let mut equipment = living
+                        .entity_equipment
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let stack = equipment.get(&EquipmentSlot::MAIN_HAND);
+                    equipment.put(&EquipmentSlot::MAIN_HAND, ItemStack::EMPTY.clone());
+                    drop(equipment);
+                    living.send_equipment_changes(&[(
+                        EquipmentSlot::MAIN_HAND,
+                        ItemStack::EMPTY.clone(),
+                    )]);
+
+                    let effects = crate::item::potion::PotionContents::read_potion_effects(&stack);
+                    crate::item::potion::PotionContents::apply_effects_to(
+                        living,
+                        effects,
+                        1.0,
+                        crate::item::potion::PotionApplicationSource::Normal,
+                        None,
+                        None,
+                    );
+                }
+            }
+        } else {
+            let mut potion: Option<&'static Potion> = None;
+            let r: f32 = rand::random();
+
+            if r < 0.15
+                && entity.touching_water.load(Ordering::Relaxed)
+                && !living.has_effect(&StatusEffect::WATER_BREATHING)
+            {
+                potion = Some(&Potion::WATER_BREATHING);
+            } else if r < 0.15
+                && entity.fire_ticks.load(Ordering::Relaxed) > 0
+                && !living.has_effect(&StatusEffect::FIRE_RESISTANCE)
+            {
+                potion = Some(&Potion::FIRE_RESISTANCE);
+            } else if r < 0.05 && living.health.load() < living.get_max_health() {
+                potion = Some(&Potion::HEALING);
+            } else if r < 0.5
+                && let Some(target) = self.mob_entity.get_target()
+                && !living.has_effect(&StatusEffect::SPEED)
+            {
+                let target_pos = target.get_entity().pos.load();
+                let self_pos = entity.pos.load();
+                if self_pos.squared_distance_to_vec(&target_pos) > 121.0 {
+                    potion = Some(&Potion::SWIFTNESS);
+                }
+            }
+
+            if let Some(potion) = potion {
+                let stack = create_potion_stack(&Item::POTION, potion);
+                if let Some(witch) = caller.cast_any().downcast_ref::<Self>() {
+                    let living = &witch.mob_entity.living_entity;
+                    let mut equipment = living
+                        .entity_equipment
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    equipment.put(&EquipmentSlot::MAIN_HAND, stack.clone());
+                    drop(equipment);
+                    living.send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
+                }
+
+                self.using_time.store(32, Ordering::Relaxed);
+                self.set_drinking_potion(true);
+
+                if !entity.silent.load(Ordering::Relaxed) {
+                    let pos = entity.pos.load();
+                    world.play_sound(Sound::EntityWitchDrink, SoundCategory::Hostile, &pos);
+                }
+            }
         }
         self.heal_cooldown.fetch_sub(1, Ordering::Relaxed);
         self.tick_drinking();

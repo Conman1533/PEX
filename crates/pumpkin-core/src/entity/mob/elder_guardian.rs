@@ -9,24 +9,22 @@ use pumpkin_protocol::java::client::play::{CGameEvent, GameEvent};
 use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 
-use crate::entity::mob::guardian::GuardianState;
+use crate::entity::ai::behavior::hunting;
+use crate::entity::effect::add_effect_to_players_around;
+use crate::entity::mob::guardian::GUARDIAN_HUNTS;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
+    ai::goal::{
+        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal, swim::SwimGoal,
+        wander_around::WanderAroundGoal,
+    },
     mob::{Mob, MobEntity},
 };
 
 /// Vanilla `ElderGuardian.EFFECT_INTERVAL`.
 const EFFECT_INTERVAL: i32 = 1200;
-/// Vanilla `ElderGuardian.EFFECT_RADIUS`.
 const EFFECT_RADIUS: f64 = 50.0;
-/// Vanilla `ElderGuardian.EFFECT_DURATION`.
-const EFFECT_DURATION: i32 = 6000;
-/// Vanilla `ElderGuardian.EFFECT_AMPLIFIER`.
-const EFFECT_AMPLIFIER: u8 = 2;
-/// Vanilla `ElderGuardian.EFFECT_DISPLAY_LIMIT`.
-const EFFECT_DISPLAY_LIMIT: i32 = 1200;
-/// Vanilla `ElderGuardian.customServerAiStep`: `setHomeTo(blockPosition(), 16)`.
-const HOME_RADIUS: i32 = 16;
 
 pub struct ElderGuardianEntity {
     pub mob_entity: MobEntity,
@@ -47,51 +45,71 @@ impl ElderGuardianEntity {
             let mob_arc: Arc<dyn Mob> = mob_arc.clone();
             Arc::downgrade(&mob_arc)
         };
-        mob_arc
-            .state
-            .register_goals(&mob_arc.mob_entity, &mob_weak, true);
+
+        {
+            let goal_selector = &mob_arc.mob_entity.goals_selector;
+
+            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            goal_selector.add_goal(4, Box::new(WanderAroundGoal::new(1.0)));
+            goal_selector.add_goal(
+                5,
+                LookAtEntityGoal::with_default(mob_weak.clone(), &EntityType::PLAYER, 8.0),
+            );
+            goal_selector.add_goal(6, Box::new(RandomLookAroundGoal::default()));
+
+            let target_selector = &mob_arc.mob_entity.target_selector;
+            hunting::apply(target_selector, &mob_arc.mob_entity, GUARDIAN_HUNTS);
+        };
+
         mob_arc
     }
 
-    /// Vanilla `MobEffectUtil.addEffectToPlayersAround` with the elder's mining fatigue: players
-    /// in survival or adventure within 50 blocks that are not on its team, unless they already
-    /// have a stronger fatigue or one with more than a minute left. Only they get the curse
-    /// screen.
-    fn curse_players_around(&self) {
+impl Mob for ElderGuardianEntity {
+    fn get_walk_target_value_in(
+        &self,
+        pos: &pumpkin_util::math::position::BlockPos,
+        level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        crate::entity::mob::guardian::guardian_walk_target_value(level, pos)
+    }
+
+    fn get_mob_entity(&self) -> &MobEntity {
+        &self.mob_entity
+    }
+
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        level.world().is_unobstructed(self.get_entity())
+    }
+
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
         let entity = &self.mob_entity.living_entity.entity;
-        let pos = entity.pos.load();
-        let world = entity.world.load();
-        let elder: &dyn EntityBase = self;
-        let packet = CGameEvent::new(
-            GameEvent::PlayElderGuardianMobAppearance,
-            if entity.is_silent() { 0.0 } else { 1.0 },
-        );
-        for player in world.players.load().iter() {
-            let living = &player.living_entity;
-            let needs_effect =
-                living
-                    .get_effect(&StatusEffect::MINING_FATIGUE)
-                    .is_none_or(|current| {
-                        current.amplifier < EFFECT_AMPLIFIER
-                            || (current.duration != -1 && current.duration < EFFECT_DISPLAY_LIMIT)
-                    });
-            if matches!(
-                player.gamemode.load(),
-                GameMode::Survival | GameMode::Adventure
-            ) && !elder.is_allied_to(player.as_ref() as &dyn EntityBase)
-                && player.get_entity().pos.load().squared_distance_to_vec(&pos)
-                    < EFFECT_RADIUS * EFFECT_RADIUS
-                && needs_effect
-            {
-                living.add_effect(Effect {
-                    effect_type: &StatusEffect::MINING_FATIGUE,
-                    duration: EFFECT_DURATION,
-                    amplifier: EFFECT_AMPLIFIER,
-                    ambient: false,
-                    show_particles: true,
-                    show_icon: true,
-                    blend: false,
-                });
+        if !entity.is_alive() {
+            return;
+        }
+
+        if (entity.tick_count.load(Ordering::Relaxed) + entity.entity_id) % EFFECT_INTERVAL == 0 {
+            let mining_fatigue = Effect {
+                effect_type: &StatusEffect::MINING_FATIGUE,
+                duration: 6000,
+                amplifier: 2,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                blend: false,
+            };
+            let players = add_effect_to_players_around(
+                &entity.world.load(),
+                Some(self),
+                entity.pos.load(),
+                EFFECT_RADIUS,
+                &mining_fatigue,
+                EFFECT_INTERVAL,
+            );
+            let packet = CGameEvent::new(
+                GameEvent::PlayElderGuardianMobAppearance,
+                if entity.is_silent() { 0.0 } else { 1.0 },
+            );
+            for player in players {
                 player.try_send_client_packet(&packet);
             }
         }

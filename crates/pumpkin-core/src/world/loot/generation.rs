@@ -13,9 +13,12 @@ use super::{
     DynamicLootCondition, DynamicLootEntry, DynamicLootEntryKind, DynamicLootFunction,
     DynamicLootPool, DynamicLootTable, Item, ItemStack, LootCondition, LootContextParameters,
     LootEntry, LootEntryKind, LootFunction, LootFunctionKind, LootNumberProvider, LootPool,
-    LootTable, LootTableHandle, RandomImpl, Taggable, Xoroshiro, apply_bonus_formula,
-    check_condition, check_dynamic_condition, get_loot_table, smelt,
+    LootTable, LootTableHandle, RandomImpl, Taggable, Xoroshiro, add_stew_effect,
+    apply_bonus_formula, check_condition, check_dynamic_condition, get_loot_table, smelt,
 };
+use pumpkin_data::data_component::DataComponent;
+use pumpkin_data::data_component_impl::DataComponentImpl;
+use pumpkin_data::effect::StatusEffect;
 
 #[derive(Clone, Copy)]
 pub(super) enum Table<'a> {
@@ -177,7 +180,7 @@ impl<'a> Entry<'a> {
     }
 }
 impl<'a> Functions<'a> {
-    fn iter(self) -> impl Iterator<Item = (LootFunctionKind, Condition<'a>, Option<&'a str>)> {
+    fn iter(self) -> impl Iterator<Item = (&'a LootFunctionKind, Condition<'a>, Option<&'a str>)> {
         let (s, d): (&[_], &[_]) = match self {
             Self::Static(functions) => (functions, &[]),
             Self::Dynamic(functions) => (&[], functions),
@@ -185,14 +188,14 @@ impl<'a> Functions<'a> {
         s.iter()
             .map(|function: &LootFunction| {
                 (
-                    function.kind,
+                    &function.kind,
                     Condition::Static(function.condition),
                     function.enchantment,
                 )
             })
             .chain(d.iter().map(|function: &DynamicLootFunction| {
                 (
-                    function.kind,
+                    &function.kind,
                     Condition::Dynamic(&function.condition),
                     function.enchantment.as_deref(),
                 )
@@ -214,77 +217,7 @@ struct Candidate<'a> {
 struct Stack {
     item: &'static Item,
     count: i32,
-    enchantments: Vec<(&'static Enchantment, i32)>,
-    potion: Option<&'static Potion>,
-}
-
-impl Stack {
-    const fn new(item: &'static Item) -> Self {
-        Self {
-            item,
-            count: 1,
-            enchantments: Vec::new(),
-            potion: None,
-        }
-    }
-
-    fn to_item_stack(&self, count: i32) -> ItemStack {
-        let mut item_stack = ItemStack::new(count as u8, self.item);
-        if self.item == &Item::ENCHANTED_BOOK && !self.enchantments.is_empty() {
-            item_stack.patch.push((
-                DataComponent::StoredEnchantments,
-                Some(Box::new(StoredEnchantmentsImpl {
-                    enchantment: Cow::Owned(self.enchantments.clone()),
-                })),
-            ));
-        } else {
-            for &(enchantment, level) in &self.enchantments {
-                item_stack.enchant(enchantment, level);
-            }
-        }
-        if let Some(potion) = self.potion {
-            item_stack.patch.push((
-                DataComponent::PotionContents,
-                Some(
-                    PotionContentsImpl {
-                        potion_id: Some(i32::from(potion.id)),
-                        custom_color: None,
-                        custom_effects: Vec::new(),
-                        custom_name: None,
-                    }
-                    .to_dyn(),
-                ),
-            ));
-        }
-        item_stack
-    }
-}
-
-/// The enchantments an `enchant_randomly` function picks from: its ids and `#tags`, or every
-/// enchantment without options.
-fn enchantment_options(options: Option<&str>) -> Vec<&'static Enchantment> {
-    let Some(options) = options else {
-        return Enchantment::all().copied().collect();
-    };
-    let mut enchantments = Vec::new();
-    for option in options.split(',') {
-        if let Some(tag) = option.strip_prefix('#') {
-            let key = if tag.contains(':') {
-                tag.to_owned()
-            } else {
-                format!("minecraft:{tag}")
-            };
-            enchantments.extend(
-                get_tag_values(RegistryKey::Enchantment, &key)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|name| Enchantment::from_name(name)),
-            );
-        } else if let Some(enchantment) = Enchantment::from_name(option) {
-            enchantments.push(enchantment);
-        }
-    }
-    enchantments
+    patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
 }
 
 pub(super) fn generate(
@@ -315,7 +248,15 @@ pub(super) fn generate(
         let mut count = stack.count;
         while count > 0 {
             let split = count.min(max_count);
-            result.push(stack.to_item_stack(split));
+            let mut item_stack = ItemStack::new(split as u8, stack.item);
+            item_stack.patch = stack
+                .patch
+                .iter()
+                .map(|(component, value)| {
+                    (*component, value.as_ref().map(|value| value.clone_dyn()))
+                })
+                .collect();
+            result.push(item_stack);
             count -= split;
         }
     }
@@ -513,23 +454,79 @@ impl Generator<'_, '_> {
         output: &mut Vec<Stack>,
     ) {
         if let Some(item) = candidate.item {
-            self.emit(Stack::new(item), functions, output);
+            self.emit(
+                Stack {
+                    item,
+                    count: 1,
+                    patch: Vec::new(),
+                },
+                functions,
+                output,
+            );
             return;
         }
         match candidate.entry.kind() {
             Kind::Item(name) => {
                 if let Some(item) = Item::from_registry_key(name.trim_start_matches("minecraft:")) {
-                    self.emit(Stack::new(item), functions, output);
+                    self.emit(
+                        Stack {
+                            item,
+                            count: 1,
+                            patch: Vec::new(),
+                        },
+                        functions,
+                        output,
+                    );
                 }
             }
-            // Dynamic drops emit nothing without a block-registered callback.
-            Kind::Dynamic(_name) => {}
+            Kind::Dynamic(name) => {
+                if matches!(name, "minecraft:sherds" | "sherds")
+                    && let Some(world) = self.params.world
+                    && let Some(pos) = self.params.position
+                    && let Some(entity) =
+                        world.get_block_entity(&pumpkin_util::math::position::BlockPos::floored_v(
+                            pos,
+                        ))
+                    && let Some(pot) = entity
+                        .as_any()
+                        .downcast_ref::<crate::block::entities::decorated_pot::DecoratedPotBlockEntity>()
+                {
+                    let decorations = pot.get_decorations();
+                    for side in [
+                        decorations.left,
+                        decorations.back,
+                        decorations.front,
+                        decorations.right,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        self.emit(
+                            Stack {
+                                item: side.item,
+                                count: i32::from(side.item_count),
+                                patch: side.patch,
+                            },
+                            functions,
+                            output,
+                        );
+                    }
+                }
+            }
             Kind::Tag(name, _) => {
                 for name in Item::get_tag_values(name).unwrap_or_default() {
                     if let Some(item) =
                         Item::from_registry_key(name.trim_start_matches("minecraft:"))
                     {
-                        self.emit(Stack::new(item), functions, output);
+                        self.emit(
+                            Stack {
+                                item,
+                                count: 1,
+                                patch: Vec::new(),
+                            },
+                            functions,
+                            output,
+                        );
                     }
                 }
             }
@@ -561,7 +558,7 @@ impl Generator<'_, '_> {
                 if !self.test(condition) {
                     continue;
                 }
-                match kind {
+                match kind.clone() {
                     LootFunctionKind::SetCount { count, add } => {
                         let count = self.number_int(count);
                         stack.count = if add {
@@ -614,7 +611,9 @@ impl Generator<'_, '_> {
                         };
                     }
                     LootFunctionKind::ExplosionDecay => {
-                        if let Some(radius) = self.params.explosion_radius {
+                        if let Some(radius) = self.params.explosion_radius
+                            && radius > 1.0
+                        {
                             stack.count = (0..stack.count.max(0))
                                 .filter(|_| self.rng.next_f32() <= 1.0 / radius)
                                 .count() as i32;
@@ -628,28 +627,20 @@ impl Generator<'_, '_> {
                         stack.item = item;
                         stack.count = count;
                     }
-                    LootFunctionKind::EnchantRandomly { only_compatible } => {
-                        // Vanilla `EnchantRandomlyFunction.run`.
-                        let is_book = stack.item == &Item::BOOK;
-                        let candidates: Vec<_> = enchantment_options(enchantment)
-                            .into_iter()
-                            .filter(|e| !only_compatible || is_book || e.can_enchant(stack.item))
-                            .collect();
-                        if candidates.is_empty() {
+                    LootFunctionKind::SetStewEffect(effects) => {
+                        if stack.item != &Item::SUSPICIOUS_STEW || effects.is_empty() {
                             continue;
                         }
-                        let chosen =
-                            candidates[self.rng.next_bounded_i32(candidates.len() as i32) as usize];
-                        let level = 1 + self.rng.next_bounded_i32(chosen.max_level.max(1));
-                        if is_book {
-                            stack.item = &Item::ENCHANTED_BOOK;
-                        }
-                        stack.enchantments.push((chosen, level));
-                    }
-                    LootFunctionKind::SetPotion => {
-                        stack.potion = enchantment.and_then(|id| {
-                            Potion::from_name(id.strip_prefix("minecraft:").unwrap_or(id))
-                        });
+                        let entry =
+                            &effects[self.rng.next_bounded_i32(effects.len() as i32) as usize];
+                        let duration = self.number_int(entry.duration);
+                        let Some(effect) = StatusEffect::from_minecraft_name(&entry.effect) else {
+                            continue;
+                        };
+                        let mut template = ItemStack::new(1, stack.item);
+                        template.patch = std::mem::take(&mut stack.patch);
+                        add_stew_effect(&mut template, effect, duration);
+                        stack.patch = template.patch;
                     }
                 }
             }

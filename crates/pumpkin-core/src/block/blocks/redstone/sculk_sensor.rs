@@ -5,8 +5,8 @@ use crate::block::entities::calibrated_sculk_sensor::CalibratedSculkSensorBlockE
 use crate::block::entities::sculk_sensor::SculkSensorBlockEntity;
 use crate::block::{
     BlockBehaviour, BlockMetadata, EmitsRedstonePowerArgs, GetComparatorOutputArgs,
-    GetRedstonePowerArgs, OnEntityStepArgs, OnPlaceArgs, OnScheduledTickArgs, PathComputationType,
-    PlacedArgs,
+    GetRedstonePowerArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs, OnScheduledTickArgs,
+    OnStateReplacedArgs, PathComputationType, PlacedArgs,
 };
 use crate::entity::EntityBase;
 use crate::world::World;
@@ -15,10 +15,9 @@ use pumpkin_data::block_properties::{
     CalibratedSculkSensorLikeProperties, HorizontalFacing, SculkSensorLikeProperties,
     SculkSensorPhase,
 };
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
@@ -41,6 +40,13 @@ const fn horizontal_facing_to_dir(facing: HorizontalFacing) -> BlockDirection {
     }
 }
 
+/// Vanilla `SculkSensorBlock.updateNeighbours`: notifies both the sensor's own cell
+/// and the cell below it, which receives strong direct power downwards.
+fn update_neighbors(world: &Arc<World>, pos: &BlockPos) {
+    world.update_neighbors(pos, None);
+    world.update_neighbors(&pos.down(), None);
+}
+
 /// Both sensor variants carry the same phase property under different types.
 fn sculk_sensor_phase(block: &Block, state_id: BlockStateId) -> SculkSensorPhase {
     if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
@@ -48,6 +54,23 @@ fn sculk_sensor_phase(block: &Block, state_id: BlockStateId) -> SculkSensorPhase
     } else {
         SculkSensorLikeProperties::from_state_id(state_id).sculk_sensor_phase
     }
+}
+
+fn get_calibrated_sculk_sensor_input_strength(
+    world: &World,
+    pos: &BlockPos,
+    facing: HorizontalFacing,
+) -> u8 {
+    let input_dir = horizontal_facing_to_dir(facing).opposite();
+    let neighbor_pos = pos.offset(input_dir.to_offset());
+    let (neighbor_block, neighbor_state) = world.get_block_and_state(&neighbor_pos);
+    super::get_redstone_power(
+        neighbor_block,
+        neighbor_state,
+        world,
+        &neighbor_pos,
+        input_dir,
+    )
 }
 
 impl SculkSensorBlock {
@@ -60,28 +83,29 @@ impl SculkSensorBlock {
         }
     }
 
-    /// `SculkSensorBlock.canActivate`.
-    fn can_activate(block: &Block, state_id: BlockStateId) -> bool {
-        sculk_sensor_phase(block, state_id) == SculkSensorPhase::Inactive
-    }
-
-    /// `SculkSensorBlockEntity.VibrationUser.canReceiveVibration`.
-    pub fn can_receive_vibration(
-        world: &World,
-        pos: &BlockPos,
-        origin: &BlockPos,
-        event: GameEvent,
-    ) -> bool {
-        if origin == pos && matches!(event, GameEvent::BlockDestroy | GameEvent::BlockPlace) {
-            return false;
-        }
-        if vibration::event_frequency(event) == 0 {
-            return false;
-        }
-        let (block, state) = world.get_block_and_state(pos);
-        (block.id == BlockId::SCULK_SENSOR || block.id == BlockId::CALIBRATED_SCULK_SENSOR)
-            && Self::can_activate(block, state.id)
-    }
+                props.sculk_sensor_phase = SculkSensorPhase::Active;
+                props.power = power;
+                world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
+                update_neighbors(world, pos);
+                if !props.waterlogged {
+                    world.play_block_sound(
+                        Sound::BlockSculkSensorClicking,
+                        SoundCategory::Blocks,
+                        *pos,
+                    );
+                }
+                world.emit_game_event(
+                    GameEvent::SculkSensorTendrilsClicking.name(),
+                    pos.to_centered_f64(),
+                );
+                world.schedule_block_tick(block, *pos, 30, TickPriority::Normal);
+            }
+        } else if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
+            let state = world.get_block_state(pos);
+            let mut props = CalibratedSculkSensorLikeProperties::from_state_id(state.id);
+            if props.sculk_sensor_phase == SculkSensorPhase::Inactive {
+                let calibrated_freq =
+                    get_calibrated_sculk_sensor_input_strength(world, pos, props.facing);
 
     /// `CalibratedSculkSensorBlockEntity.VibrationUser`: a signal into the back of the sensor
     /// limits it to vibrations of that frequency.
@@ -118,81 +142,23 @@ impl SculkSensorBlock {
         Self::activate(world, pos, block, state.id, source, power, frequency);
     }
 
-    /// `SculkSensorBlock.activate`.
-    fn activate(
-        world: &Arc<World>,
-        pos: &BlockPos,
-        block: &Block,
-        state_id: BlockStateId,
-        source: Option<&Arc<dyn EntityBase>>,
-        power: u8,
-        frequency: i32,
-    ) {
-        let (new_state, waterlogged) = if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
-            let mut props = CalibratedSculkSensorLikeProperties::from_state_id(state_id);
-            props.sculk_sensor_phase = SculkSensorPhase::Active;
-            props.power = power;
-            (props.to_state_id(block), props.waterlogged)
-        } else {
-            let mut props = SculkSensorLikeProperties::from_state_id(state_id);
-            props.sculk_sensor_phase = SculkSensorPhase::Active;
-            props.power = power;
-            (props.to_state_id(block), props.waterlogged)
-        };
-        world.set_block_state(pos, new_state, BlockFlags::NOTIFY_ALL);
-        world.schedule_block_tick(block, *pos, Self::active_ticks(block), TickPriority::Normal);
-        Self::update_neighbours(world, pos);
-        Self::try_resonate_vibration(world, pos, source, frequency);
-        world.game_event(
-            GameEvent::SculkSensorTendrilsClicking,
-            pos.to_centered_f64(),
-            GameEventContext::of(source.cloned(), None),
-        );
-        if !waterlogged {
-            world.play_sound_fine(
-                Sound::BlockSculkSensorClicking,
-                SoundCategory::Blocks,
-                &pos.to_centered_f64(),
-                1.0,
-                rand::random::<f32>() * 0.2 + 0.8,
-            );
-        }
-    }
-
-    /// `SculkSensorBlock.updateNeighbours`.
-    fn update_neighbours(world: &Arc<World>, pos: &BlockPos) {
-        world.update_neighbors(pos, None);
-        let block = world.get_block(pos);
-        world.update_neighbors_at(&pos.down(), block, None);
-    }
-
-    /// `SculkSensorBlock.tryResonateVibration`: amethyst next to the sensor repeats the vibration as
-    /// the resonance event of the same frequency.
-    fn try_resonate_vibration(
-        world: &Arc<World>,
-        pos: &BlockPos,
-        source: Option<&Arc<dyn EntityBase>>,
-        frequency: i32,
-    ) {
-        let Some(event) = vibration::resonance_event(frequency) else {
-            return;
-        };
-        for direction in BlockDirection::all() {
-            let neighbor = pos.offset(direction.to_offset());
-            let (neighbor_block, neighbor_state) = world.get_block_and_state(&neighbor);
-            if neighbor_block.has_tag(&tag::Block::MINECRAFT_VIBRATION_RESONATORS) {
-                world.game_event(
-                    event,
-                    neighbor.to_centered_f64(),
-                    GameEventContext::of(source.cloned(), Some(neighbor_state.id)),
+                props.sculk_sensor_phase = SculkSensorPhase::Active;
+                props.power = power;
+                world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
+                update_neighbors(world, pos);
+                if !props.waterlogged {
+                    world.play_block_sound(
+                        Sound::BlockSculkSensorClicking,
+                        SoundCategory::Blocks,
+                        *pos,
+                    );
+                }
+                world.emit_game_event(
+                    GameEvent::SculkSensorTendrilsClicking.name(),
+                    pos.to_centered_f64(),
                 );
-                world.play_sound_fine(
-                    Sound::BlockAmethystBlockResonate,
-                    SoundCategory::Blocks,
-                    &neighbor.to_centered_f64(),
-                    1.0,
-                    resonance_pitch(frequency),
-                );
+                // Vanilla CalibratedSculkSensorBlock.getActiveTicks() is 10 ticks (vs 30 for normal).
+                world.schedule_block_tick(block, *pos, 10, TickPriority::Normal);
             }
         }
     }
@@ -211,20 +177,78 @@ impl BlockBehaviour for SculkSensorBlock {
         if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
             let mut props = CalibratedSculkSensorLikeProperties::default(args.block);
             props.facing = args.player.living_entity.entity.get_horizontal_facing();
+            props.waterlogged = args.replacing.water_source();
             props.to_state_id(args.block)
         } else {
-            let props = SculkSensorLikeProperties::default(args.block);
+            let mut props = SculkSensorLikeProperties::default(args.block);
+            props.waterlogged = args.replacing.water_source();
             props.to_state_id(args.block)
         }
     }
 
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        let waterlogged = if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
+            CalibratedSculkSensorLikeProperties::from_state_id(args.state_id).waterlogged
+        } else {
+            SculkSensorLikeProperties::from_state_id(args.state_id).waterlogged
+        };
+        if waterlogged {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                pumpkin_data::fluid::Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
+    }
+
     fn placed(&self, args: PlacedArgs<'_>) {
         if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
-            let entity = CalibratedSculkSensorBlockEntity::new(*args.position);
-            args.world.add_block_entity(Arc::new(entity));
+            if args.world.get_block_entity(args.position).is_none() {
+                let entity = CalibratedSculkSensorBlockEntity::new(*args.position);
+                args.world.add_block_entity(Arc::new(entity));
+            }
+            if Block::from_state_id(args.old_state_id) != args.block {
+                let mut props = CalibratedSculkSensorLikeProperties::from_state_id(args.state_id);
+                if (props.power > 0 || props.sculk_sensor_phase != SculkSensorPhase::Inactive)
+                    && !args
+                        .world
+                        .is_block_tick_scheduled(args.position, args.block)
+                {
+                    props.power = 0;
+                    props.sculk_sensor_phase = SculkSensorPhase::Inactive;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE,
+                    );
+                }
+            }
         } else if args.block.id == BlockId::SCULK_SENSOR {
-            let entity = SculkSensorBlockEntity::new(*args.position);
-            args.world.add_block_entity(Arc::new(entity));
+            if args.world.get_block_entity(args.position).is_none() {
+                let entity = SculkSensorBlockEntity::new(*args.position);
+                args.world.add_block_entity(Arc::new(entity));
+            }
+            if Block::from_state_id(args.old_state_id) != args.block {
+                let mut props = SculkSensorLikeProperties::from_state_id(args.state_id);
+                if (props.power > 0 || props.sculk_sensor_phase != SculkSensorPhase::Inactive)
+                    && !args
+                        .world
+                        .is_block_tick_scheduled(args.position, args.block)
+                {
+                    props.power = 0;
+                    props.sculk_sensor_phase = SculkSensorPhase::Inactive;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE,
+                    );
+                }
+            }
         }
     }
 
@@ -242,11 +266,23 @@ impl BlockBehaviour for SculkSensorBlock {
             }
         } else if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
             let props = CalibratedSculkSensorLikeProperties::from_state_id(args.state.id);
-            if props.sculk_sensor_phase == SculkSensorPhase::Active {
+            // Vanilla CalibratedSculkSensorBlock.getSignal: does not emit towards the calibration input face.
+            if props.sculk_sensor_phase == SculkSensorPhase::Active
+                && args.direction != horizontal_facing_to_dir(props.facing)
+            {
                 props.power
             } else {
                 0
             }
+        } else {
+            0
+        }
+    }
+
+    fn get_strong_redstone_power(&self, args: GetRedstonePowerArgs<'_>) -> u8 {
+        // Vanilla SculkSensorBlock.getDirectSignal: Direction.UP ? getSignal(...) : 0
+        if args.direction == BlockDirection::Up {
+            self.get_weak_redstone_power(args)
         } else {
             0
         }
@@ -299,6 +335,18 @@ impl BlockBehaviour for SculkSensorBlock {
                 props.sculk_sensor_phase = phase;
                 if clear_power {
                     props.power = 0;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    update_neighbors(args.world, args.position);
+                    args.world.schedule_block_tick(
+                        args.block,
+                        *args.position,
+                        10,
+                        TickPriority::Normal,
+                    );
                 }
                 props.to_state_id(args.block)
             } else {
@@ -306,25 +354,57 @@ impl BlockBehaviour for SculkSensorBlock {
                 props.sculk_sensor_phase = phase;
                 if clear_power {
                     props.power = 0;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    if !props.waterlogged {
+                        args.world.play_block_sound(
+                            Sound::BlockSculkSensorClickingStop,
+                            SoundCategory::Blocks,
+                            *args.position,
+                        );
+                    }
                 }
                 props.to_state_id(args.block)
             }
-        };
-        match phase {
-            // SculkSensorBlock.deactivate
-            SculkSensorPhase::Active => {
-                args.world.set_block_state(
-                    args.position,
-                    with_phase(SculkSensorPhase::Cooldown, true),
-                    BlockFlags::NOTIFY_ALL,
-                );
-                args.world.schedule_block_tick(
-                    args.block,
-                    *args.position,
-                    10,
-                    TickPriority::Normal,
-                );
-                Self::update_neighbours(args.world, args.position);
+        } else if args.block.id == BlockId::CALIBRATED_SCULK_SENSOR {
+            let mut props = CalibratedSculkSensorLikeProperties::from_state_id(state.id);
+            match props.sculk_sensor_phase {
+                SculkSensorPhase::Active => {
+                    props.sculk_sensor_phase = SculkSensorPhase::Cooldown;
+                    props.power = 0;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    update_neighbors(args.world, args.position);
+                    args.world.schedule_block_tick(
+                        args.block,
+                        *args.position,
+                        10,
+                        TickPriority::Normal,
+                    );
+                }
+                SculkSensorPhase::Cooldown => {
+                    props.sculk_sensor_phase = SculkSensorPhase::Inactive;
+                    props.power = 0;
+                    args.world.set_block_state(
+                        args.position,
+                        props.to_state_id(args.block),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    if !props.waterlogged {
+                        args.world.play_block_sound(
+                            Sound::BlockSculkSensorClickingStop,
+                            SoundCategory::Blocks,
+                            *args.position,
+                        );
+                    }
+                }
+                SculkSensorPhase::Inactive => {}
             }
             SculkSensorPhase::Cooldown => {
                 args.world.set_block_state(
@@ -346,36 +426,91 @@ impl BlockBehaviour for SculkSensorBlock {
         }
     }
 
-    /// `SculkSensorBlock.stepOn`: an entity stepping on an inactive sensor vibrates it directly.
-    fn on_entity_step(&self, args: OnEntityStepArgs<'_>) {
-        if args.below_supporting_block
-            || !Self::can_activate(args.block, args.state.id)
-            || args.entity.get_entity().entity_type == &EntityType::WARDEN
-            || !Self::can_receive_vibration(
-                args.world,
-                args.position,
-                args.position,
-                GameEvent::Step,
-            )
-        {
-            return;
+    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
+        if sculk_sensor_phase(args.block, args.old_state_id) == SculkSensorPhase::Active {
+            update_neighbors(args.world, args.position);
         }
-        let Some(block_entity) = args.world.get_block_entity(args.position) else {
-            return;
-        };
-        let Some(user) = block_entity.as_vibration_user() else {
-            return;
-        };
-        vibration::force_schedule_vibration(
-            user,
-            args.world,
-            GameEvent::Step,
-            &GameEventContext::of(vibration::entity_handle(args.world, args.entity), None),
-            args.entity.get_entity().pos.load(),
-        );
     }
 
     fn is_pathfindable(&self, _state: &BlockState, _computation_type: PathComputationType) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sculk_sensor_strong_power_only_directed_downwards() {
+        let block = &Block::SCULK_SENSOR;
+        let mut props = SculkSensorLikeProperties::default(block);
+        props.sculk_sensor_phase = SculkSensorPhase::Active;
+        props.power = 12;
+        let state = BlockState::from_id(props.to_state_id(block));
+        let pos = BlockPos::new(0, 64, 0);
+
+        // SAFETY: World is never dereferenced by get_strong_redstone_power or get_weak_redstone_power.
+        let dummy_world: &World = unsafe { std::ptr::NonNull::dangling().as_ref() };
+
+        let sensor = SculkSensorBlock;
+        for dir in BlockDirection::all() {
+            let strong = sensor.get_strong_redstone_power(GetRedstonePowerArgs {
+                world: dummy_world,
+                block,
+                state,
+                position: &pos,
+                direction: dir,
+            });
+            if dir == BlockDirection::Up {
+                assert_eq!(
+                    strong, 12,
+                    "Sculk sensor must emit strong power downwards (querying with Up)"
+                );
+            } else {
+                assert_eq!(
+                    strong, 0,
+                    "Sculk sensor must not emit strong power in other directions"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibrated_sculk_sensor_directional_signal_excludes_input_face() {
+        let block = &Block::CALIBRATED_SCULK_SENSOR;
+        let mut props = CalibratedSculkSensorLikeProperties::default(block);
+        props.sculk_sensor_phase = SculkSensorPhase::Active;
+        props.power = 15;
+        props.facing = HorizontalFacing::North;
+        let state = BlockState::from_id(props.to_state_id(block));
+        let pos = BlockPos::new(0, 64, 0);
+
+        // SAFETY: World is never dereferenced by get_strong_redstone_power or get_weak_redstone_power.
+        let dummy_world: &World = unsafe { std::ptr::NonNull::dangling().as_ref() };
+
+        let sensor = SculkSensorBlock;
+        // North is the calibration input face, so querying towards North must yield 0
+        let north_power = sensor.get_weak_redstone_power(GetRedstonePowerArgs {
+            world: dummy_world,
+            block,
+            state,
+            position: &pos,
+            direction: BlockDirection::North,
+        });
+        assert_eq!(
+            north_power, 0,
+            "Calibrated sculk sensor must not emit power back towards its input face"
+        );
+
+        // Other faces should receive the power
+        let south_power = sensor.get_weak_redstone_power(GetRedstonePowerArgs {
+            world: dummy_world,
+            block,
+            state,
+            position: &pos,
+            direction: BlockDirection::South,
+        });
+        assert_eq!(south_power, 15);
     }
 }

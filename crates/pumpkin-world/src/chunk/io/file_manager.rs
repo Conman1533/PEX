@@ -564,6 +564,124 @@ where
         self.flush_entries(true, false).await;
         self.evict();
     }
+
+    async fn is_chunk_generated(&self, folder: &LevelFolder, coord: Vector2<i32>) -> bool {
+        let region = region_of(coord);
+        let index = region_chunk_index(coord);
+        let path = D::file_path(folder, &R::file_name(region));
+
+        let cached = self
+            .regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&region)
+            .cloned();
+
+        let entry = if let Some(entry) = cached {
+            if entry
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&index)
+            {
+                return true;
+            }
+            if entry.state().is_none() && !path.exists() {
+                return false;
+            }
+            entry
+        } else {
+            if !path.exists() {
+                return false;
+            }
+            self.entry(region, path)
+        };
+
+        let _save = entry.save_lock.lock().await;
+        if entry
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&index)
+        {
+            return true;
+        }
+        if entry.open().await.is_err() {
+            return false;
+        }
+        entry.state().is_some_and(|state| {
+            state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .file
+                .has_chunk(index)
+        })
+    }
+
+    async fn delete_chunk(&self, folder: &LevelFolder, coord: Vector2<i32>) -> bool {
+        let region = region_of(coord);
+        let index = region_chunk_index(coord);
+        let path = D::file_path(folder, &R::file_name(region));
+
+        let cached = self
+            .regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&region)
+            .cloned();
+
+        let entry = if let Some(entry) = cached {
+            entry
+        } else {
+            if !path.exists() {
+                return false;
+            }
+            self.entry(region, path.clone())
+        };
+
+        let _save = entry.save_lock.lock().await;
+        let removed_pending = entry
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&index)
+            .is_some();
+        entry.hashes[index].store(0, Ordering::Relaxed);
+
+        if entry.state().is_none() && !path.exists() {
+            return removed_pending;
+        }
+        if let Err(err) = entry.open().await {
+            error!("Failed to open region file {}: {err}", path.display());
+            return removed_pending;
+        }
+
+        let delete_entry = entry.clone();
+        let deleted_from_file = run_blocking(move || {
+            let Some(state) = delete_entry.state() else {
+                return false;
+            };
+            let mut state = state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.file.delete_chunk(index) {
+                Ok(deleted) => {
+                    if deleted && state.file.has_staged() {
+                        state.staged_since.get_or_insert_with(Instant::now);
+                    }
+                    deleted
+                }
+                Err(err) => {
+                    error!("Failed deleting chunk at index {index}: {err}");
+                    false
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        removed_pending || deleted_from_file
+    }
 }
 
 pub enum LevelFileIO<D> {
@@ -616,6 +734,22 @@ where
             Self::Linear(io) => io.flush_all().await,
             Self::Anvil(io) => io.flush_all().await,
             Self::Pump(io) => io.flush_all().await,
+        }
+    }
+
+    async fn is_chunk_generated(&self, folder: &LevelFolder, coord: Vector2<i32>) -> bool {
+        match self {
+            Self::Linear(io) => io.is_chunk_generated(folder, coord).await,
+            Self::Anvil(io) => io.is_chunk_generated(folder, coord).await,
+            Self::Pump(io) => io.is_chunk_generated(folder, coord).await,
+        }
+    }
+
+    async fn delete_chunk(&self, folder: &LevelFolder, coord: Vector2<i32>) -> bool {
+        match self {
+            Self::Linear(io) => io.delete_chunk(folder, coord).await,
+            Self::Anvil(io) => io.delete_chunk(folder, coord).await,
+            Self::Pump(io) => io.delete_chunk(folder, coord).await,
         }
     }
 }
@@ -836,56 +970,43 @@ mod tests {
         assert!(region.read_chunk(1).unwrap().is_some());
     }
 
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
-    async fn unreadable_chunk_is_logged_with_its_region_and_position() {
+    async fn chunk_generated_and_deleted_across_lifecycle() {
         let dir = tempfile::TempDir::new().unwrap();
         let folder = folder(dir.path());
-        std::fs::create_dir(&folder.entities_folder).unwrap();
-        let path = folder.entities_folder.join("r.0.0.mca");
-        // Chunk 1,0 points at sector 2 and holds a record that claims zlib but isn't.
-        let payload = b"not zlib data";
-        let mut region = vec![0; 3 * 4096];
-        region[4..8].copy_from_slice(&[0, 0, 2, 1]);
-        region[8192..8196]
-            .copy_from_slice(&u32::try_from(payload.len() + 1).unwrap().to_be_bytes());
-        region[8196] = crate::chunk::format::anvil::Compression::ZLib as u8;
-        region[8197..8197 + payload.len()].copy_from_slice(payload);
-        std::fs::write(&path, region).unwrap();
-
-        let logs = LogBuffer::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
         let manager =
             ChunkFileManager::<AnvilRegion, ChunkEntityData>::new(AnvilChunkConfig::default());
-        let (tx, mut rx) = mpsc::channel(1);
-        manager
-            .fetch_chunks(&folder, &[Vector2::new(1, 0)], tx)
-            .await;
-        assert!(matches!(rx.recv().await, Some(LoadedData::Error(_))));
+        let pos = Vector2::new(3, 5);
+        let other_pos = Vector2::new(4, 5);
 
-        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<_> = logs.lines().filter(|line| line.contains("ERROR")).collect();
-        assert_eq!(lines.len(), 1, "{logs}");
-        assert!(lines[0].contains("Failed to load chunk 1,0"), "{logs}");
-        assert!(lines[0].contains(&path.display().to_string()), "{logs}");
+        assert!(!manager.is_chunk_generated(&folder, pos).await);
+        assert!(!folder.entities_folder.join("r.0.0.mca").exists());
+        assert!(!manager.delete_chunk(&folder, pos).await);
+
+        let chunk = Arc::new(ChunkEntityData {
+            x: pos.x,
+            z: pos.y,
+            data: Mutex::new(Vec::new()),
+            live: AtomicBool::new(false),
+            dirty: AtomicBool::new(true),
+        });
+        manager
+            .save_chunks(&folder, vec![(pos, chunk)])
+            .await
+            .unwrap();
+
+        assert!(manager.is_chunk_generated(&folder, pos).await);
+        assert!(!manager.is_chunk_generated(&folder, other_pos).await);
+
+        assert!(manager.delete_chunk(&folder, pos).await);
+        assert!(!manager.is_chunk_generated(&folder, pos).await);
+        assert!(!manager.delete_chunk(&folder, pos).await);
+
+        let reopened = AnvilRegion::open(
+            &folder.entities_folder.join("r.0.0.mca"),
+            Vector2::new(0, 0),
+        )
+        .unwrap();
+        assert!(!reopened.has_chunk(region_chunk_index(pos)));
     }
 }

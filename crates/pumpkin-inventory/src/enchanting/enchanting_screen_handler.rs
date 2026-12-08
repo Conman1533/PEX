@@ -399,6 +399,8 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         );
         player.on_item_enchanted(&enchanted, id + 1);
 
+        player.on_enchanted_item(level_req);
+
         true
     }
 

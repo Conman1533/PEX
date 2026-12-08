@@ -1,153 +1,100 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
-use pumpkin_data::effect::StatusEffect;
-use pumpkin_data::entity::EntityType;
-use pumpkin_data::world::WorldEvent;
+use pumpkin_data::{entity::EntityType, world::WorldEvent};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::vector3::Vector3;
 
 use crate::{
     entity::{
         Entity, EntityBase,
         area_effect_cloud::AreaEffectCloudEntity,
-        projectile::{
-            ProjectileHit, ThrownItemEntity,
-            fireball::{AIR_INERTIA, INITIAL_ACCELERATION_POWER, WATER_INERTIA},
-        },
+        boss::ender_dragon::EnderDragonPart,
+        living::LivingEntity,
+        projectile::{HurtingProjectile, ProjectileHit, ThrownItemEntity, owner::ProjectileOwner},
     },
     server::Server,
 };
 
-/// Vanilla `DragonFireball.SPLASH_RANGE`: a living entity this close to the impact gets the cloud.
 pub const SPLASH_RANGE: f64 = 4.0;
-const CLOUD_RADIUS: f32 = 3.0;
-const CLOUD_MAX_RADIUS: f32 = 7.0;
-const CLOUD_DURATION: i32 = 600;
+const SPLASH_RANGE_Y: f64 = 2.0;
+const SPLASH_RANGE_SQ: f64 = SPLASH_RANGE * SPLASH_RANGE;
 
-/// The dragon's fireball from the strafe phase. It leaves a growing cloud of dragon's breath
-/// where it lands.
 pub struct DragonFireballEntity {
-    pub thrown: ThrownItemEntity,
-    pub acceleration_power: AtomicU64,
+    pub thrown: HurtingProjectile,
 }
 
 impl DragonFireballEntity {
     #[must_use]
     pub const fn new(entity: Entity) -> Self {
+        let thrown = ThrownItemEntity {
+            entity,
+            owner: ProjectileOwner::none(),
+            gravity: 0.0,
+        };
         Self {
-            thrown: ThrownItemEntity {
-                entity,
-                owner_id: None,
-                collides_with_projectiles: false,
-                has_hit: AtomicBool::new(false),
-                left_owner: AtomicBool::new(false),
-                gravity: 0.0,
-            },
-            acceleration_power: AtomicU64::new(INITIAL_ACCELERATION_POWER.to_bits()),
+            thrown: HurtingProjectile::new(thrown, HurtingProjectile::DEFAULT_ACCELERATION_POWER),
         }
     }
 
-    /// Vanilla `new DragonFireball(level, mob, direction)`.
+    /// Mirrors `new DragonFireball(level, mob, direction)` followed by positioning by the caller.
     #[must_use]
     pub fn new_shot(entity: Entity, shooter: &Entity, direction: Vector3<f64>) -> Self {
-        let thrown = ThrownItemEntity::with_owner(entity, shooter, 0.0);
-        let accel = INITIAL_ACCELERATION_POWER;
-        thrown
-            .entity
-            .velocity
-            .store(direction.normalize().multiply(accel, accel, accel));
-        Self {
-            thrown,
-            acceleration_power: AtomicU64::new(accel.to_bits()),
+        let thrown = HurtingProjectile::new(
+            ThrownItemEntity::owned(entity, shooter, 0.0),
+            HurtingProjectile::DEFAULT_ACCELERATION_POWER,
+        );
+        thrown.assign_directional_movement(direction);
+        Self { thrown }
+    }
+
+    fn is_owned_entity(&self, other: &dyn EntityBase) -> bool {
+        if self.thrown.owner.matches(other.get_entity()) {
+            return true;
         }
-    }
-
-    fn acceleration_power(&self) -> f64 {
-        f64::from_bits(self.acceleration_power.load(Ordering::Relaxed))
-    }
-
-    /// Vanilla `DragonFireball.onHit` on the server, minus the owner check, which
-    /// `ThrownItemEntity` makes by never hitting the dragon.
-    fn spawn_breath_cloud(&self, hit_pos: Vector3<f64>) {
-        let entity = self.get_entity();
-        let world = entity.world.load_full();
-        let dimension = entity.entity_dimension.load();
-        let splash_box = BoundingBox::new_from_pos(hit_pos.x, hit_pos.y, hit_pos.z, &dimension)
-            .expand(SPLASH_RANGE, 2.0, SPLASH_RANGE);
-
-        let mut nearby = world.get_entities_at_box(&splash_box);
-        nearby.extend(
-            world
-                .get_players_at_box(&splash_box)
-                .into_iter()
-                .map(|player| player as std::sync::Arc<dyn EntityBase>),
-        );
-        let cloud_pos = nearby
-            .iter()
-            .filter(|nearby| nearby.get_living_entity().is_some())
-            .map(|nearby| nearby.get_entity().pos.load())
-            .find(|pos| pos.squared_distance_to_vec(&hit_pos) < SPLASH_RANGE * SPLASH_RANGE)
-            .unwrap_or(hit_pos);
-
-        let cloud = AreaEffectCloudEntity::dragon_breath(
-            Entity::new(world.clone(), cloud_pos, &EntityType::AREA_EFFECT_CLOUD),
-            (&StatusEffect::INSTANT_DAMAGE, 1, 1, false, true, true),
-            CLOUD_DURATION,
-            CLOUD_RADIUS,
-            (CLOUD_MAX_RADIUS - CLOUD_RADIUS) / CLOUD_DURATION as f32,
-        );
-        world.sync_world_event(
-            WorldEvent::ParticlesDragonFireballSplash,
-            hit_pos.to_block_pos(),
-            if entity.is_silent() { -1 } else { 1 },
-        );
-        world.spawn_entity(cloud);
+        if let Some(part) = other.cast_any().downcast_ref::<EnderDragonPart>() {
+            return self.thrown.owner.uuid() == Some(part.dragon_uuid);
+        }
+        false
     }
 }
 
 impl EntityBase for DragonFireballEntity {
-    fn get_owner_id(&self) -> Option<i32> {
-        self.thrown.owner_id
+    fn can_hit(&self) -> bool {
+        super::is_redirectable(self.get_entity())
+    }
+
+    fn get_projectile_owner(&self) -> Option<&ProjectileOwner> {
+        Some(&self.thrown.owner)
+    }
+
+    fn on_deflection(&self, by_attack: bool) {
+        self.thrown.on_deflection(by_attack);
     }
 
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_double("acceleration_power", self.acceleration_power());
+        self.thrown.write_nbt(nbt);
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
-        if let Some(accel) = nbt.get_double("acceleration_power") {
-            self.acceleration_power
-                .store(accel.to_bits(), Ordering::Relaxed);
-        }
+        self.thrown.read_nbt(nbt);
     }
 
-    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
-        let entity = self.get_entity();
-        let velocity = entity.velocity.load();
-        let inertia = if entity.touching_water.load(Ordering::Relaxed) {
-            WATER_INERTIA
-        } else {
-            AIR_INERTIA
-        };
-        let accel = self.acceleration_power();
-        if velocity.length() > 1e-6 {
-            let velocity = velocity
-                .normalize()
-                .multiply(accel, accel, accel)
-                .add(&velocity)
-                .multiply(inertia, inertia, inertia);
-            entity.velocity.store(velocity);
-        }
-
-        self.thrown.process_tick(caller);
+    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        self.thrown.process_tick(
+            caller,
+            server,
+            HurtingProjectile::INERTIA,
+            HurtingProjectile::LIQUID_INERTIA,
+            false,
+            |other| !self.is_owned_entity(other),
+        );
     }
 
     fn get_entity(&self) -> &Entity {
         self.thrown.get_entity()
     }
 
-    fn get_living_entity(&self) -> Option<&crate::entity::living::LivingEntity> {
+    fn get_living_entity(&self) -> Option<&LivingEntity> {
         None
     }
 
@@ -156,6 +103,57 @@ impl EntityBase for DragonFireballEntity {
     }
 
     fn on_hit(&self, hit: ProjectileHit) {
-        self.spawn_breath_cloud(hit.hit_pos());
+        if let ProjectileHit::Entity { ref entity, .. } = hit
+            && self.is_owned_entity(entity.as_ref())
+        {
+            return;
+        }
+
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let fireball_pos = entity.pos.load();
+        let search_box =
+            entity
+                .bounding_box
+                .load()
+                .expand(SPLASH_RANGE, SPLASH_RANGE_Y, SPLASH_RANGE);
+
+        let mut cloud_pos = fireball_pos;
+        let mut candidates = world.get_entities_at_box(&search_box);
+        for player in world.get_players_at_box(&search_box) {
+            candidates.push(player as Arc<dyn EntityBase>);
+        }
+
+        for candidate in candidates {
+            if candidate.get_living_entity().is_none()
+                || !candidate.get_entity().is_alive()
+                || candidate.is_spectator()
+                || self.is_owned_entity(candidate.as_ref())
+            {
+                continue;
+            }
+            let cand_pos = candidate.get_entity().pos.load();
+            if fireball_pos.squared_distance_to_vec(&cand_pos) < SPLASH_RANGE_SQ {
+                cloud_pos = cand_pos;
+                break;
+            }
+        }
+
+        let owner = self.thrown.owner.get(&world);
+        let living_owner = owner
+            .as_ref()
+            .filter(|o| o.get_living_entity().is_some())
+            .map(|o| o.get_entity());
+
+        let cloud_entity = Entity::new(world.clone(), cloud_pos, &EntityType::AREA_EFFECT_CLOUD);
+        let cloud = AreaEffectCloudEntity::create_dragon_breath(cloud_entity, living_owner);
+
+        let splash_data = if entity.is_silent() { -1 } else { 1 };
+        world.sync_world_event(
+            WorldEvent::ParticlesDragonFireballSplash,
+            entity.block_pos.load(),
+            splash_data,
+        );
+        world.spawn_entity(cloud);
     }
 }

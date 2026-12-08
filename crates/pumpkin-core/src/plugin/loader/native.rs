@@ -104,6 +104,10 @@ impl PluginLoader for NativePluginLoader {
     fn can_unload(&self) -> bool {
         !cfg!(target_os = "windows")
     }
+
+    fn binding_language(&self, _data: &(dyn Any + Send + Sync)) -> Option<String> {
+        Some("native".to_string())
+    }
 }
 
 /// Refuses a plugin whose build id isn't `server_build_id`. `None` means the plugin exports none.

@@ -36,12 +36,10 @@ impl OreFeature {
         let g = self.size as f32 / 8.0f32;
         let i = ((self.size as f32 / 16.0f32).mul_add(2.0, 1.0) / 2.0).ceil() as i32;
 
-        // Vanilla `Math.sin(dir)`: the float angle widened to double, so the sine is a double.
-        let (sin, cos) = f64::from(f).sin_cos();
-        let d = f64::from(pos.0.x) + sin * f64::from(g);
-        let e = f64::from(pos.0.x) - sin * f64::from(g);
-        let h = f64::from(pos.0.z) + cos * f64::from(g);
-        let j = f64::from(pos.0.z) - cos * f64::from(g);
+        let d = pos.0.x as f64 + (f as f64).sin() * g as f64;
+        let e = pos.0.x as f64 - (f as f64).sin() * g as f64;
+        let h = pos.0.z as f64 + (f as f64).cos() * g as f64;
+        let j = pos.0.z as f64 - (f as f64).cos() * g as f64;
 
         let l = pos.0.y as f64 + random.next_bounded_i32(3) as f64 - 2.0;
         let m = pos.0.y as f64 + random.next_bounded_i32(3) as f64 - 2.0;
@@ -54,7 +52,7 @@ impl OreFeature {
 
         for xprobe in n..=(n + q) {
             for zprobe in p..=(p + q) {
-                if o <= chunk.ocean_floor_height_exclusive(xprobe, zprobe) {
+                if o <= chunk.ocean_floor_wg_height_exclusive(xprobe, zprobe) {
                     return self.generate_vein_part(chunk, random, d, e, h, j, l, m, n, o, p, q, r);
                 }
             }
@@ -92,10 +90,8 @@ impl OreFeature {
             let e = lerp(f as f64, start_y, end_y);
             let g = lerp(f as f64, start_z, end_z);
             let h = random.next_f64() * j as f64 / 16.0;
-            // Vanilla `((Mth.sin(PI * step) + 1.0F) * ss + 1.0) / 2.0`: the table sine as a float,
-            // the rest in double (`midpoint` is exactly `(a + b) / 2` in this range).
             let l = f64::midpoint(
-                f64::from(pumpkin_util::math::sin(f32::consts::PI * f) + 1.0) * h,
+                (pumpkin_util::math::sin(f32::consts::PI * f) + 1.0) as f64 * h,
                 1.0,
             );
 

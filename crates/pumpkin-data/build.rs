@@ -26,8 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mc_data_dir = datapack_dir.join("data").join("minecraft");
     let marker_path = datapack_dir.join(MARKER_FILE);
 
-    println!("cargo:rerun-if-changed={}", mc_data_dir.display());
-    println!("cargo:rerun-if-changed={}", marker_path.display());
+    // Creating the datapack must not invalidate the build that generated it.
     println!(
         "cargo:rerun-if-changed={}",
         assets_dir.join("conventional_tags").display()

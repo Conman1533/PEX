@@ -1,17 +1,17 @@
-use super::{Controls, Goal};
+use super::{Controls, Goal, GoalReach};
 
 use crate::entity::EntityBase;
 use crate::entity::ai::goal::revenge::MobFilter;
 use crate::entity::ai::pathfinder::NavigatorGoal;
 use crate::entity::mob::Mob;
 use crate::entity::predicate::EntityPredicate;
+use crate::plugin::api::events::entity::entity_target::TargetReason;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
 const MAX_ATTACK_TIME: i64 = 20;
 
-/// Called with `true` while the mob rears up before a bite and `false` when it drops back.
-pub type StandUpWarning = fn(&dyn Mob, bool);
+type AttackCheck = fn(&mut MeleeAttackGoal, &dyn Mob, &dyn EntityBase);
 
 pub struct MeleeAttackGoal {
     goal_control: Controls,
@@ -21,13 +21,15 @@ pub struct MeleeAttackGoal {
     #[expect(dead_code)]
     target_location: Vector3<f64>,
     update_countdown_ticks: i32,
-    pub cooldown: i32,
+    cooldown: i32,
     #[expect(dead_code)]
     attack_interval_ticks: i32,
     last_update_time: i64,
     last_target_position: Option<Vector3<f64>>,
     gate: Option<MobFilter>,
-    warning: Option<StandUpWarning>,
+    attack: Option<fn(&dyn Mob, &dyn EntityBase)>,
+    check: Option<AttackCheck>,
+    on_stop: Option<fn(&dyn Mob)>,
 }
 
 impl MeleeAttackGoal {
@@ -44,7 +46,9 @@ impl MeleeAttackGoal {
             last_update_time: 0,
             last_target_position: None,
             gate: None,
-            warning: None,
+            attack: None,
+            check: None,
+            on_stop: None,
         }
     }
 
@@ -69,13 +73,96 @@ impl MeleeAttackGoal {
         self
     }
 
+    /// Replaces the swing and hit, vanilla `checkAndPerformAttack` overrides.
+    #[must_use]
+    pub const fn performing(mut self, attack: fn(&dyn Mob, &dyn EntityBase)) -> Self {
+        self.attack = Some(attack);
+        self
+    }
+
+    /// Replaces the whole `checkAndPerformAttack`, which runs every tick once the target is set.
+    /// When set, `performing` is ignored.
+    #[must_use]
+    pub const fn checking(mut self, check: AttackCheck) -> Self {
+        self.check = Some(check);
+        self
+    }
+
+    /// Runs at the start of `stop`, for subclasses that override it.
+    #[must_use]
+    pub const fn on_stop(mut self, step: fn(&dyn Mob)) -> Self {
+        self.on_stop = Some(step);
+        self
+    }
+
     #[must_use]
     pub fn get_max_cooldown(&self) -> i32 {
         self.get_tick_count(20)
     }
+
+    pub fn reset_attack_cooldown(&mut self) {
+        self.cooldown = self.get_max_cooldown();
+    }
+
+    #[must_use]
+    pub const fn get_ticks_until_next_attack(&self) -> i32 {
+        self.cooldown
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn set_ticks_until_next_attack(&mut self, ticks: i32) {
+        self.cooldown = ticks;
+    }
+
+    #[must_use]
+    pub const fn is_time_to_attack(&self) -> bool {
+        self.get_ticks_until_next_attack() <= 0
+    }
+
+    #[must_use]
+    pub fn can_perform_attack(&self, mob: &dyn Mob, target: &dyn EntityBase) -> bool {
+        self.is_time_to_attack()
+            && mob.is_in_attack_range(target)
+            && mob.has_line_of_sight(target.get_entity())
+    }
+
+    fn check_and_perform_attack(&mut self, mob: &dyn Mob, target: &dyn EntityBase) {
+        if let Some(check) = self.check {
+            check(self, mob, target);
+            return;
+        }
+        if !self.can_perform_attack(mob, target) {
+            return;
+        }
+        self.reset_attack_cooldown();
+        if let Some(attack) = self.attack {
+            attack(mob, target);
+            return;
+        }
+
+        mob.get_mob_entity().living_entity.swing_hand();
+        let damaged = mob.do_hurt_target(target);
+        if damaged {
+            mob.on_attack(target);
+        }
+    }
 }
 
 impl Goal for MeleeAttackGoal {
+    fn tick_reach(&self, mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        let links = mob
+            .get_mob_entity()
+            .get_target()
+            .map(|target| target.get_entity().entity_id)
+            .into_iter()
+            .collect();
+        Some(GoalReach {
+            speed: self.speed,
+            links,
+            ..GoalReach::default()
+        })
+    }
+
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         if self.gate.is_some_and(|gate| !gate(mob)) {
             return false;
@@ -149,6 +236,9 @@ impl Goal for MeleeAttackGoal {
     }
 
     fn stop(&mut self, mob: &dyn Mob) {
+        if let Some(on_stop) = self.on_stop {
+            on_stop(mob);
+        }
         // Only clear target if they switched to creative/spectator
         let should_clear = mob
             .get_mob_entity()
@@ -156,7 +246,7 @@ impl Goal for MeleeAttackGoal {
             .as_deref()
             .is_some_and(|entity| !EntityPredicate::ExceptCreativeOrSpectator.test(entity));
         if should_clear {
-            mob.set_mob_target(None);
+            mob.set_mob_target(None, TargetReason::ForgotTarget);
         }
 
         mob.get_mob_entity().set_attacking(false);
@@ -215,49 +305,7 @@ impl Goal for MeleeAttackGoal {
         }
 
         self.cooldown = (self.cooldown - 1).max(0);
-
-        let can_attack = self.cooldown <= 0
-            && mob.can_melee_attack()
-            && mob.get_mob_entity().is_in_attack_range(target.as_ref())
-            && mob.has_line_of_sight(target.get_entity());
-        let max_cooldown = self.get_tick_count(mob.melee_attack_interval());
-
-        if let Some(warning) = self.warning {
-            if can_attack {
-                self.cooldown = max_cooldown;
-                Self::attack(mob, target.as_ref());
-                warning(mob, false);
-            } else {
-                let reach = f64::from(target.get_entity().width()) + 3.0;
-                let dist_sq = mob
-                    .get_entity()
-                    .pos
-                    .load()
-                    .squared_distance_to_vec(&current_target_pos);
-                if dist_sq < reach * reach {
-                    if self.cooldown <= 0 {
-                        warning(mob, false);
-                        self.cooldown = max_cooldown;
-                    }
-                    if self.cooldown <= 10 {
-                        warning(mob, true);
-                    }
-                } else {
-                    self.cooldown = max_cooldown;
-                    warning(mob, false);
-                }
-            }
-        } else if can_attack {
-            self.cooldown = max_cooldown;
-
-            // Iron golem animation plays on every swing, even when blocked
-            if let Some(golem) = mob.as_iron_golem() {
-                golem.trigger_attack_animation();
-            }
-
-            mob.get_mob_entity().living_entity.swing_hand();
-            Self::attack(mob, target.as_ref());
-        }
+        self.check_and_perform_attack(mob, target.as_ref());
     }
 
     fn should_run_every_tick(&self) -> bool {

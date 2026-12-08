@@ -1,33 +1,41 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
-use pumpkin_data::attributes::Attributes;
-use pumpkin_data::entity::{EntityStatus, EntityType};
-use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::tag::{self, Taggable};
+use pumpkin_data::BlockState;
+use pumpkin_data::entity::EntityType;
+use pumpkin_data::sound::Sound;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_world::world::BlockFlags;
 
+use crate::entity::ageable::AgeableMob;
+use crate::entity::ai::behavior::hunting::{self, Hunt};
+use crate::entity::ai::target_match::TargetMatch;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
-    ai::{
-        goal::{
-            active_target::ActiveTargetGoal, look_at_entity::LookAtEntityGoal,
-            melee_attack::MeleeAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
-            wander_around::WanderAroundGoal,
-        },
-        pathfinder::node::PathType,
+    ai::goal::{
+        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+        melee_attack::MeleeAttackGoal, swim::SwimGoal, wander_around::WanderAroundGoal,
     },
     mob::{
         Mob, MobEntity,
         patrol::{PatrolData, PatrollingMonster},
         raider::{
-            Raider, RaiderData, is_abstract_villager, raider_can_attack, register_raider_goals,
+            self, HoldGroundAttackGoal, PathfindToRaidGoal, Raider, RaiderCelebrationGoal,
+            RaiderData, RaiderMoveThroughVillageGoal,
         },
     },
 };
+
+const RAVAGER_HUNTS: &[Hunt] = &[
+    Hunt::new(3, TargetMatch::Type(&EntityType::PLAYER), true),
+    Hunt::new(4, TargetMatch::VILLAGER_LIKE, true).only_mobs(is_adult),
+    Hunt::new(4, TargetMatch::Type(&EntityType::IRON_GOLEM), true),
+];
+
+fn is_adult(mob: &dyn Mob) -> bool {
+    !mob.as_ageable().is_some_and(AgeableMob::is_baby)
+}
 
 pub struct RavagerEntity {
     pub mob_entity: MobEntity,
@@ -72,30 +80,9 @@ impl RavagerEntity {
                 LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
             );
 
-            target_selector.add_goal(
-                2,
-                Box::new(
-                    RevengeGoal::new(true)
-                        .ignoring(|entity_type| {
-                            entity_type.has_tag(&tag::EntityType::MINECRAFT_RAIDERS)
-                        })
-                        .alerting_others(),
-                ),
-            );
-            target_selector.add_goal(
-                3,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::PLAYER, true),
-            );
-            target_selector.add_goal(
-                4,
-                ActiveTargetGoal::predicated(&mob_arc.mob_entity, 10, true, |target, _| {
-                    is_abstract_villager(target.entity.entity_type)
-                }),
-            );
-            target_selector.add_goal(
-                4,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::IRON_GOLEM, true),
-            );
+            let target_selector = &mob_arc.mob_entity.target_selector;
+            target_selector.add_goal(2, raider::revenge_goal());
+            hunting::apply(target_selector, &mob_arc.mob_entity, RAVAGER_HUNTS);
         };
 
         mob_arc
@@ -103,96 +90,25 @@ impl RavagerEntity {
 }
 
 impl Mob for RavagerEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityRavagerAmbient)
+    fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
+        !level.contains_any_liquid(self.get_entity().bounding_box.load())
     }
 
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityRavagerStep, 0.15)
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityRavagerStep, 0.15, 1.0);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
-    }
-
-    fn is_mob_immobile(&self) -> bool {
-        self.mob_entity.living_entity.is_dead_or_dying()
-            || self.attack_tick.load(Ordering::Relaxed) > 0
-    }
-
-    /// Vanilla `Ravager.aiStep`.
-    fn mob_tick(&self, _caller: &dyn EntityBase) {
-        let living = &self.mob_entity.living_entity;
-        if !living.is_alive() {
-            return;
-        }
-        let speed = if self.is_mob_immobile() {
-            0.0
-        } else {
-            let max_speed = if self.mob_entity.get_target().is_some() {
-                0.35
-            } else {
-                0.3
-            };
-            let base = living.get_attribute_base(&Attributes::MOVEMENT_SPEED);
-            pumpkin_util::math::lerp(0.1, base, max_speed)
-        };
-        living.set_attribute_base(&Attributes::MOVEMENT_SPEED, speed);
-
-        let entity = &living.entity;
-        let world = entity.world.load_full();
-        if entity.horizontal_collision.load(Ordering::Relaxed)
-            && world.level_info.load().game_rules.mob_griefing
-        {
-            let bb = entity.bounding_box.load().expand(0.2, 0.2, 0.2);
-            let mut destroyed = false;
-            for x in bb.min.x.floor() as i32..=bb.max.x.floor() as i32 {
-                for y in bb.min.y.floor() as i32..=bb.max.y.floor() as i32 {
-                    for z in bb.min.z.floor() as i32..=bb.max.z.floor() as i32 {
-                        let pos = BlockPos::new(x, y, z);
-                        if world.get_block(&pos).has_tag(&tag::Block::MINECRAFT_LEAVES) {
-                            destroyed |= world
-                                .break_block(&pos, None, BlockFlags::NOTIFY_ALL)
-                                .is_some();
-                        }
-                    }
-                }
-            }
-            if !destroyed && entity.on_ground.load(Ordering::Relaxed) {
-                living.jump();
-            }
-        }
-
-        let tick = self.attack_tick.load(Ordering::Relaxed);
-        if tick > 0 {
-            self.attack_tick.store(tick - 1, Ordering::Relaxed);
-        }
-    }
-
-    fn can_attack(&self, target: &dyn EntityBase) -> bool {
-        raider_can_attack(self, target)
-    }
-
-    fn before_melee_attack(&self, _target: &dyn EntityBase) {
-        self.attack_tick.store(10, Ordering::Relaxed);
-        let entity = &self.mob_entity.living_entity.entity;
-        let world = entity.world.load();
-        world.send_entity_status(
-            entity,
-            EntityStatus::StartAttacking,
-            ActorEventID::StartAttacking,
-        );
-        world.play_sound_fine(
-            Sound::EntityRavagerAttack,
-            SoundCategory::Hostile,
-            &entity.pos.load(),
-            1.0,
-            1.0,
-        );
+    fn get_attack_bounding_box(
+        &self,
+        horizontal_expansion: f64,
+    ) -> pumpkin_util::math::boundingbox::BoundingBox {
+        // Vanilla `Ravager.getAttackBoundingBox`
+        super::attack_bounding_box(&self.mob_entity.living_entity.entity, horizontal_expansion)
+            .expand(-0.05, 0.0, -0.05)
     }
 
     fn as_patrolling_monster(&self) -> Option<&dyn PatrollingMonster> {

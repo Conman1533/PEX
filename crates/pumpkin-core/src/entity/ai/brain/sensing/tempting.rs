@@ -7,62 +7,39 @@ use pumpkin_data::tag::{self, Taggable};
 use super::super::BrainTick;
 use super::super::memory::{MemoryModuleId, types};
 use super::Sensor;
+use crate::entity::EntityBase;
 use crate::entity::ai::target_predicate::TargetPredicate;
 use crate::entity::mob::Mob;
 use crate::entity::player::Player;
 
 const REQUIRES: [MemoryModuleId; 1] = [types::TEMPTING_PLAYER.id()];
 
-/// Vanilla's temptation predicate, which also gets the tempted mob.
-pub type Temptations = fn(&dyn Mob, &ItemStack) -> bool;
-
-/// Vanilla `TemptingSensor`: the nearest player holding a temptation in either hand, within the
-/// mob's `tempt_range`, line of sight ignored.
+/// The nearest player holding an item the mob is tempted by.
 pub struct TemptingSensor {
-    temptations: Temptations,
+    temptations: fn(&dyn Mob, &ItemStack) -> bool,
 }
 
 impl TemptingSensor {
     #[must_use]
-    pub const fn new(temptations: Temptations) -> Self {
-        Self { temptations }
-    }
-
-    /// Vanilla `TemptingSensor.forAnimal`, the `food_temptations` sensor.
-    #[must_use]
     pub const fn for_animal() -> Self {
-        Self::new(animal_food)
+        Self {
+            temptations: |mob, stack| mob.as_animal().is_some_and(|animal| animal.is_food(stack)),
+        }
     }
 
-    /// The `frog_temptations` sensor: vanilla `FrogAi.getTemptations`.
     #[must_use]
     pub const fn for_frog() -> Self {
-        Self::new(frog_food)
+        Self {
+            temptations: |_, stack| stack.item.has_tag(&tag::Item::MINECRAFT_FROG_FOOD),
+        }
     }
 
-    /// The `nautilus_temptations` sensor: vanilla `NautilusAi.getTemptations`.
     #[must_use]
     pub const fn for_nautilus() -> Self {
-        Self::new(nautilus_food)
+        Self {
+            temptations: |_, stack| stack.item.has_tag(&tag::Item::MINECRAFT_NAUTILUS_FOOD),
+        }
     }
-
-    fn player_holding_temptation(&self, mob: &dyn Mob, player: &Player) -> bool {
-        let inventory = player.inventory();
-        (self.temptations)(mob, &inventory.held_item())
-            || (self.temptations)(mob, &inventory.off_hand_item())
-    }
-}
-
-fn animal_food(mob: &dyn Mob, stack: &ItemStack) -> bool {
-    mob.as_animal().is_some_and(|animal| animal.is_food(stack))
-}
-
-fn frog_food(_mob: &dyn Mob, stack: &ItemStack) -> bool {
-    stack.item.has_tag(&tag::Item::MINECRAFT_FROG_FOOD)
-}
-
-fn nautilus_food(_mob: &dyn Mob, stack: &ItemStack) -> bool {
-    stack.item.has_tag(&tag::Item::MINECRAFT_NAUTILUS_FOOD)
 }
 
 impl Sensor for TemptingSensor {
@@ -71,38 +48,30 @@ impl Sensor for TemptingSensor {
     }
 
     fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
-        let range = tick
-            .mob
-            .get_mob_entity()
-            .living_entity
-            .get_attribute_value(&Attributes::TEMPT_RANGE);
+        let mob = tick.mob;
+        let living = &mob.get_mob_entity().living_entity;
         let targeting = TargetPredicate::create_non_attackable()
             .ignore_visibility()
-            .set_base_max_distance(range);
-        let body = tick.mob.get_entity();
-        let position = body.pos.load();
-        let tempting = tick
+            .set_base_max_distance(living.get_attribute_value(&Attributes::TEMPT_RANGE));
+        let position = living.entity.pos.load();
+        let distance = |player: &Arc<Player>| {
+            position.squared_distance_to_vec(&player.get_entity().pos.load())
+        };
+        let nearest = tick
             .world
             .players
             .load()
             .iter()
             .filter(|player| {
+                let inventory = player.inventory();
                 !player.is_spectator()
-                    && targeting.test(tick.world, Some(tick.mob), player.as_ref())
-                    && self.player_holding_temptation(tick.mob, player)
-                    && !body.has_passenger(player.entity_id())
+                    && targeting.test(tick.world, Some(mob), player.as_ref())
+                    && ((self.temptations)(mob, &inventory.held_item())
+                        || (self.temptations)(mob, &inventory.off_hand_item()))
+                    && !mob.has_passenger(player.as_ref())
             })
-            .min_by(|a, b| {
-                position
-                    .squared_distance_to_vec(&a.living_entity.entity.pos.load())
-                    .total_cmp(
-                        &position.squared_distance_to_vec(&b.living_entity.entity.pos.load()),
-                    )
-            })
-            .map(Arc::clone);
-        match tempting {
-            Some(player) => tick.state.set(types::TEMPTING_PLAYER, player),
-            None => tick.state.erase(types::TEMPTING_PLAYER.id()),
-        }
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .cloned();
+        tick.state.set_optional(types::TEMPTING_PLAYER, nearest);
     }
 }

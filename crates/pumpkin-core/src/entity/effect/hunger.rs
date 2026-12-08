@@ -10,18 +10,19 @@ fn exhaustion_per_tick(amplifier: u8) -> f32 {
 }
 
 impl MobEffect for HungerMobEffect {
-    fn should_apply_effect_tick(&self, duration: i32, _amplifier: u8) -> bool {
-        duration > 0
+    fn should_apply_effect_tick(&self, _duration: i32, _amplifier: u8) -> bool {
+        true
     }
 
-    fn apply_effect_tick(&self, living: &LivingEntity, amplifier: u8) {
+    fn apply_effect_tick(&self, living: &LivingEntity, amplifier: u8) -> bool {
         let world = living.entity.world.load();
         if let Some(entity) = world.get_entity_by_id(living.entity.entity_id)
             && let Some(player) = entity.get_player()
         {
-            // Through the player like vanilla `causeFoodExhaustion`: skipped while invulnerable.
-            player.add_exhaustion(exhaustion_per_tick(amplifier));
+            let exhaustion = 0.005 * (f32::from(amplifier) + 1.0);
+            player.add_exhaustion(exhaustion);
         }
+        true
     }
 }
 

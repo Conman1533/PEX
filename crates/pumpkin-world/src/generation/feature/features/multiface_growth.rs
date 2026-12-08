@@ -83,8 +83,17 @@ impl MultifaceGrowthFeature {
             let neighbor_pos = pos.offset(direction.to_offset());
             let neighbor_id =
                 GenerationCache::get_block_state(chunk, &neighbor_pos.0).to_block_id();
-            if !self.can_be_placed_on.contains(&neighbor_id) {
-                continue;
+
+            if self.can_be_placed_on.contains(&neighbor_id) {
+                if !self.is_valid_state_for_placement(chunk, pos, direction) {
+                    return false;
+                }
+                self.place_face(chunk, pos, direction);
+
+                if random.next_f32() < self.chance_of_spreading {
+                    self.spread_from_face_toward_random_direction(chunk, pos, direction, random);
+                }
+                return true;
             }
 
             let Some(new_state) = self.get_state_for_placement(chunk, old_state, pos, direction)
@@ -147,9 +156,7 @@ impl MultifaceGrowthFeature {
         }
     }
 
-    /// Vanilla `SpreadConfig.canSpreadInto`: the target can be replaced
-    /// and the new face can attach there.
-    fn can_spread_into<T: GenerationCache>(
+    fn is_valid_state_for_placement<T: GenerationCache>(
         &self,
         chunk: &T,
         source_pos: BlockPos,
@@ -157,27 +164,69 @@ impl MultifaceGrowthFeature {
         face: BlockDirection,
     ) -> bool {
         let existing = GenerationCache::get_block_state(chunk, &pos.0);
-        let replaceable = if self.place_block == Block::SCULK_VEIN.id {
-            VeinRules::can_spread_into(chunk, source_pos, pos, face)
-        } else {
-            let id = existing.to_block_id();
-            existing.to_state().is_air()
-                || id == self.place_block
-                || (id == Block::WATER.id && holds_water_source(existing))
-        };
-        replaceable && self.is_valid_state_for_placement(chunk, existing, pos, face)
+        if existing.to_block_id() == self.place_block {
+            let props = GlowLichenLikeProperties::from_state_id(existing);
+            let has_face = match face {
+                BlockDirection::Down => props.down,
+                BlockDirection::Up => props.up,
+                BlockDirection::North => props.north,
+                BlockDirection::South => props.south,
+                BlockDirection::West => props.west,
+                BlockDirection::East => props.east,
+            };
+            if has_face {
+                return false;
+            }
+        }
+        let neighbour_pos = pos.offset(face.to_offset());
+        let neighbour_state = GenerationCache::get_block_state(chunk, &neighbour_pos.0).to_state();
+        neighbour_state.is_side_solid(face.opposite()) || neighbour_state.is_full_cube()
     }
 
-    /// Vanilla `MultifaceBlock.isValidStateForPlacement`.
-    fn is_valid_state_for_placement<T: GenerationCache>(
+    fn can_spread_into<T: GenerationCache>(
         &self,
         chunk: &T,
-        old_state: BlockStateId,
         pos: BlockPos,
         face: BlockDirection,
     ) -> bool {
-        if old_state.to_block_id() == self.place_block && self.has_face(old_state, face) {
+        let existing = GenerationCache::get_block_state(chunk, &pos.0);
+        let id = existing.to_block_id();
+        let replaceable = existing.to_state().is_air()
+            || id == self.place_block
+            || existing == Block::WATER.default_state.id;
+        if !replaceable {
             return false;
+        }
+        self.is_valid_state_for_placement(chunk, pos, face)
+    }
+
+    fn place_face<T: GenerationCache>(&self, chunk: &mut T, pos: BlockPos, face: BlockDirection) {
+        let cur_state = GenerationCache::get_block_state(chunk, &pos.0);
+        let is_water_source = cur_state == Block::WATER.default_state.id;
+        let block = Block::from_id(self.place_block);
+
+        let mut props = GlowLichenLikeProperties {
+            down: face == BlockDirection::Down,
+            up: face == BlockDirection::Up,
+            north: face == BlockDirection::North,
+            south: face == BlockDirection::South,
+            west: face == BlockDirection::West,
+            east: face == BlockDirection::East,
+            waterlogged: is_water_source,
+        };
+
+        if cur_state.to_block_id() == self.place_block
+            && (self.place_block == Block::GLOW_LICHEN.id
+                || self.place_block == Block::SCULK_VEIN.id)
+        {
+            let cur_props = GlowLichenLikeProperties::from_state_id(cur_state);
+            props.down |= cur_props.down;
+            props.up |= cur_props.up;
+            props.north |= cur_props.north;
+            props.south |= cur_props.south;
+            props.west |= cur_props.west;
+            props.east |= cur_props.east;
+            props.waterlogged = cur_props.waterlogged;
         }
         let neighbour = pos.offset(face.to_offset());
         chunk.sculk_is_face_sturdy(neighbour, face.opposite())

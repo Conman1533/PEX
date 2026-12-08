@@ -492,7 +492,7 @@ impl NetherPortal {
         }
     }
 
-    pub fn search_for_portal(
+    pub async fn search_for_portal(
         world: &Arc<World>,
         target_pos: BlockPos,
     ) -> Option<PortalSearchResult> {
@@ -526,18 +526,15 @@ impl NetherPortal {
                 }
             }
         }
-        // Held until the candidates are checked below.
-        let _hold = super::ChunkHold::new(world, candidate_chunks.clone());
-        if !candidate_chunks.is_empty()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    for &chunk in &candidate_chunks {
-                        world.level.get_or_fetch_chunk(chunk, |_| ()).await;
-                    }
-                });
-            });
+        for chunk in &candidate_chunks {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    world
+                        .level
+                        .get_or_fetch_chunk(Vector2::new(chunk.x + dx, chunk.y + dz), |_| ())
+                        .await;
+                }
+            }
         }
 
         let worldborder = world

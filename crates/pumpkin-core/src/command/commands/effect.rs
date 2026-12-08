@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pumpkin_data::potion::Effect;
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
@@ -14,6 +16,7 @@ use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::entity::EntityBase;
+use crate::entity::living::INFINITE_DURATION;
 
 const DESCRIPTION: &str = "Adds or removes the status effects of players and other entities.";
 const PERMISSION: &str = "minecraft:command.effect";
@@ -52,9 +55,13 @@ impl CommandExecutor for GiveExecutor {
         let effect = ResourceArgument::get_mob_effect(context, "effect")?;
 
         let duration_ticks = match self.duration {
+            Duration::Default if effect.instantaneous => 1,
             Duration::Default => 30 * 20,
+            Duration::Specified if effect.instantaneous => {
+                IntegerArgumentType::get(context, "seconds")?
+            }
             Duration::Specified => IntegerArgumentType::get(context, "seconds")? * 20,
-            Duration::Infinite => -1,
+            Duration::Infinite => INFINITE_DURATION,
         };
 
         let amplifier = if self.has_amplifier {
@@ -71,27 +78,25 @@ impl CommandExecutor for GiveExecutor {
 
         let mut successes = 0;
 
-        // Vanilla gives the effect to every living target that can take it.
+        let mut last_target: Option<&dyn EntityBase> = None;
+
         for target in &targets {
             let Some(living) = target.get_living_entity() else {
                 continue;
             };
+
             let new_effect = Effect {
                 effect_type: effect,
                 duration: duration_ticks,
                 amplifier,
                 ambient: false,
                 show_particles: !hide_particles,
-                show_icon: true,
+                show_icon: !hide_particles,
                 blend: false,
             };
-            let should_skip = !living.can_be_affected(&new_effect)
-                || living
-                    .get_effect(effect)
-                    .is_some_and(|existing| existing.amplifier >= amplifier);
 
-            if !should_skip {
-                living.add_effect(new_effect);
+            if living.add_effect_with_source(new_effect, context.source.entity.as_deref()) {
+                last_target = Some(target.as_ref());
                 successes += 1;
             }
         }
@@ -106,12 +111,16 @@ impl CommandExecutor for GiveExecutor {
             return Err(ERROR_GIVE_FAILED.create_without_context());
         }
 
-        if targets.len() == 1 {
+        if successes == 1 {
             context.source.send_feedback(
                 TextComponent::translate_cross(
                     translation::java::COMMANDS_EFFECT_GIVE_SUCCESS_SINGLE,
                     translation::java::COMMANDS_EFFECT_GIVE_SUCCESS_SINGLE,
-                    [translation_name, targets[0].as_ref().get_display_name()],
+                    [
+                        translation_name,
+                        last_target.unwrap().get_display_name(),
+                        TextComponent::text((duration_ticks / 20).to_string()),
+                    ],
                 ),
                 true,
             );
@@ -122,7 +131,8 @@ impl CommandExecutor for GiveExecutor {
                     translation::java::COMMANDS_EFFECT_GIVE_SUCCESS_MULTIPLE,
                     [
                         translation_name,
-                        TextComponent::text(targets.len().to_string()),
+                        TextComponent::text(successes.to_string()),
+                        TextComponent::text((duration_ticks / 20).to_string()),
                     ],
                 ),
                 true,
@@ -142,9 +152,17 @@ enum ClearMode {
 struct ClearExecutor(ClearMode);
 
 impl CommandExecutor for ClearExecutor {
+    #[expect(clippy::too_many_lines)]
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let targets = match self.0 {
-            ClearMode::SelfAll => vec![context.source.entity_or_err()?],
+            ClearMode::SelfAll => {
+                let player = context
+                    .source
+                    .output
+                    .as_player()
+                    .ok_or_else(|| ERROR_NOT_PLAYER.create_without_context())?;
+                vec![player as Arc<dyn EntityBase>]
+            }
             ClearMode::TargetsAll | ClearMode::TargetsSpecific => {
                 EntityArgumentType::get_entities(context, "targets")?
             }
@@ -153,8 +171,15 @@ impl CommandExecutor for ClearExecutor {
         match self.0 {
             ClearMode::SelfAll | ClearMode::TargetsAll => {
                 let mut succeeded_clears = 0;
+                let mut last_target: Option<&dyn EntityBase> = None;
+
                 for target in &targets {
-                    if remove_all_effects(target.as_ref()) {
+                    let Some(living) = target.get_living_entity() else {
+                        continue;
+                    };
+
+                    if living.remove_all_effects() {
+                        last_target = Some(target.as_ref());
                         succeeded_clears += 1;
                     }
                 }
@@ -163,12 +188,12 @@ impl CommandExecutor for ClearExecutor {
                     return Err(ERROR_CLEAR_EVERYTHING_FAILED.create_without_context());
                 }
 
-                if targets.len() == 1 {
+                if succeeded_clears == 1 {
                     context.source.send_feedback(
                         TextComponent::translate_cross(
                             translation::java::COMMANDS_EFFECT_CLEAR_EVERYTHING_SUCCESS_SINGLE,
                             translation::java::COMMANDS_EFFECT_CLEAR_EVERYTHING_SUCCESS_SINGLE,
-                            [targets[0].as_ref().get_display_name()],
+                            [last_target.unwrap().get_display_name()],
                         ),
                         true,
                     );
@@ -177,7 +202,7 @@ impl CommandExecutor for ClearExecutor {
                         TextComponent::translate_cross(
                             translation::java::COMMANDS_EFFECT_CLEAR_EVERYTHING_SUCCESS_MULTIPLE,
                             translation::java::COMMANDS_EFFECT_CLEAR_EVERYTHING_SUCCESS_MULTIPLE,
-                            [TextComponent::text(targets.len().to_string())],
+                            [TextComponent::text(succeeded_clears.to_string())],
                         ),
                         true,
                     );
@@ -187,16 +212,16 @@ impl CommandExecutor for ClearExecutor {
             ClearMode::TargetsSpecific => {
                 let effect = ResourceArgument::get_mob_effect(context, "effect")?;
                 let mut succeeded_clears = 0;
+                let mut last_target: Option<&dyn EntityBase> = None;
+
                 for target in &targets {
-                    let removed = target.get_player().map_or_else(
-                        || {
-                            target
-                                .get_living_entity()
-                                .is_some_and(|living| living.remove_effect(effect))
-                        },
-                        |player| player.has_effect(effect) && player.remove_effect(effect),
-                    );
-                    if removed {
+                    let Some(living) = target.get_living_entity() else {
+                        continue;
+                    };
+
+                    if living.has_effect(effect) {
+                        living.remove_effect(effect);
+                        last_target = Some(target.as_ref());
                         succeeded_clears += 1;
                     }
                 }
@@ -205,7 +230,7 @@ impl CommandExecutor for ClearExecutor {
                     return Err(ERROR_CLEAR_SPECIFIC_FAILED.create_without_context());
                 }
 
-                if targets.len() == 1 {
+                if succeeded_clears == 1 {
                     context.source.send_feedback(
                         TextComponent::translate_cross(
                             translation::java::COMMANDS_EFFECT_CLEAR_SPECIFIC_SUCCESS_SINGLE,
@@ -216,7 +241,7 @@ impl CommandExecutor for ClearExecutor {
                                     effect.translation_key,
                                     [],
                                 ),
-                                targets[0].as_ref().get_display_name(),
+                                last_target.unwrap().get_display_name(),
                             ],
                         ),
                         true,
@@ -232,7 +257,7 @@ impl CommandExecutor for ClearExecutor {
                                     effect.translation_key,
                                     [],
                                 ),
-                                TextComponent::text(targets.len().to_string()),
+                                TextComponent::text(succeeded_clears.to_string()),
                             ],
                         ),
                         true,
@@ -272,7 +297,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Op(PermissionLvl::Two),
     ));
 
-    let seconds_node = argument("seconds", IntegerArgumentType::new(0, 1_000_000))
+    let seconds_node = argument("seconds", IntegerArgumentType::new(1, 1_000_000))
         .executes(GiveExecutor {
             duration: Duration::Specified,
             has_amplifier: false,

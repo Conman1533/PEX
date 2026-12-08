@@ -6,7 +6,7 @@ use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 use super::super::BrainTick;
 use super::super::memory::{MemoryModuleId, MemoryStatus, types, walk_target::WalkTarget};
 use super::timed::Behavior;
-use crate::entity::ai::util::{goal_utils, land_random_pos};
+use crate::entity::ai::util::{air_and_water_random_pos, goal_utils, land_random_pos};
 
 const ENTRY_CONDITIONS: [(MemoryModuleId, MemoryStatus); 2] = [
     (types::IS_PANICKING.id(), MemoryStatus::Registered),
@@ -15,7 +15,8 @@ const ENTRY_CONDITIONS: [(MemoryModuleId, MemoryStatus); 2] = [
 
 pub struct AnimalPanic {
     speed_multiplier: f32,
-    panic_causes: &'static Tag,
+    panic_causes: &'static tag::Tag,
+    fly_height: Option<i32>,
 }
 
 impl AnimalPanic {
@@ -29,12 +30,22 @@ impl AnimalPanic {
         Self {
             speed_multiplier,
             panic_causes: &tag::DamageType::MINECRAFT_PANIC_CAUSES,
+            fly_height: None,
         }
     }
 
-    /// Vanilla's `panicCausesFunction`: the damage types that start a panic.
     #[must_use]
-    pub const fn with_panic_causes(mut self, panic_causes: &'static Tag) -> Self {
+    pub const fn with_fly_height(speed_multiplier: f32, fly_height: i32) -> Self {
+        Self {
+            speed_multiplier,
+            panic_causes: &tag::DamageType::MINECRAFT_PANIC_CAUSES,
+            fly_height: Some(fly_height),
+        }
+    }
+
+    /// The damage that makes the mob panic, for mobs that use a narrower tag than `PANIC_CAUSES`.
+    #[must_use]
+    pub const fn with_panic_causes(mut self, panic_causes: &'static tag::Tag) -> Self {
         self.panic_causes = panic_causes;
         self
     }
@@ -99,7 +110,7 @@ impl Behavior for AnimalPanic {
         true
     }
 
-    fn stop(&mut self, tick: &mut BrainTick<'_>) {
+    fn stop(&mut self, tick: &mut BrainTick<'_>, _timed_out: bool) {
         tick.state.erase(types::IS_PANICKING.id());
     }
 
@@ -111,11 +122,28 @@ impl Behavior for AnimalPanic {
             .then(|| Self::look_for_water(tick))
             .flatten()
             .or_else(|| {
-                land_random_pos::get_pos(
-                    tick.mob,
-                    Self::PANIC_DISTANCE_HORIZONTAL,
-                    Self::PANIC_DISTANCE_VERTICAL,
-                )
+                if let Some(fly_height) = self.fly_height {
+                    let entity = tick.mob.get_entity();
+                    let look = pumpkin_util::math::vector3::Vector3::rotation_vector(
+                        f64::from(entity.pitch.load()),
+                        f64::from(entity.yaw.load()),
+                    );
+                    air_and_water_random_pos::get_pos(
+                        tick.mob,
+                        Self::PANIC_DISTANCE_HORIZONTAL,
+                        Self::PANIC_DISTANCE_VERTICAL,
+                        fly_height,
+                        look.x,
+                        look.z,
+                        std::f64::consts::FRAC_PI_2,
+                    )
+                } else {
+                    land_random_pos::get_pos(
+                        tick.mob,
+                        Self::PANIC_DISTANCE_HORIZONTAL,
+                        Self::PANIC_DISTANCE_VERTICAL,
+                    )
+                }
             });
         if let Some(pos) = pos {
             tick.state.set(

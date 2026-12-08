@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 
 use rustc_hash::FxHashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
@@ -27,7 +28,7 @@ use pumpkin_world::world_info::{
 use tracing::warn;
 
 use super::World;
-use crate::entity::player::{DATA_VERSION, Player};
+use crate::{entity::player::Player, net::bedrock::BedrockClient};
 
 pub trait ScoreboardTarget: Send + Sync {
     fn send_editioned<J: ClientPacket + Sync, B: BClientPacket + Sync>(
@@ -377,14 +378,11 @@ impl Scoreboard {
 
         let be_packet = BSetScore {
             action: VarInt(0), // Change
-            entries: vec![BScoreEntry {
-                scoreboard_id: score.entity_name.as_ptr() as i64, // Internal ID
-                objective_name: score.objective_name.clone(),
-                score: score.value,
-                entry_type: VarInt(3), // Fake player / Literal
-                entity_unique_id: 0,
-                custom_name: score.entity_name.clone(),
-            }],
+            entries: vec![bedrock_score_entry(
+                &score.entity_name,
+                &score.objective_name,
+                score.value.0,
+            )],
         };
 
         target.send_editioned(&je_packet, &be_packet);
@@ -441,14 +439,7 @@ impl Scoreboard {
 
         let be_packet = BSetScore {
             action: VarInt(1), // Remove
-            entries: vec![BScoreEntry {
-                scoreboard_id: entity_name.as_ptr() as i64,
-                objective_name: objective_name.to_string(),
-                score: VarInt(0),
-                entry_type: VarInt(3),
-                entity_unique_id: 0,
-                custom_name: entity_name.to_string(),
-            }],
+            entries: vec![bedrock_score_entry(entity_name, objective_name, 0)],
         };
 
         target.send_editioned(&je_packet, &be_packet);
@@ -464,14 +455,7 @@ impl Scoreboard {
         let mut be_entries = Vec::new();
         for (obj_name, obj_scores) in &self.scores {
             if obj_scores.contains_key(entity_name) {
-                be_entries.push(BScoreEntry {
-                    scoreboard_id: entity_name.as_ptr() as i64,
-                    objective_name: obj_name.clone(),
-                    score: VarInt(0),
-                    entry_type: VarInt(3),
-                    entity_unique_id: 0,
-                    custom_name: entity_name.to_string(),
-                });
+                be_entries.push(bedrock_score_entry(entity_name, obj_name, 0));
             }
         }
 
@@ -573,32 +557,20 @@ impl Scoreboard {
             return;
         }
 
-        // Vanilla `Scoreboard.addPlayerToTeam`: a holder is on one team at most, so joining
-        // another team leaves the old one first.
-        let previous = self
-            .teams
-            .values()
-            .find(|team| team.name != team_name && team.players.contains(&player))
-            .map(|team| team.name.clone());
-        if let Some(previous) = previous {
-            self.remove_player_from_team(target, &previous, &player);
+        // Vanilla removes the current membership before adding, even for a same-team join.
+        if let Some(previous_team) = self.get_entity_team(&player).map(|team| team.name.clone()) {
+            self.remove_player_from_team(target, &previous_team, &player);
         }
 
-        let Some(team) = self.teams.get_mut(team_name) else {
-            return;
-        };
-        if team.players.contains(&player) {
-            return;
+        if let Some(team) = self.teams.get_mut(team_name) {
+            team.players.push(player.clone());
+            target.send_je(&CSetPlayerTeam {
+                team_name: team_name.to_string(),
+                method: TeamMethod::AddPlayers,
+                parameters: None,
+                players: vec![player].into(),
+            });
         }
-
-        target.send_je(&CSetPlayerTeam {
-            team_name: team_name.to_string(),
-            method: TeamMethod::AddPlayers,
-            parameters: None,
-            players: vec![player.clone()].into(),
-        });
-
-        team.players.push(player);
     }
 
     pub fn remove_player_from_team(
@@ -704,14 +676,11 @@ impl Scoreboard {
                 );
                 let be_packet = BSetScore {
                     action: VarInt(0),
-                    entries: vec![BScoreEntry {
-                        scoreboard_id: score.entity_name.as_ptr() as i64,
-                        objective_name: score.objective_name.clone(),
-                        score: score.value,
-                        entry_type: VarInt(3),
-                        entity_unique_id: 0,
-                        custom_name: score.entity_name.clone(),
-                    }],
+                    entries: vec![bedrock_score_entry(
+                        &score.entity_name,
+                        &score.objective_name,
+                        score.value.0,
+                    )],
                 };
                 player.try_enqueue_packet_editioned(&je_packet, &be_packet);
             }
@@ -862,24 +831,17 @@ pub struct Team {
 }
 
 impl Team {
-    /// Vanilla `PlayerTeam.getFormattedDisplayName`: the display name in square brackets, with the
-    /// team's name on hover and as insertion, in the team's colour. PEX keeps white for vanilla's
-    /// `RESET`, so white teams stay uncoloured.
+    pub(crate) const ALLOW_FRIENDLY_FIRE: i8 = 0x01;
+    pub(crate) const SEE_FRIENDLY_INVISIBLES: i8 = 0x02;
+
     #[must_use]
-    pub fn formatted_display_name(&self) -> TextComponent {
-        let wrapped = self
-            .display_name
-            .clone()
-            .hover_event(pumpkin_util::text::hover::HoverEvent::show_text(
-                TextComponent::text(self.name.clone()),
-            ))
-            .insertion(self.name.clone())
-            .wrap_in_square_brackets();
-        if self.color == NamedColor::White {
-            wrapped
-        } else {
-            wrapped.color_named(self.color)
-        }
+    pub const fn is_allow_friendly_fire(&self) -> bool {
+        self.options & Self::ALLOW_FRIENDLY_FIRE != 0
+    }
+
+    #[must_use]
+    pub const fn can_see_friendly_invisibles(&self) -> bool {
+        self.options & Self::SEE_FRIENDLY_INVISIBLES != 0
     }
 }
 
@@ -915,61 +877,154 @@ pub struct BedrockObjective {
 }
 
 #[derive(Clone, Debug, Default)]
+enum BedrockSidebar {
+    #[default]
+    Unassigned,
+    Implicit(String),
+    Explicit,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct BedrockScoreboard {
     pub objectives: FxHashMap<String, BedrockObjective>,
     pub display_slots: FxHashMap<BedrockDisplaySlot, String>,
     pub scores: FxHashMap<(String, String), i32>,
+    sidebar: BedrockSidebar,
+}
+
+fn bedrock_score_entry(entity_name: &str, objective_name: &str, value: i32) -> BScoreEntry {
+    // IDs must survive string reallocations, score changes and scoreboard replay.
+    let mut hasher = DefaultHasher::new();
+    (entity_name, objective_name).hash(&mut hasher);
+    BScoreEntry {
+        scoreboard_id: i64::from_ne_bytes(hasher.finish().to_ne_bytes()),
+        objective_name: objective_name.to_owned(),
+        score: VarInt(value),
+        entry_type: VarInt(3), // Fake player / Literal
+        entity_unique_id: 0,
+        custom_name: entity_name.to_owned(),
+    }
+}
+
+enum BedrockObjectivePacket {
+    Remove(BRemoveObjective),
+    Display(BSetDisplayObjective),
+    Scores(BSetScore),
+}
+
+impl BedrockObjectivePacket {
+    fn send(&self, client: &BedrockClient) {
+        match self {
+            Self::Remove(packet) => client.try_enqueue_client_packet(packet),
+            Self::Display(packet) => client.try_enqueue_client_packet(packet),
+            Self::Scores(packet) => client.try_enqueue_client_packet(packet),
+        }
+    }
 }
 
 impl BedrockScoreboard {
-    pub fn add_objective(&mut self, player: &Player, objective: BedrockObjective) {
-        let be_update = BSetDisplayObjective {
-            display_slot_name: "sidebar".to_string(),
-            objective_name: objective.name.clone(),
-            objective_display_name: objective.display_name.clone(),
-            criteria_name: "dummy".to_string(),
-            sort_order: VarInt(match objective.sort_order {
-                BedrockSortOrder::Ascending => 0,
-                BedrockSortOrder::Descending => 1,
-            }),
-        };
-        player.try_enqueue_packet_editioned(
-            &pumpkin_protocol::java::client::play::CUpdateObjectives::new(
-                objective.name.clone(),
-                pumpkin_protocol::java::client::play::Mode::Add,
-                TextComponent::text(objective.display_name.clone()),
-                pumpkin_protocol::java::client::play::RenderType::Integer,
-                None,
-            ),
-            &be_update,
-        );
+    fn insert_objective(&mut self, objective: BedrockObjective) -> String {
+        let name = objective.name.clone();
+        if matches!(self.sidebar, BedrockSidebar::Unassigned)
+            && !self
+                .display_slots
+                .contains_key(&BedrockDisplaySlot::Sidebar)
+            && !self
+                .display_slots
+                .values()
+                .any(|assigned| assigned == &name)
+        {
+            // The automatic Bedrock display must not create a Java display slot.
+            self.sidebar = BedrockSidebar::Implicit(name.clone());
+        }
+        self.objectives.insert(name.clone(), objective);
+        name
+    }
 
-        self.objectives.insert(objective.name.clone(), objective);
+    fn set_display_slot(&mut self, slot: BedrockDisplaySlot, objective_name: Option<&str>) {
+        if slot == BedrockDisplaySlot::Sidebar
+            || objective_name.is_some_and(
+                |name| matches!(&self.sidebar, BedrockSidebar::Implicit(owner) if owner == name),
+            )
+        {
+            self.sidebar = BedrockSidebar::Explicit;
+        }
+        if let Some(name) = objective_name {
+            self.display_slots.insert(slot, name.to_owned());
+        } else {
+            self.display_slots.remove(&slot);
+        }
+    }
+
+    fn objective_packets(&self, name: &str) -> Vec<BedrockObjectivePacket> {
+        let objective = self.objectives.get(name);
+        let mut slots: Vec<_> = self
+            .display_slots
+            .iter()
+            .filter(|(_, objective_name)| objective_name.as_str() == name)
+            .map(|(slot, _)| *slot)
+            .collect();
+        if !self
+            .display_slots
+            .contains_key(&BedrockDisplaySlot::Sidebar)
+            && matches!(&self.sidebar, BedrockSidebar::Implicit(owner) if owner == name)
+        {
+            slots.push(BedrockDisplaySlot::Sidebar);
+        }
+
+        // Bedrock objective changes require recreating the display and restoring its rows.
+        let mut packets = vec![BedrockObjectivePacket::Remove(BRemoveObjective {
+            objective_name: name.to_owned(),
+        })];
+        for slot in slots {
+            packets.push(BedrockObjectivePacket::Display(BSetDisplayObjective {
+                display_slot_name: slot.to_str().to_owned(),
+                objective_name: name.to_owned(),
+                objective_display_name: objective.map_or_else(
+                    || name.to_owned(),
+                    |objective| objective.display_name.clone(),
+                ),
+                criteria_name: "dummy".to_owned(),
+                sort_order: VarInt(match objective.map(|objective| objective.sort_order) {
+                    Some(BedrockSortOrder::Descending) => 1,
+                    _ => 0,
+                }),
+            }));
+        }
+        packets.push(BedrockObjectivePacket::Scores(BSetScore {
+            action: VarInt(0),
+            entries: self
+                .scores
+                .iter()
+                .filter(|((_, objective_name), _)| objective_name == name)
+                .map(|((entity, objective), value)| bedrock_score_entry(entity, objective, *value))
+                .collect(),
+        }));
+        packets
+    }
+
+    pub fn add_objective(&mut self, player: &Player, objective: BedrockObjective) {
+        self.set_objective(player, objective, Mode::Add);
     }
 
     pub fn update_objective(&mut self, player: &Player, objective: BedrockObjective) {
-        let be_update = BSetDisplayObjective {
-            display_slot_name: "sidebar".to_string(),
-            objective_name: objective.name.clone(),
-            objective_display_name: objective.display_name.clone(),
-            criteria_name: "dummy".to_string(),
-            sort_order: VarInt(match objective.sort_order {
-                BedrockSortOrder::Ascending => 0,
-                BedrockSortOrder::Descending => 1,
-            }),
-        };
-        player.try_enqueue_packet_editioned(
-            &pumpkin_protocol::java::client::play::CUpdateObjectives::new(
-                objective.name.clone(),
-                pumpkin_protocol::java::client::play::Mode::Update,
-                TextComponent::text(objective.display_name.clone()),
-                pumpkin_protocol::java::client::play::RenderType::Integer,
-                None,
-            ),
-            &be_update,
-        );
+        self.set_objective(player, objective, Mode::Update);
+    }
 
-        self.objectives.insert(objective.name.clone(), objective);
+    fn set_objective(&mut self, player: &Player, objective: BedrockObjective, mode: Mode) {
+        player.try_send_client_packet(&CUpdateObjectives::new(
+            objective.name.clone(),
+            mode,
+            TextComponent::text(objective.display_name.clone()),
+            RenderType::Integer,
+            None,
+        ));
+        let name = self.insert_objective(objective);
+        if let Some(client) = player.client.bedrock() {
+            for packet in self.objective_packets(&name) {
+                packet.send(client);
+            }
+        }
     }
 
     pub fn remove_objective(&mut self, player: &Player, name: &str) {
@@ -987,6 +1042,9 @@ impl BedrockScoreboard {
             &be_remove,
         );
         self.objectives.remove(name);
+        if matches!(&self.sidebar, BedrockSidebar::Implicit(owner) if owner == name) {
+            self.sidebar = BedrockSidebar::Explicit;
+        }
         self.display_slots.retain(|_, v| v != name);
         self.scores.retain(|(_, obj), _| obj != name);
     }
@@ -997,34 +1055,30 @@ impl BedrockScoreboard {
         slot: BedrockDisplaySlot,
         objective_name: Option<&str>,
     ) {
-        let obj_name_str = objective_name.unwrap_or("");
-        let display_name = objective_name
-            .and_then(|name| self.objectives.get(name))
-            .map_or_else(|| obj_name_str.to_string(), |o| o.display_name.clone());
+        player.try_send_client_packet(&CDisplayObjective::new(
+            match slot {
+                BedrockDisplaySlot::PlayerList => ScoreboardDisplaySlot::List,
+                BedrockDisplaySlot::Sidebar => ScoreboardDisplaySlot::Sidebar,
+                BedrockDisplaySlot::BelowName => ScoreboardDisplaySlot::BelowName,
+            },
+            objective_name.unwrap_or("").to_owned(),
+        ));
 
-        let be_display = BSetDisplayObjective {
-            display_slot_name: slot.to_str().to_string(),
-            objective_name: obj_name_str.to_string(),
-            objective_display_name: display_name,
-            criteria_name: "dummy".to_string(),
-            sort_order: VarInt(0),
-        };
-        player.try_enqueue_packet_editioned(
-            &pumpkin_protocol::java::client::play::CDisplayObjective::new(
-                match slot {
-                    BedrockDisplaySlot::PlayerList => ScoreboardDisplaySlot::List,
-                    BedrockDisplaySlot::Sidebar => ScoreboardDisplaySlot::Sidebar,
-                    BedrockDisplaySlot::BelowName => ScoreboardDisplaySlot::BelowName,
-                },
-                obj_name_str.to_string(),
-            ),
-            &be_display,
-        );
-
+        self.set_display_slot(slot, objective_name);
         if let Some(name) = objective_name {
-            self.display_slots.insert(slot, name.to_string());
-        } else {
-            self.display_slots.remove(&slot);
+            if let Some(client) = player.client.bedrock() {
+                for packet in self.objective_packets(name) {
+                    packet.send(client);
+                }
+            }
+        } else if let Some(client) = player.client.bedrock() {
+            client.try_enqueue_client_packet(&BSetDisplayObjective {
+                display_slot_name: slot.to_str().to_owned(),
+                objective_name: String::new(),
+                objective_display_name: String::new(),
+                criteria_name: "dummy".to_owned(),
+                sort_order: VarInt(0),
+            });
         }
     }
 
@@ -1048,7 +1102,7 @@ impl BedrockScoreboard {
         );
         let be_score = BSetScore {
             action: VarInt(0),
-            entries: vec![],
+            entries: vec![bedrock_score_entry(entity_name, objective_name, value)],
         };
         player.try_enqueue_packet_editioned(
             &pumpkin_protocol::java::client::play::CUpdateScore::new(
@@ -1087,7 +1141,7 @@ impl BedrockScoreboard {
     pub fn remove_score(&mut self, player: &Player, entity_name: &str, objective_name: &str) {
         let be_score = BSetScore {
             action: VarInt(1),
-            entries: vec![],
+            entries: vec![bedrock_score_entry(entity_name, objective_name, 0)],
         };
         player.try_enqueue_packet_editioned(
             &pumpkin_protocol::java::client::play::CResetScore::new(
@@ -1103,7 +1157,12 @@ impl BedrockScoreboard {
     pub fn reset_scores_for_entity(&mut self, player: &Player, entity_name: &str) {
         let be_score = BSetScore {
             action: VarInt(1),
-            entries: vec![],
+            entries: self
+                .scores
+                .iter()
+                .filter(|((entity, _), _)| entity == entity_name)
+                .map(|((entity, objective), value)| bedrock_score_entry(entity, objective, *value))
+                .collect(),
         };
         player.try_enqueue_packet_editioned(
             &pumpkin_protocol::java::client::play::CResetScore::new(entity_name.to_string(), None),
@@ -1113,76 +1172,42 @@ impl BedrockScoreboard {
     }
 
     pub fn send_to_player(&self, player: &Player) {
+        if let Some(client) = player.client.bedrock() {
+            for name in self.objectives.keys() {
+                for packet in self.objective_packets(name) {
+                    packet.send(client);
+                }
+            }
+            return;
+        }
+
         for objective in self.objectives.values() {
-            let be_update = BSetDisplayObjective {
-                display_slot_name: "sidebar".to_string(),
-                objective_name: objective.name.clone(),
-                objective_display_name: objective.display_name.clone(),
-                criteria_name: "dummy".to_string(),
-                sort_order: VarInt(match objective.sort_order {
-                    BedrockSortOrder::Ascending => 0,
-                    BedrockSortOrder::Descending => 1,
-                }),
-            };
-            player.try_enqueue_packet_editioned(
-                &pumpkin_protocol::java::client::play::CUpdateObjectives::new(
-                    objective.name.clone(),
-                    pumpkin_protocol::java::client::play::Mode::Add,
-                    TextComponent::text(objective.display_name.clone()),
-                    pumpkin_protocol::java::client::play::RenderType::Integer,
-                    None,
-                ),
-                &be_update,
-            );
+            player.try_send_client_packet(&CUpdateObjectives::new(
+                objective.name.clone(),
+                Mode::Add,
+                TextComponent::text(objective.display_name.clone()),
+                RenderType::Integer,
+                None,
+            ));
         }
-
         for (slot, objective_name) in &self.display_slots {
-            let display_name = self
-                .objectives
-                .get(objective_name)
-                .map_or_else(|| objective_name.clone(), |o| o.display_name.clone());
-            let be_display = BSetDisplayObjective {
-                display_slot_name: slot.to_str().to_string(),
-                objective_name: objective_name.clone(),
-                objective_display_name: display_name,
-                criteria_name: "dummy".to_string(),
-                sort_order: VarInt(0),
-            };
-            player.try_enqueue_packet_editioned(
-                &pumpkin_protocol::java::client::play::CDisplayObjective::new(
-                    match slot {
-                        BedrockDisplaySlot::PlayerList => ScoreboardDisplaySlot::List,
-                        BedrockDisplaySlot::Sidebar => ScoreboardDisplaySlot::Sidebar,
-                        BedrockDisplaySlot::BelowName => ScoreboardDisplaySlot::BelowName,
-                    },
-                    objective_name.clone(),
-                ),
-                &be_display,
-            );
+            player.try_send_client_packet(&CDisplayObjective::new(
+                match slot {
+                    BedrockDisplaySlot::PlayerList => ScoreboardDisplaySlot::List,
+                    BedrockDisplaySlot::Sidebar => ScoreboardDisplaySlot::Sidebar,
+                    BedrockDisplaySlot::BelowName => ScoreboardDisplaySlot::BelowName,
+                },
+                objective_name.clone(),
+            ));
         }
-
         for ((entity_name, objective_name), value) in &self.scores {
-            let score = ScoreboardScore::new(
+            player.try_send_client_packet(&CUpdateScore::new(
                 entity_name.clone(),
                 objective_name.clone(),
                 VarInt(*value),
                 None,
                 None,
-            );
-            let be_score = BSetScore {
-                action: VarInt(0),
-                entries: vec![],
-            };
-            player.try_enqueue_packet_editioned(
-                &pumpkin_protocol::java::client::play::CUpdateScore::new(
-                    score.entity_name,
-                    score.objective_name,
-                    score.value,
-                    score.display_name,
-                    score.number_format,
-                ),
-                &be_score,
-            );
+            ));
         }
     }
 }
@@ -1286,11 +1311,11 @@ impl BedrockScoreboardBuilder {
     ) -> Self {
         let name = name.into();
         let obj = BedrockObjective {
-            name: name.clone(),
+            name,
             display_name: display_name.into(),
             sort_order,
         };
-        self.scoreboard.objectives.insert(name, obj);
+        self.scoreboard.insert_objective(obj);
         self
     }
 
@@ -1301,8 +1326,7 @@ impl BedrockScoreboardBuilder {
         objective_name: impl Into<String>,
     ) -> Self {
         self.scoreboard
-            .display_slots
-            .insert(slot, objective_name.into());
+            .set_display_slot(slot, Some(&objective_name.into()));
         self
     }
 
@@ -1325,370 +1349,185 @@ impl BedrockScoreboardBuilder {
     }
 }
 
-const SCOREBOARD_FILE: &str = "scoreboard.dat";
-
-/// The scoreboards of the open saves, by root folder. Vanilla keeps one scoreboard for the
-/// whole server, so every dimension of a save shares the one loaded from its `scoreboard.dat`.
-static SHARED_SCOREBOARDS: LazyLock<
-    std::sync::Mutex<FxHashMap<PathBuf, Weak<std::sync::Mutex<Scoreboard>>>>,
-> = LazyLock::new(Default::default);
-
-/// The scoreboard shared by the dimensions saved under `root_folder`, loaded on first use.
-#[must_use]
-pub fn shared_scoreboard(root_folder: &Path) -> Arc<std::sync::Mutex<Scoreboard>> {
-    let mut shared = SHARED_SCOREBOARDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    shared.retain(|_, board| board.strong_count() > 0);
-    if let Some(board) = shared.get(root_folder).and_then(Weak::upgrade) {
-        return board;
-    }
-    let board = Arc::new(std::sync::Mutex::new(
-        read_data_file(root_folder, SCOREBOARD_FILE)
-            .map(|data| Scoreboard::from_nbt(&data))
-            .unwrap_or_default(),
-    ));
-    shared.insert(root_folder.to_path_buf(), Arc::downgrade(&board));
-    board
-}
-
-pub fn save_scoreboard(root_folder: &Path, scoreboard: &Scoreboard) -> Result<(), WorldInfoError> {
-    write_data_file(
-        root_folder,
-        SCOREBOARD_FILE,
-        DATA_VERSION,
-        scoreboard.to_nbt(),
-    )
-}
-
-const TEAM_SLOTS: [(ScoreboardDisplaySlot, NamedColor); 16] = [
-    (ScoreboardDisplaySlot::TeamBlack, NamedColor::Black),
-    (ScoreboardDisplaySlot::TeamDarkBlue, NamedColor::DarkBlue),
-    (ScoreboardDisplaySlot::TeamDarkGreen, NamedColor::DarkGreen),
-    (ScoreboardDisplaySlot::TeamDarkAqua, NamedColor::DarkAqua),
-    (ScoreboardDisplaySlot::TeamDarkRed, NamedColor::DarkRed),
-    (
-        ScoreboardDisplaySlot::TeamDarkPurple,
-        NamedColor::DarkPurple,
-    ),
-    (ScoreboardDisplaySlot::TeamGold, NamedColor::Gold),
-    (ScoreboardDisplaySlot::TeamGray, NamedColor::Gray),
-    (ScoreboardDisplaySlot::TeamDarkGray, NamedColor::DarkGray),
-    (ScoreboardDisplaySlot::TeamBlue, NamedColor::Blue),
-    (ScoreboardDisplaySlot::TeamGreen, NamedColor::Green),
-    (ScoreboardDisplaySlot::TeamAqua, NamedColor::Aqua),
-    (ScoreboardDisplaySlot::TeamRed, NamedColor::Red),
-    (
-        ScoreboardDisplaySlot::TeamLightPurple,
-        NamedColor::LightPurple,
-    ),
-    (ScoreboardDisplaySlot::TeamYellow, NamedColor::Yellow),
-    (ScoreboardDisplaySlot::TeamWhite, NamedColor::White),
-];
-
-/// Vanilla `DisplaySlot` serialized name.
-fn slot_name(slot: ScoreboardDisplaySlot) -> String {
-    match slot {
-        ScoreboardDisplaySlot::List => "list".to_string(),
-        ScoreboardDisplaySlot::Sidebar => "sidebar".to_string(),
-        ScoreboardDisplaySlot::BelowName => "below_name".to_string(),
-        team => TEAM_SLOTS
-            .iter()
-            .find(|(s, _)| *s == team)
-            .map_or_else(String::new, |(_, color)| {
-                format!("sidebar.team.{}", color.name())
-            }),
-    }
-}
-
-fn slot_from_name(name: &str) -> Option<ScoreboardDisplaySlot> {
-    match name {
-        "list" => Some(ScoreboardDisplaySlot::List),
-        "sidebar" => Some(ScoreboardDisplaySlot::Sidebar),
-        "below_name" | "belowName" => Some(ScoreboardDisplaySlot::BelowName),
-        _ => {
-            let color = NamedColor::try_from(name.strip_prefix("sidebar.team.")?).ok()?;
-            TEAM_SLOTS
-                .iter()
-                .find(|(_, c)| *c == color)
-                .map(|(slot, _)| *slot)
-        }
-    }
-}
-
-fn text_to_nbt(text: &TextComponent) -> NbtTag {
-    text.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3)
-}
-
-fn compounds(list: Option<&[NbtTag]>) -> impl Iterator<Item = &NbtCompound> {
-    list.unwrap_or_default().iter().filter_map(|tag| match tag {
-        NbtTag::Compound(compound) => Some(compound),
-        _ => None,
-    })
-}
-
-fn team_from_nbt(nbt: &NbtCompound) -> Option<Team> {
-    let name = nbt.get_string("Name")?;
-    let text = |key: &str| {
-        nbt.get(key)
-            .map_or_else(TextComponent::empty, TextComponent::from_nbt)
-    };
-    let mut options = 0;
-    if nbt.get_bool("AllowFriendlyFire").unwrap_or(true) {
-        options |= 0x01;
-    }
-    if nbt.get_bool("SeeFriendlyInvisibles").unwrap_or(true) {
-        options |= 0x02;
-    }
-    Some(Team {
-        name: name.to_string(),
-        display_name: nbt.get("DisplayName").map_or_else(
-            || TextComponent::text(name.to_string()),
-            TextComponent::from_nbt,
-        ),
-        options,
-        nametag_visibility: match nbt.get_string("NameTagVisibility") {
-            Some("never") => NameTagVisibility::Never,
-            Some("hideForOtherTeams") => NameTagVisibility::HideForOtherTeams,
-            Some("hideForOwnTeam") => NameTagVisibility::HideForOwnTeam,
-            _ => NameTagVisibility::Always,
-        },
-        collision_rule: match nbt.get_string("CollisionRule") {
-            Some("never") => CollisionRule::Never,
-            Some("pushOtherTeams") => CollisionRule::PushOtherTeams,
-            Some("pushOwnTeam") => CollisionRule::PushOwnTeam,
-            _ => CollisionRule::Always,
-        },
-        color: nbt
-            .get_string("TeamColor")
-            .and_then(|color| NamedColor::try_from(color).ok())
-            .unwrap_or(NamedColor::White),
-        player_prefix: text("MemberNamePrefix"),
-        player_suffix: text("MemberNameSuffix"),
-        players: nbt
-            .get_list("Players")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|tag| match tag {
-                NbtTag::String(player) => Some(player.to_string()),
-                _ => None,
-            })
-            .collect(),
-    })
-}
-
-impl Scoreboard {
-    /// The `data` compound of vanilla's `scoreboard.dat`. Number formats are not saved.
-    #[must_use]
-    pub fn to_nbt(&self) -> NbtCompound {
-        let objectives = self
-            .objectives
-            .values()
-            .map(|objective| {
-                let mut nbt = NbtCompound::new();
-                nbt.put_string("Name", objective.name.clone());
-                nbt.put_string("CriteriaName", objective.criterion.clone());
-                nbt.put("DisplayName", text_to_nbt(&objective.display_name));
-                nbt.put_string(
-                    "RenderType",
-                    match objective.render_type {
-                        RenderType::Integer => "integer",
-                        RenderType::Hearts => "hearts",
-                    }
-                    .to_string(),
-                );
-                nbt.put_bool("display_auto_update", false);
-                NbtTag::Compound(nbt)
-            })
-            .collect();
-        let scores = self
-            .scores
-            .values()
-            .flat_map(FxHashMap::values)
-            .map(|score| {
-                let mut nbt = NbtCompound::new();
-                nbt.put_string("Name", score.entity_name.clone());
-                nbt.put_string("Objective", score.objective_name.clone());
-                nbt.put_int("Score", score.value.0);
-                nbt.put_bool("Locked", score.locked);
-                if let Some(display) = &score.display_name {
-                    nbt.put("display", text_to_nbt(display));
-                }
-                NbtTag::Compound(nbt)
-            })
-            .collect();
-        let teams = self
-            .teams
-            .values()
-            .map(|team| {
-                let mut nbt = NbtCompound::new();
-                nbt.put_string("Name", team.name.clone());
-                nbt.put("DisplayName", text_to_nbt(&team.display_name));
-                // PEX has no "reset" team colour; white is the default it stands in for.
-                if team.color != NamedColor::White {
-                    nbt.put_string("TeamColor", team.color.name().to_string());
-                }
-                nbt.put_bool("AllowFriendlyFire", team.options & 0x01 != 0);
-                nbt.put_bool("SeeFriendlyInvisibles", team.options & 0x02 != 0);
-                nbt.put("MemberNamePrefix", text_to_nbt(&team.player_prefix));
-                nbt.put("MemberNameSuffix", text_to_nbt(&team.player_suffix));
-                nbt.put_string(
-                    "NameTagVisibility",
-                    team.nametag_visibility.to_str().to_string(),
-                );
-                nbt.put_string("DeathMessageVisibility", "always".to_string());
-                nbt.put_string("CollisionRule", team.collision_rule.to_str().to_string());
-                nbt.put_list(
-                    "Players",
-                    team.players
-                        .iter()
-                        .map(|player| NbtTag::String(player.clone().into()))
-                        .collect(),
-                );
-                NbtTag::Compound(nbt)
-            })
-            .collect();
-        let mut display_slots = NbtCompound::new();
-        for (slot, objective) in &self.display_slots {
-            display_slots.put_string(&slot_name(*slot), objective.clone());
-        }
-
-        let mut data = NbtCompound::new();
-        data.put_list("Objectives", objectives);
-        data.put_list("PlayerScores", scores);
-        data.put_list("Teams", teams);
-        data.put_compound("DisplaySlots", display_slots);
-        data
-    }
-
-    /// Reads the `data` compound of vanilla's `scoreboard.dat`.
-    #[must_use]
-    pub fn from_nbt(data: &NbtCompound) -> Self {
-        let mut board = Self::default();
-        for nbt in compounds(data.get_list("Objectives")) {
-            let Some(name) = nbt.get_string("Name") else {
-                continue;
-            };
-            let display_name = nbt.get("DisplayName").map_or_else(
-                || TextComponent::text(name.to_string()),
-                TextComponent::from_nbt,
-            );
-            let render_type = if nbt.get_string("RenderType") == Some("hearts") {
-                RenderType::Hearts
-            } else {
-                RenderType::Integer
-            };
-            let criterion = nbt.get_string("CriteriaName").unwrap_or("dummy");
-            board.objectives.insert(
-                name.to_string(),
-                ScoreboardObjective::new(name, display_name, render_type, None, criterion),
-            );
-        }
-        for nbt in compounds(data.get_list("PlayerScores")) {
-            let (Some(entity), Some(objective)) =
-                (nbt.get_string("Name"), nbt.get_string("Objective"))
-            else {
-                continue;
-            };
-            if !board.objectives.contains_key(objective) {
-                continue;
-            }
-            let mut score = ScoreboardScore::new(
-                entity,
-                objective,
-                VarInt(nbt.get_int("Score").unwrap_or(0)),
-                nbt.get("display").map(TextComponent::from_nbt),
-                None,
-            );
-            score.locked = nbt.get_bool("Locked").unwrap_or(false);
-            board
-                .scores
-                .entry(objective.to_string())
-                .or_default()
-                .insert(entity.to_string(), score);
-        }
-        for team in compounds(data.get_list("Teams")).filter_map(team_from_nbt) {
-            board.teams.insert(team.name.clone(), team);
-        }
-        if let Some(slots) = data.get_compound("DisplaySlots") {
-            for (slot, objective) in &slots.child_tags {
-                if let (Some(slot), NbtTag::String(objective)) = (slot_from_name(slot), objective)
-                    && board.objectives.contains_key(&**objective)
-                {
-                    board.display_slots.insert(slot, objective.to_string());
-                }
-            }
-        }
-        board
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
 
     #[test]
-    fn the_scoreboard_survives_a_save_in_vanilla_fields() {
-        let mut board = Scoreboard::new();
-        board.add_objective(
-            &NoTarget,
-            ScoreboardObjective::new(
-                "kills",
-                TextComponent::text("Kills"),
-                RenderType::Hearts,
-                None,
-                "playerKillCount",
-            ),
+    fn bedrock_row_ids_survive_updates_and_distinguish_objectives() {
+        let original = bedrock_score_entry("§fOnline players: 12", "voxel_board", 7);
+        let name = String::from("§fOnline players: 12");
+        let updated = bedrock_score_entry(&name, "voxel_board", 6);
+        let removed = bedrock_score_entry(&name, "voxel_board", 0);
+        assert_eq!(original.scoreboard_id, updated.scoreboard_id);
+        assert_eq!(original.scoreboard_id, removed.scoreboard_id);
+        assert_ne!(
+            original.scoreboard_id,
+            bedrock_score_entry(&name, "other_board", 7).scoreboard_id
         );
-        board.set_score_value(&NoTarget, "Steve", "kills", 7);
-        board.set_display_objective(&NoTarget, ScoreboardDisplaySlot::Sidebar, Some("kills"));
-        board.set_display_objective(&NoTarget, ScoreboardDisplaySlot::TeamRed, Some("kills"));
-        board.teams.insert(
-            "red".to_string(),
-            Team {
-                name: "red".to_string(),
-                display_name: TextComponent::text("Red"),
-                options: 0x02,
-                nametag_visibility: NameTagVisibility::HideForOtherTeams,
-                collision_rule: CollisionRule::PushOwnTeam,
-                color: NamedColor::Red,
-                player_prefix: TextComponent::text("[R] "),
-                player_suffix: TextComponent::empty(),
-                players: vec!["Steve".to_string()],
-            },
+        assert_ne!(
+            original.scoreboard_id,
+            bedrock_score_entry("§fRank: None", "voxel_board", 7).scoreboard_id
         );
-
-        let data = board.to_nbt();
-        let slots = data.get_compound("DisplaySlots").unwrap();
-        assert_eq!(slots.get_string("sidebar.team.red"), Some("kills"));
-        let loaded = Scoreboard::from_nbt(&data);
-
-        let objective = loaded.get_objective("kills").unwrap();
-        assert_eq!(objective.render_type, RenderType::Hearts);
-        assert_eq!(objective.criterion, "playerKillCount");
-        assert_eq!(loaded.get_score_value("Steve", "kills"), Some(7));
-        assert_eq!(
-            loaded.get_display_objective(ScoreboardDisplaySlot::TeamRed),
-            Some("kills")
-        );
-        let team = loaded.get_team("red").unwrap();
-        assert_eq!(team.options, 0x02);
-        assert_eq!(team.color, NamedColor::Red);
-        assert_eq!(
-            team.nametag_visibility,
-            NameTagVisibility::HideForOtherTeams
-        );
-        assert_eq!(team.collision_rule, CollisionRule::PushOwnTeam);
-        assert_eq!(team.players, ["Steve"]);
+        assert_eq!(original.objective_name, "voxel_board");
+        assert_eq!(original.custom_name, name);
+        assert_eq!(original.score.0, 7);
+        assert_eq!(original.entry_type.0, 3);
     }
 
     #[test]
-    fn every_dimension_of_a_save_shares_one_scoreboard() {
-        let root = std::env::temp_dir().join(format!("pex-scoreboard-{}", std::process::id()));
-        let overworld = shared_scoreboard(&root);
-        let nether = shared_scoreboard(&root);
-        assert!(Arc::ptr_eq(&overworld, &nether));
-        let other = shared_scoreboard(&root.join("other"));
-        assert!(!Arc::ptr_eq(&overworld, &other));
+    fn bedrock_objective_refresh_restores_rows_after_all_displays() -> Result<(), Box<dyn Error>> {
+        let rows = [
+            ("§0", 8),
+            ("§fOnline players: 12", 7),
+            ("§2", 6),
+            ("§fRank: §4Owner", 5),
+            ("§fPing: 0 ms", 4),
+            ("§5", 3),
+            ("§fWebsite and IP:", 2),
+            ("§evxl.gg", 1),
+        ];
+        let mut board = BedrockScoreboardBuilder::new()
+            .objective("voxel_board", "Voxel Network", BedrockSortOrder::Descending)
+            .objective("other", "Other board", BedrockSortOrder::Ascending)
+            .display_slot(BedrockDisplaySlot::Sidebar, "voxel_board")
+            .display_slot(BedrockDisplaySlot::PlayerList, "voxel_board")
+            .score("unrelated", "other", 99)
+            .build();
+        for (name, value) in rows {
+            board
+                .scores
+                .insert((name.into(), "voxel_board".into()), value);
+        }
+        let scores = board.scores.clone();
+        let mut previous_ids = None;
+        for title in [
+            "§b§lVoxel Network",
+            "§f§lVoxel Network",
+            "§b§lVoxel Network",
+        ] {
+            board
+                .objectives
+                .get_mut("voxel_board")
+                .ok_or("Missing objective")?
+                .display_name = title.into();
+            let packets = board.objective_packets("voxel_board");
+            let [
+                BedrockObjectivePacket::Remove(remove),
+                BedrockObjectivePacket::Display(first),
+                BedrockObjectivePacket::Display(second),
+                BedrockObjectivePacket::Scores(scores),
+            ] = packets.as_slice()
+            else {
+                return Err("Expected remove, both displays, then restored scores".into());
+            };
+            assert_eq!(remove.objective_name, "voxel_board");
+            let mut slots = [
+                first.display_slot_name.as_str(),
+                second.display_slot_name.as_str(),
+            ];
+            slots.sort_unstable();
+            assert_eq!(slots, ["list", "sidebar"]);
+            for display in [first, second] {
+                assert_eq!(display.objective_name, "voxel_board");
+                assert_eq!(display.objective_display_name, title);
+                assert_eq!(display.sort_order.0, 1);
+            }
+            assert_eq!(scores.action.0, 0);
+            assert_eq!(scores.entries.len(), rows.len());
+            let mut ids = FxHashMap::default();
+            for entry in &scores.entries {
+                assert_eq!(entry.objective_name, "voxel_board");
+                let expected = rows
+                    .iter()
+                    .find(|(name, _)| *name == entry.custom_name)
+                    .ok_or("Unexpected score row")?;
+                assert_eq!(entry.score.0, expected.1);
+                assert_eq!(entry.entry_type.0, 3);
+                ids.insert(entry.custom_name.clone(), entry.scoreboard_id);
+            }
+            if let Some(previous) = previous_ids {
+                assert_eq!(ids, previous);
+            }
+            previous_ids = Some(ids);
+        }
+        assert_eq!(board.scores, scores);
+        Ok(())
+    }
+
+    #[test]
+    fn unassigned_bedrock_objective_preserves_an_occupied_sidebar() {
+        let mut board = BedrockScoreboardBuilder::new()
+            .objective("displayed", "Displayed", BedrockSortOrder::Ascending)
+            .objective("unassigned", "Unassigned", BedrockSortOrder::Ascending)
+            .build();
+
+        assert!(board.objective_packets("displayed").iter().any(|packet| {
+            matches!(packet, BedrockObjectivePacket::Display(display) if display.display_slot_name == "sidebar")
+        }));
+
+        board
+            .display_slots
+            .insert(BedrockDisplaySlot::Sidebar, "displayed".into());
+        assert!(
+            !board
+                .objective_packets("unassigned")
+                .iter()
+                .any(|packet| { matches!(packet, BedrockObjectivePacket::Display(_)) })
+        );
+    }
+
+    #[test]
+    fn implicit_bedrock_sidebar_survives_updates_replay_and_explicit_clear() {
+        fn displayed_names(board: &BedrockScoreboard) -> Vec<String> {
+            board
+                .objectives
+                .keys()
+                .flat_map(|name| board.objective_packets(name))
+                .filter_map(|packet| match packet {
+                    BedrockObjectivePacket::Display(display) => Some(display.objective_name),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let mut board = BedrockScoreboardBuilder::new()
+            .objective("first", "First", BedrockSortOrder::Ascending)
+            .objective("second", "Second", BedrockSortOrder::Ascending)
+            .build();
+        assert_eq!(displayed_names(&board), ["first"]);
+        assert!(board.display_slots.is_empty());
+        board.insert_objective(BedrockObjective {
+            name: "second".into(),
+            display_name: "Updated".into(),
+            sort_order: BedrockSortOrder::Descending,
+        });
+        assert_eq!(displayed_names(&board.clone()), ["first"]);
+        board.set_display_slot(BedrockDisplaySlot::Sidebar, Some("second"));
+        assert_eq!(displayed_names(&board), ["second"]);
+        board.set_display_slot(BedrockDisplaySlot::Sidebar, None);
+        board.insert_objective(BedrockObjective {
+            name: "third".into(),
+            display_name: "Third".into(),
+            sort_order: BedrockSortOrder::Ascending,
+        });
+        assert!(displayed_names(&board.clone()).is_empty());
+        assert!(board.display_slots.is_empty());
+
+        let list_only = BedrockScoreboardBuilder::new()
+            .objective("list", "List", BedrockSortOrder::Ascending)
+            .display_slot(BedrockDisplaySlot::PlayerList, "list")
+            .build();
+        let slots: Vec<_> = list_only
+            .objective_packets("list")
+            .into_iter()
+            .filter_map(|packet| match packet {
+                BedrockObjectivePacket::Display(display) => Some(display.display_slot_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slots, ["list"]);
     }
 }

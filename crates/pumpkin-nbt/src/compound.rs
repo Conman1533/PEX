@@ -193,7 +193,7 @@ impl NbtCompound {
     /// Stores a UUID as a 4-element int array, most significant bits first
     /// (the vanilla `UUID` layout).
     pub fn put_uuid(&mut self, name: &str, value: Uuid) {
-        self.put(name, NbtTag::from_uuid(value));
+        self.put(name, NbtTag::uuid(value));
     }
 
     /// Copies `other`'s tags into this compound, merging nested compounds (vanilla `CompoundTag.merge`).
@@ -241,6 +241,12 @@ impl NbtCompound {
             .and_then(super::tag::NbtTag::as_numeric_short)
     }
 
+    /// Returns any named numeric value as an int
+    #[must_use]
+    pub fn get_numeric_int(&self, name: &str) -> Option<i32> {
+        self.get(name).and_then(super::tag::NbtTag::as_numeric_int)
+    }
+
     /// Returns the named integer value, or `None` if the tag is absent or has another type.
     #[must_use]
     pub fn get_int(&self, name: &str) -> Option<i32> {
@@ -264,6 +270,13 @@ impl NbtCompound {
     pub fn get_numeric_float(&self, name: &str) -> Option<f32> {
         self.get(name)
             .and_then(super::tag::NbtTag::as_numeric_float)
+    }
+
+    /// Returns any named numeric value as a double
+    #[must_use]
+    pub fn get_numeric_double(&self, name: &str) -> Option<f64> {
+        self.get(name)
+            .and_then(super::tag::NbtTag::as_numeric_double)
     }
 
     /// Returns the named double value, or `None` if the tag is absent or has another type.
@@ -318,7 +331,7 @@ impl NbtCompound {
     /// first (the vanilla `UUID` layout written by [`Self::put_uuid`]).
     #[must_use]
     pub fn get_uuid(&self, name: &str) -> Option<Uuid> {
-        self.get(name)?.extract_uuid()
+        self.get(name).and_then(NbtTag::extract_uuid)
     }
 }
 

@@ -22,7 +22,134 @@ impl BedrockClient {
             PlayerAction::StartDestroyBlock
             | PlayerAction::CreativeDestroyBlock
             | PlayerAction::ContinueDestroyBlock => {
-                self.start_destroy_block(player, server, packet.block_position);
+                let location = packet.block_position;
+                if !player.can_interact_with_block_at(&location, 1.0) {
+                    return;
+                }
+
+                let entity = &player.get_entity();
+                let world = entity.world.load_full();
+                let (block, state) = world.get_block_and_state(&location);
+
+                if player.mining.load(Ordering::Relaxed)
+                    && *player
+                        .mining_pos
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        != location
+                {
+                    player.stop_mining();
+                }
+
+                if player.gamemode.load() == GameMode::Creative {
+                    let new_state = world.break_block(
+                        &location,
+                        Some(player),
+                        BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
+                    );
+                    if new_state.is_some() {
+                        server
+                            .block_registry
+                            .broken(&world, block, player, &location, server, state);
+                    }
+                } else if !state.is_air() {
+                    let starts_breaking = !player.mining.load(Ordering::Relaxed)
+                        || *player
+                            .mining_pos
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            != location;
+                    if starts_breaking {
+                        server
+                            .block_registry
+                            .attack(&world, block, state, &location, player);
+                    }
+                    let speed = crate::block::calc_block_breaking(player, state, block);
+                    if speed >= 1.0 {
+                        player.stop_mining();
+                        let broken_state = world.get_block_state(&location);
+                        let can_harvest = player.can_harvest(broken_state, block);
+                        let flags = if can_harvest {
+                            BlockFlags::NOTIFY_ALL
+                        } else {
+                            BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL
+                        };
+                        let new_state = world.break_block(&location, Some(player), flags);
+                        if new_state.is_some() {
+                            server.block_registry.broken(
+                                &world,
+                                block,
+                                player,
+                                &location,
+                                server,
+                                broken_state,
+                            );
+                            player.apply_tool_damage_for_block_break(broken_state);
+                            if can_harvest {
+                                player.add_exhaustion(MINE_BLOCK_EXHAUSTION);
+                            }
+                            let item_id = player.inventory().held_item().item.id;
+                            player.increment_stat(
+                                pumpkin_data::statistic::StatisticCategory::Used,
+                                item_id as i32,
+                                1,
+                            );
+                            player.increment_stat(
+                                pumpkin_data::statistic::StatisticCategory::Mined,
+                                block.id.as_u16() as i32,
+                                1,
+                            );
+                        }
+                    } else {
+                        // Bedrock faces use the same order as Java's `Direction`; Continue
+                        // packets carry the current face, like Java's direction change.
+                        player.mining_face.store(
+                            u8::try_from(packet.face.0).unwrap_or_default(),
+                            Ordering::Relaxed,
+                        );
+                        let mut mining_pos = player
+                            .mining_pos
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let progress = if starts_breaking {
+                            player.start_mining_time.store(
+                                player.tick_counter.load(Ordering::Relaxed),
+                                Ordering::Relaxed,
+                            );
+                            player.mining.store(true, Ordering::Relaxed);
+                            *mining_pos = location;
+                            (speed * 10.0) as i32
+                        } else {
+                            player.current_block_destroy_stage.load(Ordering::Relaxed)
+                        };
+                        drop(mining_pos);
+                        let old_speed = player
+                            .current_block_breaking_speed
+                            .swap(speed.to_bits(), Ordering::Relaxed);
+                        if starts_breaking {
+                            world.set_block_breaking(
+                                entity,
+                                location,
+                                BlockBreakingProgress::Start {
+                                    stage: progress,
+                                    speed,
+                                },
+                            );
+                            player
+                                .current_block_destroy_stage
+                                .store(progress, Ordering::Relaxed);
+                        } else if old_speed != speed.to_bits() {
+                            world.set_block_breaking(
+                                entity,
+                                location,
+                                BlockBreakingProgress::Update {
+                                    stage: progress,
+                                    speed: Some(speed),
+                                },
+                            );
+                        }
+                    }
+                }
             }
             action @ (PlayerAction::PredictDestroyBlock | PlayerAction::StopDestroyBlock) => {
                 self.finish_destroy_block(
@@ -58,10 +185,13 @@ impl BedrockClient {
                 player.drop_held_item(false);
             }
             PlayerAction::StartGliding => {
-                player.try_start_fall_flying(server);
+                Self::start_gliding(player, server);
             }
             PlayerAction::StopGliding => {
-                player.stop_fall_flying(server);
+                Self::stop_gliding(
+                    player,
+                    player.get_entity().on_ground.load(Ordering::Relaxed),
+                );
             }
             PlayerAction::StartSwimming => {
                 player.get_entity().set_swimming(true);
@@ -80,18 +210,17 @@ impl BedrockClient {
                 player.update_player_pose();
             }
             PlayerAction::StartSprinting => {
-                player.set_sprinting_from_bedrock(server, true);
+                player.apply_sprint_input(server, true);
             }
             PlayerAction::StopSprinting => {
-                player.set_sprinting_from_bedrock(server, false);
+                player.apply_sprint_input(server, false);
             }
-            PlayerAction::StartSneaking => {
-                player.set_sneaking_from_bedrock(server, true);
+            PlayerAction::StartCrawling => {
+                player
+                    .get_entity()
+                    .set_pose(pumpkin_data::entity::EntityPose::Swimming);
             }
-            PlayerAction::StopSneaking => {
-                player.set_sneaking_from_bedrock(server, false);
-            }
-            PlayerAction::StartCrawling | PlayerAction::StopCrawling => {
+            PlayerAction::StopCrawling => {
                 player.update_player_pose();
             }
             PlayerAction::StopSleeping => {

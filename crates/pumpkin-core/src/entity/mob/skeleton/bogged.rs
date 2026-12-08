@@ -1,19 +1,34 @@
-use crate::entity::{
-    Entity, EntityBase,
-    item::ItemEntity,
-    mob::{Mob, MobEntity, skeleton::SkeletonEntityBase},
-};
-use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
-use pumpkin_data::data_component_impl::{EquipmentSlot, StatusEffectInstance};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pumpkin_data::BlockState;
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
-use rand::RngExt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
+
+use crate::entity::{
+    Entity, EntityBase,
+    custom_sound::CustomSound,
+    item::ItemEntity,
+    mob::{
+        Mob, MobEntity,
+        equipment::RegionalDifficulty,
+        skeleton::SkeletonEntityBase,
+        spawn::{EntitySpawnReason, SpawnGroupData},
+    },
+    player::Player,
+    projectile::arrow::ArrowEntity,
+    shearable::{Shearable, shear_by_player, shearing_loot},
+};
+use crate::world::World;
+
+const BOGGED_SHEAR_LOOT_TABLE: &str = "minecraft:shearing/bogged";
 
 pub struct BoggedSkeletonEntity {
     entity: Arc<SkeletonEntityBase>,
@@ -22,17 +37,59 @@ pub struct BoggedSkeletonEntity {
 
 impl BoggedSkeletonEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        entity.set_synced_data(pumpkin_data::tracked_data::bogged::DATA_SHEARED, false);
-        let entity = SkeletonEntityBase::with_attack_intervals(
-            entity,
-            SkeletonEntityBase::INCREASED_HARD_ATTACK_INTERVAL,
-            SkeletonEntityBase::INCREASED_NORMAL_ATTACK_INTERVAL,
-        );
-        let bogged = Self {
+        let entity = SkeletonEntityBase::with_increased_attack_interval(entity);
+        Arc::new(Self {
             entity,
             sheared: AtomicBool::new(false),
-        };
-        Arc::new(bogged)
+        })
+    }
+
+    #[must_use]
+    pub fn is_sheared(&self) -> bool {
+        self.sheared.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sheared(&self, sheared: bool) {
+        self.sheared.store(sheared, Ordering::Relaxed);
+        self.get_entity()
+            .set_synced_data(tracked_data::bogged::DATA_SHEARED, sheared);
+    }
+}
+
+impl Shearable for BoggedSkeletonEntity {
+    fn shear(&self, sound_category: SoundCategory, tool: &ItemStack) -> bool {
+        if self.sheared.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let pos = entity.pos.load();
+        world.play_sound(Sound::EntityBoggedShear, sound_category, &pos);
+
+        let drop_pos = Vector3::new(pos.x, pos.y + f64::from(entity.height()), pos.z);
+        for drop in shearing_loot(self, BOGGED_SHEAR_LOOT_TABLE, tool) {
+            world.spawn_entity(Arc::new(ItemEntity::new(
+                Entity::new(world.clone(), drop_pos, &EntityType::ITEM),
+                drop,
+            )));
+        }
+        self.set_sheared(true);
+        true
+    }
+
+    fn ready_for_shearing(&self) -> bool {
+        !self.is_sheared()
+    }
+}
+
+impl CustomSound for BoggedSkeletonEntity {
+    fn hurt_sound(&self) -> Option<Sound> {
+        Some(Sound::EntityBoggedHurt)
+    }
+
+    fn death_sound(&self) -> Option<Sound> {
+        Some(Sound::EntityBoggedDeath)
     }
 
     pub fn is_sheared(&self) -> bool {
@@ -81,16 +138,54 @@ impl BoggedSkeletonEntity {
 }
 
 impl Mob for BoggedSkeletonEntity {
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityBoggedStep, 0.15)
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        self.get_entity().entity_type.ambient_sound
+    }
+
+    fn mob_ride_tick(&self) {
+        crate::entity::mob::copy_steered_vehicle_body_yaw(self);
+    }
+
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: EntitySpawnReason,
+        group_data: Option<SpawnGroupData>,
+    ) -> Option<SpawnGroupData> {
+        super::finalize_skeleton_spawn(self, world, group_data)
+    }
+
+    fn can_use_non_melee_weapon(&self, stack: &ItemStack) -> bool {
+        super::can_use_non_melee_weapon(stack)
+    }
+
+    fn get_preferred_weapon_type(&self) -> Option<&'static pumpkin_data::tag::Tag> {
+        Some(&pumpkin_data::tag::Item::MINECRAFT_SKELETON_PREFERRED_WEAPONS)
+    }
+
+    fn wants_to_pick_up(&self, stack: &ItemStack) -> bool {
+        super::wants_to_pick_up(self, stack)
+    }
+
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityBoggedStep, 0.15, 1.0);
+    }
+
+    fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
+        Some(self)
+    }
+
+    fn get_arrow(&self, arrow: ArrowEntity) -> ArrowEntity {
+        // Vanilla `Bogged.getArrow`.
+        super::arrow_with_effect(arrow, &StatusEffect::POISON, 100)
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.entity.mob_entity
     }
 
-    fn is_allowed_in_peaceful(&self) -> bool {
-        false
+    fn as_shearable(&self) -> Option<&dyn Shearable> {
+        Some(self)
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -98,65 +193,32 @@ impl Mob for BoggedSkeletonEntity {
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        self.entity.mob_read_nbt(nbt);
-        if let Some(sheared) = nbt.get_bool("sheared") {
-            self.set_sheared(sheared);
+        self.set_sheared(nbt.get_bool("sheared").unwrap_or(false));
+    }
+
+    fn mob_init_data_tracker(&self) {
+        self.get_entity()
+            .set_synced_data(tracked_data::bogged::DATA_SHEARED, self.is_sheared());
+    }
+
+    fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
+        if item_stack.get_item() == &Item::SHEARS && self.ready_for_shearing() {
+            return shear_by_player(self, player, item_stack);
         }
+        false
     }
 
-    fn mob_tick(&self, caller: &dyn EntityBase) {
-        self.entity.mob_tick(caller);
-    }
-
-    fn on_equip_item(&self, slot: &EquipmentSlot) {
-        self.entity.on_equip_item(slot);
-    }
-
-    fn get_ambient_sound(&self) -> Option<Sound> {
-        Some(Sound::EntityBoggedAmbient)
-    }
-
-    /// Vanilla `Bogged.getArrow`: every arrow carries 5 seconds of poison.
-    fn arrow_effect(&self) -> Option<StatusEffectInstance> {
-        Some(super::arrow_effect_instance("minecraft:poison", 100))
-    }
-
-    /// Vanilla `Bogged.mobInteract`.
-    fn mob_interact(
+    fn populate_default_equipment_slots(
         &self,
-        player: &Arc<crate::entity::player::Player>,
-        item_stack: &mut ItemStack,
-    ) -> bool {
-        if item_stack.get_item() != &Item::SHEARS || !self.ready_for_shearing() {
-            return self
-                .entity
-                .mob_entity
-                .mob_interact(player, item_stack, self.can_be_leashed());
-        }
-        let entity = self.get_entity();
-        let world = entity.world.load();
-        if let Some(server) = world.server.upgrade() {
-            let mut event =
-                crate::plugin::api::events::player::player_shear_entity::PlayerShearEntityEvent {
-                    player: player.clone(),
-                    entity_id: entity.entity_id,
-                    hand: 0,
-                    cancelled: false,
-                };
-            server.plugin_manager.fire_blocking(&server, &mut event);
-            if event.cancelled {
-                return false;
-            }
-        }
-        self.shear(SoundCategory::Players, item_stack);
-        world.emit_game_event_with_context(
-            GameEvent::Shear.name(),
-            entity.pos.load(),
-            &crate::world::game_event::GameEventContext {
-                source_entity: Some(player.as_ref()),
-            },
-        );
-        let _ = player.damage_item_stack(item_stack, 1);
-        true
+        world: &Arc<World>,
+        difficulty: &RegionalDifficulty,
+    ) {
+        self.entity
+            .populate_default_equipment_slots(world, difficulty);
+    }
+
+    fn populate_default_equipment_enchantments(&self, difficulty: &RegionalDifficulty) {
+        self.entity
+            .populate_default_equipment_enchantments(difficulty);
     }
 }

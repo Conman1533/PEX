@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use pumpkin_data::fluid::{Fluid, FluidState};
 use pumpkin_data::tag::{self};
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
@@ -96,8 +95,7 @@ impl MatchingBlocksBlockPredicate {
             }
             MatchingBlocksWrapper::Multiple(blocks) => blocks
                 .iter()
-                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
-                .contains(block.name),
+                .any(|s| s.strip_prefix("minecraft:").unwrap_or(s) == block.name),
         }
     }
 
@@ -112,8 +110,7 @@ impl MatchingBlocksBlockPredicate {
             }
             MatchingBlocksWrapper::Multiple(blocks) => blocks
                 .iter()
-                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
-                .contains(block.name),
+                .any(|s| s.strip_prefix("minecraft:").unwrap_or(s) == block.name),
         }
     }
 }
@@ -178,8 +175,7 @@ impl MatchingFluidsBlockPredicate {
             }
             MatchingBlocksWrapper::Multiple(blocks) => blocks
                 .iter()
-                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
-                .contains(fluid.name),
+                .any(|s| s.strip_prefix("minecraft:").unwrap_or(s) == fluid.name),
         }
     }
 
@@ -199,8 +195,7 @@ impl MatchingFluidsBlockPredicate {
             }
             MatchingBlocksWrapper::Multiple(blocks) => blocks
                 .iter()
-                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
-                .contains(fluid_name),
+                .any(|s| s.strip_prefix("minecraft:").unwrap_or(s) == fluid_name),
         }
     }
 }
@@ -479,7 +474,7 @@ impl OffsetBlocksBlockPredicate {
         &self,
         chunk: &T,
         pos: &BlockPos,
-    ) -> (Fluid, FluidState) {
+    ) -> (&'static Fluid, FluidState) {
         let pos = self.get(pos);
         GenerationCache::get_fluid_and_fluid_state(chunk, &pos.0)
     }

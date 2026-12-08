@@ -1,8 +1,5 @@
-use pumpkin_data::BlockStateId;
-use pumpkin_data::fluid::Fluid;
-
-use crate::world::World;
 use pumpkin_data::tag::{self, Taggable};
+use pumpkin_data::{Block, BlockId, BlockStateId, fluid::Fluid};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
@@ -16,9 +13,12 @@ pub struct LilyPadBlock;
 
 impl BlockBehaviour for LilyPadBlock {
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        // Vanilla checks `instanceof AbstractBoat`, which covers chest boats and rafts too.
-        let resource_name = args.entity.get_entity().entity_type.resource_name;
-        if resource_name.ends_with("_boat") || resource_name.ends_with("_raft") {
+        if args
+            .entity
+            .get_entity()
+            .entity_type
+            .has_tag(&tag::EntityType::MINECRAFT_BOAT)
+        {
             args.world
                 .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
         }
@@ -43,14 +43,20 @@ impl BlockBehaviour for LilyPadBlock {
 
 impl PlantBlockBase for LilyPadBlock {
     fn can_plant_on_top(&self, block_accessor: &dyn BlockAccessor, pos: &BlockPos) -> bool {
-        let state_id = block_accessor.get_block_state_id(pos);
-        let fluid_above =
-            World::get_fluid_type_from_state_id(block_accessor.get_block_state_id(&pos.up()));
-        (World::get_fluid_type_from_state_id(state_id)
-            .has_tag(&tag::Fluid::MINECRAFT_SUPPORTS_LILY_PAD)
-            || state_id
-                .to_block()
-                .has_tag(&tag::Block::MINECRAFT_SUPPORTS_LILY_PAD))
-            && fluid_above == &Fluid::EMPTY
+        let (block, state) = block_accessor.get_block_and_state(pos);
+        let above_state = block_accessor.get_block_state(&pos.up());
+        let above_fluid = Fluid::of_block_state(above_state.id);
+        let is_source_water = (block == &Block::WATER && state.id == Block::WATER.default_state.id)
+            || state.is_waterlogged()
+            || matches!(
+                block.id,
+                BlockId::KELP
+                    | BlockId::KELP_PLANT
+                    | BlockId::SEAGRASS
+                    | BlockId::TALL_SEAGRASS
+                    | BlockId::BUBBLE_COLUMN
+            );
+        (is_source_water || block.has_tag(&tag::Block::MINECRAFT_SUPPORTS_LILY_PAD))
+            && *above_fluid == Fluid::EMPTY
     }
 }

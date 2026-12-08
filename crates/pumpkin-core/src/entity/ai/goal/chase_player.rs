@@ -3,15 +3,16 @@ use std::sync::{Arc, Weak};
 use super::{Controls, Goal};
 use crate::entity::EntityBase;
 use crate::entity::mob::Mob;
-use crate::entity::mob::enderman::{EndermanEntity, PLAYER_EYE_HEIGHT};
+use crate::entity::mob::enderman::EndermanEntity;
 
 pub struct ChasePlayerGoal {
     enderman: Weak<EndermanEntity>,
-    target: Option<Arc<dyn EntityBase>>,
+    target: Option<Weak<dyn EntityBase>>,
 }
 
 impl ChasePlayerGoal {
-    pub fn new(enderman: &Arc<EndermanEntity>) -> Self {
+    #[must_use]
+    pub const fn new(enderman: Weak<EndermanEntity>) -> Self {
         Self {
             enderman: Arc::downgrade(enderman),
             target: None,
@@ -22,6 +23,7 @@ impl ChasePlayerGoal {
 impl Goal for ChasePlayerGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         let Some(enderman) = self.enderman.upgrade() else {
+            self.target = None;
             return false;
         };
         let mob_entity = mob.get_mob_entity();
@@ -50,7 +52,7 @@ impl Goal for ChasePlayerGoal {
             return false;
         }
 
-        self.target = Some(target);
+        self.target = Some(Arc::downgrade(&target));
         true
     }
 
@@ -61,9 +63,9 @@ impl Goal for ChasePlayerGoal {
     }
 
     fn tick(&mut self, mob: &dyn Mob) {
-        if let Some(target) = &self.target {
+        if let Some(target) = self.target.as_ref().and_then(Weak::upgrade) {
             let player_pos = target.get_entity().pos.load();
-            let eye_y = player_pos.y + PLAYER_EYE_HEIGHT;
+            let eye_y = target.get_entity().get_eye_y();
             let mut look_control = mob
                 .get_mob_entity()
                 .look_control

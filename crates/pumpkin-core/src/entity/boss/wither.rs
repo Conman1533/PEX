@@ -27,17 +27,15 @@ use pumpkin_world::world::BlockFlags;
 use crate::{
     entity::{
         Entity, EntityBase,
-        ai::{
-            control::flying_move_control::FlyingMoveControl,
-            goal::{
-                Controls, Goal, active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
-                look_at_entity::LookAtEntityGoal, ranged_attack::RangedAttackGoal,
-                revenge::RevengeGoal, water_avoiding_random_flying::WaterAvoidingRandomFlyingGoal,
-            },
-            pathfinder::Navigator,
-            target_predicate::TargetPredicate,
+        ai::behavior::hunting::{self, Hunt},
+        ai::goal::{
+            look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+            revenge::RevengeGoal,
         },
-        mob::{Mob, MobEntity, RangedAttackMob},
+        ai::target_match::TargetMatch,
+        ai::target_predicate::TargetPredicate,
+        living::LivingEntity,
+        mob::{Mob, MobEntity},
         projectile::wither_skull::WitherSkullEntity,
     },
     world::{
@@ -83,6 +81,19 @@ impl Goal for WitherDoNothingGoal {
     fn controls(&self) -> Controls {
         Controls::MOVE | Controls::JUMP | Controls::LOOK
     }
+}
+
+const WITHER_HUNTS: &[Hunt] = &[Hunt::new(
+    2,
+    TargetMatch::AllExcept(&tag::EntityType::MINECRAFT_WITHER_FRIENDS),
+    false,
+)
+.every(0)
+.matching(|_hunter, target, _world| is_attackable(target))];
+
+/// Vanilla `attackable()`: false only for armor stands.
+fn is_attackable(target: &LivingEntity) -> bool {
+    target.entity.entity_type != &EntityType::ARMOR_STAND
 }
 
 pub struct WitherEntity {
@@ -160,15 +171,7 @@ impl WitherEntity {
             goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
 
             target_selector.add_goal(1, Box::new(RevengeGoal::new(true)));
-            // Vanilla NearestAttackableTargetGoal(LivingEntity, 0, false, false, LIVING_ENTITY_SELECTOR),
-            // which takes players too.
-            target_selector.add_goal(
-                2,
-                ActiveTargetGoal::predicated(&mob_arc.mob_entity, 0, false, |target, _| {
-                    is_wither_prey(target)
-                })
-                .including_players(),
-            );
+            hunting::apply(target_selector, &mob_arc.mob_entity, WITHER_HUNTS);
         };
 
         mob_arc
@@ -452,12 +455,6 @@ impl WitherEntity {
         let entity = &self.mob_entity.living_entity.entity;
         let world = entity.world.load();
 
-        if world.level_info.load().difficulty == Difficulty::Peaceful {
-            self.remove_all_bossbar(&world);
-            entity.remove();
-            return false;
-        }
-
         if !entity.is_alive() || self.mob_entity.living_entity.health.load() <= 0.0 {
             self.remove_all_bossbar(&world);
             return false;
@@ -481,14 +478,15 @@ impl WitherEntity {
             if new_count <= 0 {
                 let pos = entity.pos.load();
                 let eye_y = pos.y + entity.get_eye_height();
-                world.explode(
+                world.explode_from(
+                    self,
                     Vector3::new(pos.x, eye_y, pos.z),
                     7.0,
                     ExplosionInteraction::Mob,
                 );
 
                 if !entity.silent.load(Ordering::Relaxed) {
-                    world.sync_world_event(
+                    world.sync_global_world_event(
                         WorldEvent::SoundWitherBossSpawn,
                         entity.block_pos.load(),
                         0,
@@ -535,9 +533,7 @@ impl WitherEntity {
                         });
                         if let Some(target) = head_target {
                             let t_pos = target.get_entity().pos.load();
-                            if target.get_living_entity().is_some()
-                                && target.get_entity().is_alive()
-                                && self.can_attack(target.as_ref())
+                            if self.can_attack(target.as_ref())
                                 && (wither_pos - t_pos).length_squared() <= 900.0
                                 && self.has_line_of_sight(target.get_entity())
                             {
@@ -554,7 +550,26 @@ impl WitherEntity {
                             self.set_alternative_target(i, 0);
                         }
                     } else {
-                        let candidates = self.head_target_candidates(caller);
+                        // Vanilla `TARGETING_CONDITIONS`: combat test within 20, players included.
+                        let search_box = entity.bounding_box.load().expand(20.0, 8.0, 20.0);
+                        let predicate =
+                            TargetPredicate::create_attackable().set_base_max_distance(20.0);
+                        let mut candidates = world.get_entities_at_box(&search_box);
+                        candidates.extend(
+                            world
+                                .get_players_at_box(&search_box)
+                                .into_iter()
+                                .map(|player| player as Arc<dyn EntityBase>),
+                        );
+                        candidates.retain(|candidate| {
+                            let candidate_entity = candidate.get_entity();
+                            !candidate_entity
+                                .entity_type
+                                .has_tag(&tag::EntityType::MINECRAFT_WITHER_FRIENDS)
+                                && candidate.get_living_entity().is_some_and(is_attackable)
+                                && predicate.test(&world, Some(self), candidate.as_ref())
+                        });
+
                         if !candidates.is_empty() {
                             let idx = rand::random_range(0..candidates.len());
                             self.set_alternative_target(i, candidates[idx]);
@@ -656,6 +671,10 @@ impl Mob for WitherEntity {
         self.remove_all_bossbar(&self.get_entity().world.load());
     }
 
+    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
+        false
+    }
+
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
     }
@@ -717,13 +736,8 @@ impl Mob for WitherEntity {
             }
         }
 
-        if self.get_invulnerable_ticks() > 0
-            && !damage_type.has_tag(&tag::DamageType::MINECRAFT_BYPASSES_INVULNERABILITY)
-        {
-            return false;
-        }
-
-        true
+        self.get_invulnerable_ticks() <= 0
+            || damage_type.has_tag(&tag::DamageType::MINECRAFT_BYPASSES_INVULNERABILITY)
     }
 
     fn on_damage(&self, _damage_type: DamageType, _source: Option<&dyn EntityBase>) {

@@ -1,31 +1,26 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
-use pumpkin_data::BlockDirection;
+use pumpkin_data::BlockState;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::entity::{EntityStatus, EntityType};
-use pumpkin_data::tag::{self, Taggable};
-use pumpkin_protocol::bedrock::server::ActorEventID;
+use pumpkin_data::entity::EntityType;
+use pumpkin_data::sound::Sound;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::world::BlockFlags;
-use rand::RngExt;
 
-use crate::block::blocks::infested::InfestedBlock;
+use crate::entity::ai::behavior::hunting::{self, Hunt};
+use crate::entity::ai::target_match::TargetMatch;
+use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::{
     Entity, EntityBase,
     ai::goal::{
-        Controls, Goal, active_target::ActiveTargetGoal,
-        climb_on_top_of_powder_snow::ClimbOnTopOfPowderSnowGoal, melee_attack::MeleeAttackGoal,
-        revenge::RevengeGoal, swim::SwimGoal, to_goal_ticks, wander_around::WanderAroundGoal,
+        look_around::RandomLookAroundGoal, look_at_entity::LookAtEntityGoal,
+        melee_attack::MeleeAttackGoal, revenge::RevengeGoal, swim::SwimGoal,
+        wander_around::WanderAroundGoal,
     },
     mob::{Mob, MobEntity},
 };
 
-const Y_OFFSETS: [i32; 11] = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5];
-const XZ_OFFSETS: [i32; 21] = [
-    0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10,
-];
+const SILVERFISH_HUNTS: &[Hunt] = &[Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true)];
 
 pub struct SilverfishEntity {
     pub entity: Arc<MobEntity>,
@@ -58,10 +53,7 @@ impl SilverfishEntity {
             goal_selector.add_goal(5, Box::new(SilverfishMergeWithStoneGoal::new()));
 
             target_selector.add_goal(1, Box::new(RevengeGoal::new(true).alerting_others()));
-            target_selector.add_goal(
-                2,
-                ActiveTargetGoal::with_default(&mob_arc.entity, &EntityType::PLAYER, true),
-            );
+            hunting::apply(target_selector, &mob_arc.entity, SILVERFISH_HUNTS);
         };
 
         mob_arc
@@ -217,12 +209,21 @@ impl Goal for SilverfishWakeUpFriendsGoal {
 }
 
 impl Mob for SilverfishEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntitySilverfishAmbient)
+    fn get_walk_target_value_in(
+        &self,
+        pos: &pumpkin_util::math::position::BlockPos,
+        level: &dyn SpawnRuleLevel,
+    ) -> f32 {
+        let below = level.get_block(&pos.down());
+        if pumpkin_data::Block::from_name(&format!("infested_{}", below.name)).is_some() {
+            10.0
+        } else {
+            crate::entity::mob::monster_walk_target_value(level, pos)
+        }
     }
 
-    fn movement_emission(&self) -> crate::entity::MovementEmission {
-        crate::entity::MovementEmission::Events
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntitySilverfishStep, 0.15, 1.0);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {

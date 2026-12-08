@@ -19,21 +19,28 @@ impl UnderwaterMagmaFeature {
     /// Vanilla `getFloorY`: `Column.scan` of the water column at the origin. The origin itself
     /// has to be water; the floor is the first non-water block below it within the search range.
     fn get_floor_y<T: GenerationCache>(&self, chunk: &T, origin: BlockPos) -> Option<i32> {
-        let (x, z) = (origin.0.x, origin.0.z);
-        let is_water = |y: i32| {
-            GenerationCache::get_block_state(chunk, &BlockPos::new(x, y, z).0).to_block_id()
-                == BlockId::WATER
-        };
+        let x = origin.0.x;
+        let z = origin.0.z;
         let mut y = origin.0.y;
-        if !is_water(y) {
+
+        if GenerationCache::get_block_state(chunk, &BlockPos::new(x, y, z).0).to_block_id()
+            != Block::WATER
+        {
             return None;
         }
-        let mut i = 1;
-        while i < self.floor_search_range && is_water(y) {
+
+        for _ in 1..self.floor_search_range {
+            if GenerationCache::get_block_state(chunk, &BlockPos::new(x, y, z).0).to_block_id()
+                != Block::WATER
+            {
+                break;
+            }
             y -= 1;
-            i += 1;
         }
-        (!is_water(y)).then_some(y)
+
+        let floor_id =
+            GenerationCache::get_block_state(chunk, &BlockPos::new(x, y, z).0).to_block_id();
+        (floor_id != Block::WATER).then_some(y)
     }
 
     /// Vanilla `isValidPlacement`: not water or air, and covered by full faces below and on
@@ -86,6 +93,7 @@ impl UnderwaterMagmaFeature {
         // drawing one random float per position before the validity check.
         let mut placed = 0i32;
         let r = self.placement_radius;
+
         for dz in -r..=r {
             for dy in -r..=r {
                 for dx in -r..=r {

@@ -19,12 +19,12 @@ use pumpkin_util::math::vector3::Vector3;
 
 use rand::RngExt;
 
-use crate::entity::ai::goal::active_target::ActiveTargetGoal;
+use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::goal::look_around::RandomLookAroundGoal;
 use crate::entity::ai::goal::look_at_entity::LookAtEntityGoal;
 use crate::entity::ai::goal::revenge::RevengeGoal;
-use crate::entity::ai::goal::{Controls, Goal, to_goal_ticks};
-use crate::entity::living::LivingEntity;
+use crate::entity::ai::goal::{Controls, Goal};
+use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::mob::{Mob, MobEntity};
 use crate::entity::projectile::shulker_bullet::ShulkerBulletEntity;
 use crate::entity::{Entity, EntityBase};
@@ -55,6 +55,8 @@ impl BlockDirectionExt for BlockDirection {
         }
     }
 }
+
+const SHULKER_HUNTS: &[Hunt] = &[Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true)];
 
 pub struct ShulkerEntity {
     pub mob_entity: MobEntity,
@@ -96,8 +98,11 @@ impl ShulkerEntity {
                     true,
                 )),
             );
-            goal_selector.add_goal(4, Box::new(ShulkerAttackGoal::new(&mob_arc)));
-            goal_selector.add_goal(7, Box::new(ShulkerPeekGoal::new(&mob_arc)));
+            goal_selector.add_goal(
+                4,
+                Box::new(ShulkerAttackGoal::new(Arc::downgrade(&mob_arc))),
+            );
+            goal_selector.add_goal(7, Box::new(ShulkerPeekGoal::new(Arc::downgrade(&mob_arc))));
             goal_selector.add_goal(8, Box::new(RandomLookAroundGoal::default()));
 
             target_selector.add_goal(
@@ -108,25 +113,8 @@ impl ShulkerEntity {
                         .alerting_others(),
                 ),
             );
-            // Vanilla `ShulkerNearestAttackGoal`. Its search box only applies to non-players.
-            target_selector.add_goal(
-                2,
-                ActiveTargetGoal::with_default(&mob_arc.mob_entity, &EntityType::PLAYER, true)
-                    .gated_by(is_not_peaceful),
-            );
-            // Vanilla `ShulkerDefenseAttackGoal`: a shulker on a team shoots monsters in front
-            // of its shell.
-            let defender = Arc::downgrade(&mob_arc);
-            target_selector.add_goal(
-                3,
-                ActiveTargetGoal::predicated(&mob_arc.mob_entity, 10, true, move |target, _| {
-                    target.entity.entity_type.category == &MobCategory::MONSTER
-                        && defender
-                            .upgrade()
-                            .is_some_and(|shulker| shulker.is_in_defense_area(target))
-                })
-                .gated_by(|mob| mob.get_team().is_some()),
-            );
+            hunting::apply(target_selector, &mob_arc.mob_entity, SHULKER_HUNTS);
+            // TODO: search box flattened to 4 along the attach face; ShulkerDefenseAttackGoal at 3.
         };
 
         mob_arc
@@ -395,27 +383,12 @@ fn is_not_peaceful(mob: &dyn Mob) -> bool {
 }
 
 impl Mob for ShulkerEntity {
-    fn swim_splash_sound(&self) -> pumpkin_data::sound::Sound {
-        pumpkin_data::sound::Sound::EntityGenericSplash
-    }
-
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        // Vanilla `Shulker.playAmbientSound`: silent while closed.
-        (self.peek_amount.load(std::sync::atomic::Ordering::Relaxed) != 0)
-            .then_some(pumpkin_data::sound::Sound::EntityShulkerAmbient)
-    }
-
-    fn movement_emission(&self) -> crate::entity::MovementEmission {
-        crate::entity::MovementEmission::None
-    }
-
-    fn swim_sound(&self) -> pumpkin_data::sound::Sound {
-        pumpkin_data::sound::Sound::EntityGenericSwim
-    }
-
-    /// Vanilla `AbstractGolem.removeWhenFarAway`.
-    fn remove_when_far_away(&self, _distance_sq: f64) -> bool {
+    fn is_monster_class(&self) -> bool {
         false
+    }
+
+    fn mob_is_collidable(&self, _entity: Option<&dyn EntityBase>) -> bool {
+        self.mob_entity.living_entity.entity.is_alive()
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
@@ -482,8 +455,7 @@ impl Mob for ShulkerEntity {
 
     /// A closed shell turns away any arrow, spectral arrow or trident.
     fn pre_damage(&self, damage_type: DamageType, _source: Option<&dyn EntityBase>) -> bool {
-        !(self.is_closed()
-            && (damage_type == DamageType::ARROW || damage_type == DamageType::TRIDENT))
+        !(self.is_closed() && damage_type == DamageType::ARROW)
     }
 
     fn modify_incoming_damage(&self, amount: f32, damage_type: DamageType) -> f32 {
@@ -503,7 +475,7 @@ struct ShulkerAttackGoal {
 }
 
 impl ShulkerAttackGoal {
-    fn new(shulker: &Arc<ShulkerEntity>) -> Self {
+    const fn new(shulker: Weak<ShulkerEntity>) -> Self {
         Self {
             shulker: Arc::downgrade(shulker),
             attack_cooldown: AtomicI32::new(20),
@@ -530,14 +502,15 @@ impl Goal for ShulkerAttackGoal {
             return;
         };
         self.attack_cooldown.store(20, Ordering::Relaxed);
-        shulker.set_raw_peek(100);
+        if let Some(shulker) = self.shulker.upgrade() {
+            shulker.set_raw_peek(100);
+        }
     }
 
     fn stop(&mut self, _mob: &dyn Mob) {
-        let Some(shulker) = self.shulker.upgrade() else {
-            return;
-        };
-        shulker.set_raw_peek(0);
+        if let Some(shulker) = self.shulker.upgrade() {
+            shulker.set_raw_peek(0);
+        }
     }
 
     fn should_run_every_tick(&self) -> bool {
@@ -548,10 +521,6 @@ impl Goal for ShulkerAttackGoal {
         let Some(shulker) = self.shulker.upgrade() else {
             return;
         };
-        if !is_not_peaceful(mob) {
-            return;
-        }
-        let cooldown = self.attack_cooldown.fetch_sub(1, Ordering::Relaxed) - 1;
         let mob_entity = mob.get_mob_entity();
         let Some(target) = mob_entity.get_target() else {
             return;
@@ -577,8 +546,31 @@ impl Goal for ShulkerAttackGoal {
             mob_entity.set_target(None);
             return;
         }
-        if cooldown > 0 {
-            return;
+
+        let cooldown = self.attack_cooldown.fetch_sub(1, Ordering::Relaxed) - 1;
+        if cooldown <= 0 {
+            let new_cd = 20 + mob.get_random().random_range(0..5) * 10;
+            self.attack_cooldown.store(new_cd, Ordering::Relaxed);
+
+            let world = entity.world.load();
+            let target_pos = target.get_entity().pos.load();
+            let bullet = ShulkerBulletEntity::new(
+                entity,
+                target.get_entity().entity_id,
+                target_pos,
+                shulker.get_attach_face().axis_of(),
+            );
+            world.spawn_entity_non_save(Arc::new(bullet));
+
+            let pitch =
+                1.0 + (mob.get_random().random::<f32>() - mob.get_random().random::<f32>()) * 0.2;
+            world.play_sound_fine(
+                Sound::EntityShulkerShoot,
+                SoundCategory::Hostile,
+                &shulker_pos,
+                2.0,
+                pitch,
+            );
         }
         // Vanilla `20 + random.nextInt(10) * 20 / 2`.
         let new_cooldown = 20 + mob.get_random().random_range(0..10) * 10;
@@ -611,7 +603,7 @@ struct ShulkerPeekGoal {
 }
 
 impl ShulkerPeekGoal {
-    fn new(shulker: &Arc<ShulkerEntity>) -> Self {
+    const fn new(shulker: Weak<ShulkerEntity>) -> Self {
         Self {
             shulker: Arc::downgrade(shulker),
             peek_time: AtomicI32::new(0),
@@ -647,7 +639,9 @@ impl Goal for ShulkerPeekGoal {
         };
         let duration = to_goal_ticks(20 * (1 + mob.get_random().random_range(0..3)));
         self.peek_time.store(duration, Ordering::Relaxed);
-        shulker.set_raw_peek(30);
+        if let Some(shulker) = self.shulker.upgrade() {
+            shulker.set_raw_peek(30);
+        }
     }
 
     fn stop(&mut self, _mob: &dyn Mob) {

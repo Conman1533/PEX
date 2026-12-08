@@ -18,56 +18,20 @@ impl JavaClient {
 
         let entity = &player.get_entity();
         match command.action {
-            Action::StartSprinting => {
-                if !entity.is_sprinting() {
-                    send_cancellable_blocking! {{
-                        server;
-                        PlayerToggleSprintEvent::new(player.clone(), true);
-                        'after: {
-                            player.set_sprinting(event.is_sprinting);
-                            player.update_player_pose();
-                        }
-                    }}
-                }
-            }
-            Action::StopSprinting => {
-                if entity.is_sprinting() {
-                    send_cancellable_blocking! {{
-                        server;
-                        PlayerToggleSprintEvent::new(player.clone(), false);
-                        'after: {
-                            player.set_sprinting(event.is_sprinting);
-                            player.update_player_pose();
-                        }
-                    }}
-                }
-            }
+            Action::StartSprinting => player.apply_sprint_input(server, true),
+            Action::StopSprinting => player.apply_sprint_input(server, false),
             Action::LeaveBed => player.wake_up(),
 
-            // Vanilla `handlePlayerCommand`: the client makes the jump itself; the mount plays
-            // its part (a horse rears, a camel dashes).
-            Action::StartHorseJump => {
-                let power = command.jump_boost.0;
-                if let Some(vehicle) = entity.get_vehicle()
-                    && let Some(mob) = vehicle.get_mob()
-                    && power > 0
-                    && mob.can_rider_jump()
-                {
-                    mob.handle_start_jump(power);
-                }
-            }
-            Action::StopHorseJump => {
-                if let Some(vehicle) = entity.get_vehicle()
-                    && let Some(mob) = vehicle.get_mob()
-                {
-                    mob.handle_stop_jump();
-                }
-            }
+            Action::StartHorseJump => player.start_riding_jump(server, command.jump_boost.0),
+            // Releasing the jump key does nothing on any rideable mob.
+            Action::StopHorseJump => {}
             Action::OpenVehicleInventory => {
-                debug!("todo");
+                player.open_vehicle_inventory();
             }
             Action::StartFlyingElytra => {
-                player.try_start_fall_flying(server);
+                if !player.try_to_start_fall_flying(server) {
+                    entity.stop_fall_flying();
+                }
             }
             // <= 1.21.5
             Action::StartSneaking | Action::StopSneaking => {

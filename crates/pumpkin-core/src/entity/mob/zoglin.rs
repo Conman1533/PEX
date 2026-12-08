@@ -1,14 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::damage::DamageType;
-use pumpkin_data::entity::EntityStatus;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
-use pumpkin_util::math::boundingbox::EntityDimensions;
+use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::{
     Entity, EntityBase,
@@ -28,13 +27,6 @@ impl ZoglinEntity {
     pub const XP_REWARD: u32 = 5;
     const BABY_ATTACK_DAMAGE: f64 = 0.5;
 
-    pub const BABY_DIMENSIONS: EntityDimensions = EntityDimensions {
-        width: 0.75,
-        height: 0.85,
-        eye_height: 0.625,
-    };
-
-    /// Vanilla `Zoglin`, on the Brain of `Zoglin.getActivities` (`ai.rs`).
     pub fn new(entity: Entity) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
         {
@@ -81,29 +73,21 @@ impl ZoglinEntity {
     pub fn set_baby(&self, baby: bool) {
         self.mob_entity
             .set_baby_flag(&self.is_baby, tracked_data::zoglin::DATA_BABY_ID, baby);
-        let living = &self.mob_entity.living_entity;
-        living.entity.entity_dimension.store(if baby {
-            Self::BABY_DIMENSIONS
-        } else {
-            Entity::type_dimensions(living.entity.entity_type)
-        });
         if baby {
-            living.set_attribute_base(&Attributes::ATTACK_DAMAGE, Self::BABY_ATTACK_DAMAGE);
+            self.mob_entity
+                .living_entity
+                .set_attribute_base(&Attributes::ATTACK_DAMAGE, Self::BABY_ATTACK_DAMAGE);
         }
     }
 }
 
 impl Mob for ZoglinEntity {
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(if self.get_mob_entity().get_target().is_some() {
-            pumpkin_data::sound::Sound::EntityZoglinAngry
-        } else {
-            pumpkin_data::sound::Sound::EntityZoglinAmbient
-        })
+    fn can_be_leashed(&self) -> bool {
+        true
     }
 
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityZoglinStep, 0.15)
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityZoglinStep, 0.15, 1.0);
     }
 
     fn mob_metadata(&self) -> Option<MobMetadata> {
@@ -121,6 +105,7 @@ impl Mob for ZoglinEntity {
     fn finalize_spawn(
         &self,
         _world: &Arc<World>,
+        _reason: crate::entity::mob::spawn::EntitySpawnReason,
         group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
     ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
         if rand::random::<f32>() < 0.2 {

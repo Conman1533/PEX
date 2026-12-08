@@ -64,56 +64,7 @@ impl ServerPlayerData {
             .on_closed(player.as_ref());
         player.on_handled_screen_closed();
 
-        let mut nbt = NbtCompound::new();
-        player.write_nbt(&mut nbt);
-        // Vanilla `PlayerList.remove`: the player's thrown pearls leave the world with it.
-        player.unload_ender_pearls();
-
-        self.storage.save_player_data(&player.gameprofile.id, nbt)?;
-        self.save_stats(player)
-    }
-
-    /// Where vanilla keeps a player's statistics: `players/stats/<uuid>.json`.
-    #[must_use]
-    pub fn stats_path(&self, uuid: &Uuid) -> PathBuf {
-        self.stats_dir.join(format!("{uuid}.json"))
-    }
-
-    /// Saves the player's statistics in their own file, like vanilla `ServerStatsCounter.save`.
-    fn save_stats(&self, player: &Player) -> Result<(), PlayerDataError> {
-        if !self.storage.is_save_enabled() {
-            return Ok(());
-        }
-        write_stats(
-            &self.stats_path(&player.gameprofile.id),
-            &stats_json(player),
-        )
-    }
-
-    /// Loads the player's statistics from vanilla's file, like the vanilla `ServerStatsCounter`
-    /// constructor: a file that can't be read is logged and the player starts without it. A
-    /// player without the file keeps the statistics PEX 1.x saved in the player file.
-    pub fn load_stats(&self, player: &Player) {
-        if !self.storage.is_save_enabled() {
-            return;
-        }
-        let path = self.stats_path(&player.gameprofile.id);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                error!("Couldn't read statistics file {}: {err}", path.display());
-                return;
-            }
-        };
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(json) => player
-                .stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .read_vanilla_json(&json),
-            Err(err) => error!("Couldn't parse statistics file {}: {err}", path.display()),
-        }
+        self.extract_data_and_save_player(player)
     }
 
     /// Performs periodic maintenance tasks.
@@ -134,6 +85,9 @@ impl ServerPlayerData {
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
                 for player in world.players.load().iter() {
+                    if !player.client.should_persist_player_data() {
+                        continue;
+                    }
                     let mut nbt = NbtCompound::new();
                     player.write_nbt(&mut nbt);
                     let stats = (self.stats_path(&player.gameprofile.id), stats_json(player));
@@ -154,10 +108,10 @@ impl ServerPlayerData {
             }
 
             let storage = self.storage.clone();
-            pumpkin_world::background_pool().spawn(move || {
-                let save_at = SystemTime::now();
-                let save_start = Instant::now();
-                for (uuid, nbt, (stats_path, stats)) in snapshots {
+            // The tick runs on a simulation thread with no Tokio context, so use the
+            // server's runtime handle instead of `tokio::task::spawn_blocking`.
+            server.runtime.spawn_blocking(move || {
+                for (uuid, nbt) in snapshots {
                     if let Err(e) = storage.save_player_data(&uuid, nbt) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
@@ -179,16 +133,21 @@ impl ServerPlayerData {
 
     /// Saves the data of every given player now, for shutdown and `save-all`.
     ///
-    /// Like vanilla `PlayerList.saveAll`, a failed save is logged and doesn't stop the others.
-    pub fn save_all_players(&self, players: &[Arc<Player>]) {
-        let mut saved = 0;
-        for player in players {
-            match self.extract_data_and_save_player(player) {
-                Ok(()) => saved += 1,
-                Err(e) => error!(
-                    "Failed to save player data for {}: {e}",
-                    player.gameprofile.name
-                ),
+    /// This function immediately saves all online players' data to disk.
+    /// Useful for server shutdown or backup operations.
+    pub fn save_all_players(&self, server: &Server) -> Result<(), PlayerDataError> {
+        let mut total_players = 0;
+
+        // Save players from all worlds
+        for world in server.worlds.load().iter() {
+            for player in world
+                .players
+                .load()
+                .iter()
+                .filter(|player| player.client.should_persist_player_data())
+            {
+                self.extract_data_and_save_player(player)?;
+                total_players += 1;
             }
         }
 
@@ -248,7 +207,7 @@ impl ServerPlayerData {
     ///
     /// A Result indicating success or the error that occurred.
     pub fn extract_data_and_save_player(&self, player: &Player) -> Result<(), PlayerDataError> {
-        if !self.storage.is_save_enabled() {
+        if !self.storage.is_save_enabled() || !player.client.should_persist_player_data() {
             return Ok(());
         }
 

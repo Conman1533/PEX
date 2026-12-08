@@ -38,6 +38,13 @@ const ERROR_FAILED: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_FILL_FAILED,
 );
 
+const STRICT_SKIP_FLAGS: BlockFlags = BlockFlags::from_bits_truncate(
+    BlockFlags::UPDATE_KNOWN_SHAPE.bits()
+        | BlockFlags::SKIP_DROPS.bits()
+        | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK.bits()
+        | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK.bits(),
+);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FillMode {
     Replace,
@@ -89,218 +96,90 @@ fn fill_blocks(
         ));
     }
 
-    let target_state_id = target.state;
-    let mut changed_positions = Vec::new();
+    let hollow_core = BlockInput::new(&Block::AIR, BlockStateId::AIR, Vec::new(), None);
+    let place_flags = BlockFlags::NOTIFY_LISTENERS
+        | if strict {
+            STRICT_SKIP_FLAGS
+        } else {
+            BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+        };
 
-    // A filter with NBT is tested against the block entity, which can't be read under the
-    // chunk lock below, so the blocks it matches are found first.
-    let nbt_matches = filter.filter(|f| f.requires_nbt()).map(|f| {
-        let mut matches = HashSet::new();
-        for x in min_x..=max_x {
-            for y in min_y..=max_y {
-                for z in min_z..=max_z {
-                    let pos = BlockPos::new(x, y, z);
-                    if world.block_matches(&pos, f) {
-                        matches.insert(pos);
-                    }
+    let mut update_positions: Vec<(BlockPos, BlockStateId)> = Vec::new();
+    let mut count = 0;
+
+    for z in min_z..=max_z {
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let pos = BlockPos(Vector3::new(x, y, z));
+                if !world.is_in_build_limit(pos) {
+                    continue;
                 }
-            }
-        }
-        matches
-    });
+                let chunk_pos = Vector2::new(x >> 4, z >> 4);
+                if world.level.read_chunk_sync(&chunk_pos, |_| ()).is_none() {
+                    continue;
+                }
 
-    let min_chunk_x = min_x >> 4;
-    let max_chunk_x = max_x >> 4;
-    let min_chunk_z = min_z >> 4;
-    let max_chunk_z = max_z >> 4;
+                let old_state_id = world.get_block_state_id(&pos);
+                let matches_predicate = match mode {
+                    FillMode::Keep => pumpkin_data::block_properties::is_air(old_state_id),
+                    _ => filter
+                        .is_none_or(|f| f.test(old_state_id, || world.get_block_entity_nbt(&pos))),
+                };
+                if !matches_predicate {
+                    continue;
+                }
 
-    for chunk_x in min_chunk_x..=max_chunk_x {
-        for chunk_z in min_chunk_z..=max_chunk_z {
-            let chunk_pos = Vector2::new(chunk_x, chunk_z);
-            let local_start_x = (min_x - (chunk_x << 4)).clamp(0, 15) as usize;
-            let local_end_x = (max_x - (chunk_x << 4)).clamp(0, 15) as usize;
-            let local_start_z = (min_z - (chunk_z << 4)).clamp(0, 15) as usize;
-            let local_end_z = (max_z - (chunk_z << 4)).clamp(0, 15) as usize;
+                let affected = mode == FillMode::Destroy
+                    && world
+                        .break_block(&pos, None, BlockFlags::NOTIFY_ALL)
+                        .is_some();
 
-            let updates_for_chunk = world.level.read_chunk_sync(&chunk_pos, |chunk| {
-                let mut updates_for_chunk = Vec::new();
-                let min_y_chunk = chunk.section.min_y;
+                let is_edge = x == min_x
+                    || x == max_x
+                    || y == min_y
+                    || y == max_y
+                    || z == min_z
+                    || z == max_z;
 
-                {
-                    let block_sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                    for y in min_y..=max_y {
-                        let y_rel = y - min_y_chunk;
-                        if y_rel < 0 {
-                            continue;
-                        }
-                        let rel_y = y_rel as usize;
-                        let section_index = rel_y / pumpkin_world::chunk::CHUNK_WIDTH;
-                        let sub_y = rel_y % pumpkin_world::chunk::CHUNK_WIDTH;
-
-                        let Some(section) = block_sections.get(section_index) else {
-                            continue;
-                        };
-
-                        for rel_z in local_start_z..=local_end_z {
-                            for rel_x in local_start_x..=local_end_x {
-                                let global_x = (chunk_x << 4) + rel_x as i32;
-                                let global_z = (chunk_z << 4) + rel_z as i32;
-                                let pos = BlockPos(Vector3::new(global_x, y, global_z));
-
-                                let current_state_id = section.get(rel_x, sub_y, rel_z);
-                                let current_block = Block::from_state_id(current_state_id);
-
-                                match mode {
-                                    FillMode::Keep => {
-                                        if !current_block.is_air() {
-                                            continue;
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(f) = filter
-                                            && !nbt_matches.as_ref().map_or_else(
-                                                || f.test(current_state_id, || None),
-                                                |matches| matches.contains(&pos),
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                }
-
-                                let is_edge = global_x == min_x
-                                    || global_x == max_x
-                                    || y == min_y
-                                    || y == max_y
-                                    || global_z == min_z
-                                    || global_z == max_z;
-
-                                let block_to_place = match mode {
-                                    FillMode::Outline => is_edge.then_some(target_state_id),
-                                    FillMode::Hollow => {
-                                        if is_edge {
-                                            Some(target_state_id)
-                                        } else {
-                                            Some(BlockStateId::AIR)
-                                        }
-                                    }
-                                    FillMode::Replace | FillMode::Keep | FillMode::Destroy => {
-                                        Some(target_state_id)
-                                    }
-                                };
-
-                                if let Some(state_id) = block_to_place {
-                                    updates_for_chunk.push((rel_x, y, rel_z, state_id, pos));
-                                }
-                            }
+                let block_to_place = match mode {
+                    FillMode::Outline => is_edge.then_some(target),
+                    FillMode::Hollow => {
+                        if is_edge {
+                            Some(target)
+                        } else {
+                            Some(&hollow_core)
                         }
                     }
-                }
+                    FillMode::Replace | FillMode::Destroy | FillMode::Keep => Some(target),
+                };
 
-                updates_for_chunk
-            });
-            let Some(updates_for_chunk) = updates_for_chunk.filter(|updates| !updates.is_empty())
-            else {
-                continue;
-            };
+                let Some(input) = block_to_place else {
+                    if affected {
+                        count += 1;
+                    }
+                    continue;
+                };
 
-            // `FillCommand.Mode.DESTROY` breaks each block with its drops before placing. Breaking
-            // writes to the chunk, so it can't happen while the loop above reads the sections.
-            if mode == FillMode::Destroy {
-                for &(_, _, _, _, pos) in &updates_for_chunk {
-                    world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
+                if world.place_block_input(&pos, input, place_flags) {
+                    if !strict {
+                        update_positions.push((pos, old_state_id));
+                    }
+                    count += 1;
+                } else if affected {
+                    count += 1;
                 }
-            }
-
-            let Some(replaced) = world.level.read_chunk_sync(&chunk_pos, |chunk| {
-                // One result per input, since every queued position is inside an existing section.
-                chunk.set_blocks_batch(
-                    updates_for_chunk
-                        .iter()
-                        .map(|&(rx, y, rz, sid, _)| (rx, y, rz, sid)),
-                )
-            }) else {
-                continue;
-            };
-            for ((_, _, _, new_id, pos), (_, _, _, old_id)) in
-                updates_for_chunk.into_iter().zip(replaced)
-            {
-                // Vanilla places with UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS: the block entity of a
-                // replaced block goes without dropping its contents, and the same block keeps it.
-                if replacing_removes_block_entity(
-                    Block::from_state_id(old_id),
-                    Block::from_state_id(new_id),
-                ) {
-                    world.remove_block_entity(&pos);
-                }
-                changed_positions.push((pos, old_id, new_id));
             }
         }
     }
 
-    let count = changed_positions.len() as i32;
+    for (pos, old_state_id) in update_positions {
+        world.update_neighbours_on_block_set(&pos, old_state_id);
+    }
+
     if count == 0 {
         return Err(ERROR_FAILED.create_without_context());
     }
 
-    // Vanilla `Level.setBlock` runs `LightEngine.checkBlock` for every changed block. The batch
-    // write above skips the light engine, so check each position whose light properties changed,
-    // then propagate once.
-    let light_positions = changed_positions
-        .iter()
-        .filter(|&&(_, old_id, new_id)| {
-            LightEngine::has_different_light_properties(old_id.to_state(), new_id.to_state())
-        })
-        .map(|&(pos, _, _)| pos)
-        .collect::<Vec<_>>();
-    if !light_positions.is_empty() {
-        let level = &world.level;
-        for &pos in &light_positions {
-            level.light_engine.check_block_light_updates(level, pos);
-        }
-        level.light_engine.perform_block_light_updates(level);
-        for &pos in &light_positions {
-            level.light_engine.check_sky_light_updates(level, pos);
-        }
-        level.light_engine.perform_sky_light_updates(level);
-    }
-
-    // Queued before the callbacks so blocks they change, such as a golem clearing its
-    // pattern, reach clients in their final state.
-    let client_updates = changed_positions
-        .iter()
-        .map(|&(pos, _, new_id)| (pos, new_id))
-        .collect::<Vec<_>>();
-    world.queue_block_updates(&client_updates);
-
-    // Vanilla runs onPlace for every placed block unless strict sets UPDATE_SKIP_ON_PLACE.
-    if !strict {
-        for &(pos, old_id, new_id) in &changed_positions {
-            let new_block = Block::from_state_id(new_id);
-            if Block::from_state_id(old_id) != new_block && world.get_block(&pos) == new_block {
-                world.on_block_placed(&pos, new_block, new_id, old_id, false);
-            }
-        }
-    }
-    if let Some(data) = &target.nbt {
-        for &(pos, _, new_id) in &changed_positions {
-            if new_id == target_state_id {
-                super::setblock::load_block_entity_data(&world, &pos, data);
-            }
-        }
-    }
-    // Vanilla `FillCommand`: neighbour updates for every placed block once all are in, the
-    // placed block being the source (`ServerLevel.updateNeighboursOnBlockSet`).
-    if !strict {
-        for &(pos, old_id, _) in &changed_positions {
-            world.update_neighbours_on_block_set(&pos, old_id);
-        }
-    }
     world.flush_block_updates();
 
     source.send_feedback(

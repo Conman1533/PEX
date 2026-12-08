@@ -1,193 +1,108 @@
+mod ai;
+mod shoot_tongue;
+
 use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicBool, AtomicI32, Ordering},
+    Arc,
+    atomic::{AtomicI32, Ordering},
 };
 
-use pumpkin_data::Block;
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::BlockState;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::{
     Entity, EntityBase,
     ageable::{AgeableData, AgeableMob},
-    ai::goal::{
-        Controls, Goal, breed::BreedGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, move_to_block::MoveToBlockGoal, swim::SwimGoal,
-        tempt::TemptGoal, wander_around::WanderAroundGoal,
+    ai::{
+        brain::{Brain, BrainState, memory::PackedMemories, memory::types},
+        control::smooth_swimming_move_control::SmoothSwimmingMoveControl,
+        pathfinder::{Navigator, node::PathType},
     },
-    mob::{Mob, MobEntity},
+    mob::{Mob, MobEntity, magma_cube::MagmaCubeEntity, slime::SlimeEntity},
     passive::animal::Animal,
     player::Player,
 };
 use crate::world::World;
-use pumpkin_util::math::position::BlockPos;
-use pumpkin_world::world::BlockFlags;
-
-/// Vanilla `fluid_tags/supports_frogspawn` is water.
-fn supports_frogspawn(world: &World, pos: &BlockPos) -> bool {
-    world.get_block(pos) == &Block::WATER
-}
-
-/// A frogspawn spot next to `below`, the block under a standing frog: water with air above.
-fn frogspawn_spot(world: &World, below: &BlockPos) -> Option<BlockPos> {
-    [(1, 0), (-1, 0), (0, 1), (0, -1)]
-        .into_iter()
-        .find_map(|(dx, dz)| {
-            let side = BlockPos::new(below.0.x + dx, below.0.y, below.0.z + dz);
-            (supports_frogspawn(world, &side) && world.get_block_state(&side.up()).is_air())
-                .then(|| side.up())
-        })
-}
-
-/// Vanilla frog `LAY_SPAWN` activity: a pregnant frog walks to land beside water
-/// (`TryFindLandNearLiquid`, range 8) and lays frogspawn on the water
-/// (`TryLaySpawnOnFluidNearLand`).
-struct FrogLaySpawnGoal {
-    frog: Weak<FrogEntity>,
-    move_to_block: MoveToBlockGoal,
-}
-
-impl FrogLaySpawnGoal {
-    fn new(frog: Weak<FrogEntity>) -> Self {
-        let move_to_block = MoveToBlockGoal::new(
-            1.0,
-            8,
-            1,
-            Box::new(|world, pos| {
-                !world.get_block_state(&pos).is_air()
-                    && !supports_frogspawn(world, &pos)
-                    && world.get_block_state(&pos.up()).is_air()
-                    && frogspawn_spot(world, &pos).is_some()
-            }),
-        );
-        Self {
-            frog,
-            move_to_block,
-        }
-    }
-
-    fn pregnant(&self) -> bool {
-        self.frog
-            .upgrade()
-            .is_some_and(|frog| frog.pregnant.load(Ordering::Relaxed))
-    }
-}
-
-impl Goal for FrogLaySpawnGoal {
-    fn can_start(&mut self, mob: &dyn Mob) -> bool {
-        self.pregnant()
-            && mob.get_mob_entity().get_target().is_none()
-            && self.move_to_block.can_start(mob)
-    }
-
-    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
-        self.pregnant() && self.move_to_block.should_continue(mob)
-    }
-
-    fn start(&mut self, mob: &dyn Mob) {
-        self.move_to_block.start(mob);
-    }
-
-    fn stop(&mut self, mob: &dyn Mob) {
-        self.move_to_block.stop(mob);
-    }
-
-    fn tick(&mut self, mob: &dyn Mob) {
-        self.move_to_block.tick(mob);
-        let entity = mob.get_entity();
-        if entity.is_in_water() || !entity.on_ground.load(Ordering::Relaxed) {
-            return;
-        }
-        let world = entity.world.load();
-        let below = entity.block_pos.load().down();
-        if let Some(spawn_pos) = frogspawn_spot(&world, &below) {
-            world.set_block_state(
-                &spawn_pos,
-                Block::FROGSPAWN.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
-            world.play_sound_fine(
-                Sound::EntityFrogLaySpawn,
-                pumpkin_data::sound::SoundCategory::Blocks,
-                &entity.pos.load(),
-                1.0,
-                1.0,
-            );
-            if let Some(frog) = self.frog.upgrade() {
-                frog.pregnant.store(false, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn should_run_every_tick(&self) -> bool {
-        true
-    }
-
-    fn controls(&self) -> Controls {
-        self.move_to_block.controls()
-    }
-}
 
 use pumpkin_data::frog_variant::FrogVariant;
 
-/// Represents a Frog, an amphibious mob that can eat small slimes and magma cubes.
+const FROG_FALL_DAMAGE_REDUCTION: i32 = 5;
+const HEAD_ROT_SPEED: f32 = 35.0;
+const MAX_HEAD_Y_ROT: f32 = 5.0;
+const MAX_TURN_X: i32 = 85;
+const MAX_TURN_Y: i32 = 10;
+const IN_WATER_SPEED_MODIFIER: f32 = 0.02;
+const OUTSIDE_WATER_SPEED_MODIFIER: f32 = 0.1;
+const WATER_DRAG: f64 = 0.9;
+const NO_TONGUE_TARGET: i32 = -1;
+
+/// Whether a frog can catch and eat `entity`: frog food, and only the smallest slimes.
+#[must_use]
+pub fn can_eat(entity: &dyn EntityBase) -> bool {
+    let cube_size = entity
+        .cast_any()
+        .downcast_ref::<SlimeEntity>()
+        .map(SlimeEntity::get_size)
+        .or_else(|| {
+            entity
+                .cast_any()
+                .downcast_ref::<MagmaCubeEntity>()
+                .map(|cube| cube.slime.get_size())
+        });
+    if cube_size.is_some_and(|size| size != 1) {
+        return false;
+    }
+    entity
+        .get_entity()
+        .entity_type
+        .has_tag(&tag::EntityType::MINECRAFT_FROG_FOOD)
+}
+
+/// An amphibious mob that eats small slimes and magma cubes and lays frogspawn after breeding.
 ///
 /// Wiki: <https://minecraft.wiki/w/Frog>
 pub struct FrogEntity {
     pub mob_entity: MobEntity,
     pub ageable_data: AgeableData,
     pub variant: AtomicI32,
-    pub tongue_target_id: AtomicI32,
-    /// Vanilla `IS_PREGNANT` memory: set by breeding, cleared once frogspawn is laid.
-    pub pregnant: AtomicBool,
+    tongue_target_id: AtomicI32,
 }
 
 impl FrogEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let mob_entity = MobEntity::new(entity);
-        let frog = Self {
+        let mut mob_entity = MobEntity::new(entity);
+        mob_entity.use_brain_attack_target = true;
+        let mut navigator = Navigator::frog();
+        navigator.set_pathfinding_malus(PathType::Water, 4.0);
+        navigator.set_pathfinding_malus(PathType::Trapdoor, -1.0);
+        *mob_entity
+            .navigator
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = navigator;
+        *mob_entity
+            .move_control
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Box::new(SmoothSwimmingMoveControl::new(
+                MAX_TURN_X,
+                MAX_TURN_Y,
+                IN_WATER_SPEED_MODIFIER,
+                OUTSIDE_WATER_SPEED_MODIFIER,
+                true,
+            ));
+        let frog = Arc::new(Self {
             mob_entity,
             ageable_data: AgeableData::default(),
             variant: AtomicI32::new(FrogVariant::Temperate.id() as i32),
-            tongue_target_id: AtomicI32::new(-1),
-            pregnant: AtomicBool::new(false),
-        };
-        let mob_arc = Arc::new(frog);
-        let mob_weak: Weak<dyn Mob> = {
-            let mob_arc: Arc<dyn Mob> = mob_arc.clone();
-            Arc::downgrade(&mob_arc)
-        };
-
-        {
-            let goal_selector = &mob_arc.mob_entity.goals_selector;
-
-            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
-            // Vanilla `FrogAi` idle activity: AnimalMakeLove (0) outranks FollowTemptation (1),
-            // so a tempted frog in love still goes to its partner. Spawn laying is its own
-            // activity while pregnant.
-            goal_selector.add_goal(1, BreedGoal::new(1.0));
-            goal_selector.add_goal(1, Box::new(FrogLaySpawnGoal::new(Arc::downgrade(&mob_arc))));
-            goal_selector.add_goal(
-                2,
-                Box::new(TemptGoal::new(
-                    1.0,
-                    |_, stack| stack.get_item().has_tag(&tag::Item::MINECRAFT_FROG_FOOD),
-                    false,
-                )),
-            );
-            goal_selector.add_goal(3, Box::new(WanderAroundGoal::new(1.0)));
-            goal_selector.add_goal(
-                4,
-                LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 6.0),
-            );
-            goal_selector.add_goal(5, Box::new(RandomLookAroundGoal::default()));
-        };
-
-        mob_arc
+            tongue_target_id: AtomicI32::new(NO_TONGUE_TARGET),
+        });
+        // Target setters can run during spawning, before the first AI tick.
+        frog.mob_entity.with_brain(frog.as_ref(), |_| {});
+        frog
     }
 
     #[must_use]
@@ -196,12 +111,44 @@ impl FrogEntity {
     }
 
     pub fn set_variant(&self, variant: FrogVariant) {
-        self.variant.store(variant.id() as i32, Ordering::Relaxed);
+        self.set_variant_id(variant.id() as i32);
+    }
+
+    pub fn set_variant_id(&self, raw_id: i32) {
+        self.variant.store(raw_id, Ordering::Relaxed);
         let entity = self.get_entity();
-        entity.set_synced_data(
-            pumpkin_data::tracked_data::frog::VARIANT,
-            VarInt(variant.id() as i32),
-        );
+        entity.set_synced_data(pumpkin_data::tracked_data::frog::VARIANT, VarInt(raw_id));
+    }
+
+    #[must_use]
+    pub fn get_tongue_target(&self) -> Option<Arc<dyn EntityBase>> {
+        let id = self.tongue_target_id.load(Ordering::Relaxed);
+        if id == NO_TONGUE_TARGET {
+            return None;
+        }
+        self.get_entity().world.load().get_entity_by_id(id)
+    }
+
+    pub fn set_tongue_target(&self, target: &dyn EntityBase) {
+        self.store_tongue_target(target.get_entity().entity_id);
+    }
+
+    pub fn erase_tongue_target(&self) {
+        self.store_tongue_target(NO_TONGUE_TARGET);
+    }
+
+    fn store_tongue_target(&self, id: i32) {
+        if self.tongue_target_id.swap(id, Ordering::Relaxed) != id {
+            // OPTIONAL_UNSIGNED_INT uses zero for absent and id + 1 for present.
+            self.get_entity().set_synced_data(
+                pumpkin_data::tracked_data::frog::DATA_TONGUE_TARGET_ID,
+                VarInt(id + 1),
+            );
+        }
+    }
+
+    fn select_variant_for_biome(&self, biome_name: &str) {
+        self.set_variant(FrogVariant::select_for_biome(biome_name));
     }
 }
 
@@ -216,35 +163,121 @@ impl AgeableMob for FrogEntity {
 }
 
 impl Animal for FrogEntity {
+    fn play_eating_sound(&self) {
+        self.play_entity_sound(Sound::EntityFrogEat, 2.0, 1.0);
+    }
+
     fn is_food(&self, item_stack: &ItemStack) -> bool {
         item_stack.item.has_tag(&tag::Item::MINECRAFT_FROG_FOOD)
     }
 
-    /// Vanilla `Frog.spawnChildFromBreeding`: no baby, the frog becomes pregnant instead.
-    fn spawn_child_from_breeding(&self, world: &Arc<World>, partner: &dyn Mob) {
-        self.finalize_spawn_child_from_breeding(world, partner, None);
-        self.pregnant.store(true, Ordering::Relaxed);
+    fn get_breed_offspring(&self, _partner: &dyn EntityBase) -> Arc<dyn EntityBase> {
+        let entity = self.get_entity();
+        let frog = Self::new(Entity::new(
+            entity.world.load_full(),
+            entity.pos.load(),
+            entity.entity_type,
+        ));
+        frog.mob_entity.with_brain(frog.as_ref(), |brain| {
+            ai::init_memories(brain, frog.as_ref());
+        });
+        frog
     }
 
-    fn play_eating_sound(&self) {
-        let entity = self.get_entity();
-        entity.world.load().play_sound_fine(
-            Sound::EntityFrogEat,
-            pumpkin_data::sound::SoundCategory::Neutral,
-            &entity.pos.load(),
-            2.0,
-            1.0,
-        );
+    fn spawns_offspring(&self) -> bool {
+        false
+    }
+
+    fn bred_without_offspring_updates_brain(&self) -> bool {
+        true
+    }
+
+    fn on_bred_without_offspring(&self, brain: Option<&mut BrainState>) {
+        match brain {
+            Some(brain) => brain.set(types::IS_PREGNANT, ()),
+            None => self
+                .mob_entity
+                .with_brain(self, |brain| brain.set(types::IS_PREGNANT, ())),
+        }
     }
 }
 
 impl Mob for FrogEntity {
-    fn mob_step_sound(&self) -> crate::entity::mob::StepSound {
-        crate::entity::mob::StepSound::Sound(pumpkin_data::sound::Sound::EntityFrogStep, 0.15)
+    fn make_brain(&self, packed: &PackedMemories) -> Brain {
+        ai::make_brain(self, packed)
     }
 
-    fn get_ambient_sound(&self) -> Option<pumpkin_data::sound::Sound> {
-        Some(pumpkin_data::sound::Sound::EntityFrogAmbient)
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        self.mob_entity.tick_brain(self);
+        self.mob_entity
+            .with_brain(self, |brain| ai::update_activity(brain));
+    }
+
+    fn do_hurt_target(&self, target: &dyn EntityBase) -> bool {
+        self.mob_entity.try_attack(self, target)
+    }
+
+    fn get_max_look_yaw_change(&self) -> f32 {
+        HEAD_ROT_SPEED
+    }
+
+    fn get_max_head_rotation(&self) -> f32 {
+        MAX_HEAD_Y_ROT
+    }
+
+    fn look_resets_pitch(&self) -> bool {
+        self.tongue_target_id.load(Ordering::Relaxed) == NO_TONGUE_TARGET
+    }
+
+    fn mob_is_pushed_by_fluids(&self) -> bool {
+        false
+    }
+
+    fn travel_in_water(&self, caller: &dyn EntityBase, _gravity: f64, _falling: bool) {
+        let living = &self.mob_entity.living_entity;
+        living.entity.update_velocity_from_input(
+            living.movement_input.load(),
+            f64::from(living.get_speed()),
+        );
+        living.make_move(caller);
+        living
+            .entity
+            .velocity
+            .store(living.entity.velocity.load() * WATER_DRAG);
+    }
+
+    fn calculate_fall_damage(&self, fall_distance: f64, damage_modifier: f32) -> i32 {
+        self.mob_entity
+            .living_entity
+            .base_fall_damage(fall_distance, damage_modifier)
+            - FROG_FALL_DAMAGE_REDUCTION
+    }
+
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        self.get_entity().entity_type.ambient_sound
+    }
+
+    fn mob_play_step_sound(&self, _pos: &BlockPos, _state: &BlockState) {
+        self.play_entity_sound(Sound::EntityFrogStep, 0.15, 1.0);
+    }
+
+    fn finalize_spawn(
+        &self,
+        world: &Arc<World>,
+        _reason: crate::entity::mob::spawn::EntitySpawnReason,
+        group_data: Option<crate::entity::mob::spawn::SpawnGroupData>,
+    ) -> Option<crate::entity::mob::spawn::SpawnGroupData> {
+        let biome = world.get_biome(&self.get_entity().block_pos.load());
+        self.select_variant_for_biome(biome.registry_id);
+        self.mob_entity
+            .with_brain(self, |brain| ai::init_memories(brain, self));
+        self.finalize_spawn_super(group_data)
+    }
+
+    fn finalize_spawn_in_biome(&self, biome: &'static pumpkin_data::chunk::Biome) {
+        self.select_variant_for_biome(biome.registry_id);
+        self.mob_entity
+            .with_brain(self, |brain| ai::init_memories(brain, self));
     }
 
     fn mob_get_component(
@@ -269,12 +302,22 @@ impl Mob for FrogEntity {
     }
 
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_string("variant", self.get_variant().asset_id().to_string());
+        let variant_id = self.variant.load(Ordering::Relaxed) as u32;
+        let variant_str =
+            self.resolve_dynamic_entry_id("minecraft:frog_variant", variant_id, |_id| {
+                self.get_variant().asset_id().to_string()
+            });
+        nbt.put_string("variant", variant_str);
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        if let Some(variant_str) = nbt.get_string("variant") {
-            self.set_variant(FrogVariant::from_name(variant_str).unwrap_or_default());
+        if let Some(variant_str) = nbt.get_string("variant")
+            && let Some(id) =
+                self.resolve_dynamic_raw_id("minecraft:frog_variant", variant_str, |n| {
+                    FrogVariant::from_name(n).map(|v| v.id())
+                })
+        {
+            self.set_variant_id(id as i32);
         }
     }
 
@@ -283,18 +326,18 @@ impl Mob for FrogEntity {
     }
 
     fn mob_set_variant_name(&self, name: &str) {
-        self.set_variant(FrogVariant::from_name(name).unwrap_or_default());
+        if let Some(id) = self.resolve_dynamic_raw_id("minecraft:frog_variant", name, |n| {
+            FrogVariant::from_name(n).map(|v| v.id())
+        }) {
+            self.set_variant_id(id as i32);
+        }
     }
 
     fn mob_init_data_tracker(&self) {
         let entity = self.get_entity();
-        let is_baby = entity.age.load(Ordering::Relaxed) < 0;
-        if is_baby {
-            entity.set_synced_data(pumpkin_data::tracked_data::frog::BABY_ID, true);
-        }
         entity.set_synced_data(
             pumpkin_data::tracked_data::frog::VARIANT,
-            VarInt(self.get_variant().id() as i32),
+            VarInt(self.variant.load(Ordering::Relaxed)),
         );
     }
 
